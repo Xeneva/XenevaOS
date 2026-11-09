@@ -59,8 +59,7 @@ int AuAllocSignal(AA64Thread* thr, int signum) {
 	/* check if all tokens are sold out !!*/
 
 	/** let's go with standard posix signal **/
-	/* the target may be taking a signal on another core right now */
-	__atomic_fetch_or(&thr->sig_pending, (1UL << signum), __ATOMIC_RELEASE);
+	thr->sig_pending |= (1UL << signum);
 
 	AuThreadMakeReady(thr);
 	return 0;
@@ -81,14 +80,15 @@ static inline int ctzl(uint64_t x) {
  * @param thr -- pointer to thread
  */
 int AuSignalDispatch(AA64Thread* thr) {
-	/* atomic against AuAllocSignal posting on another core */
+	//lock here
 	int result = 0;
-	uint64_t deliverable = __atomic_load_n(&thr->sig_pending, __ATOMIC_ACQUIRE);
+	uint64_t deliverable = thr->sig_pending;
 	if (deliverable) {
 		int signo = ctzl(deliverable);
-		__atomic_fetch_and(&thr->sig_pending, ~(1UL << signo), __ATOMIC_ACQ_REL);
+		thr->sig_pending &= ~(1UL << signo);
 		result = signo;
 	}
+	//unlock here
 	//UARTDebugOut("SignalDispatch sig number : %d \r\n", result);
 	return result;
 }
