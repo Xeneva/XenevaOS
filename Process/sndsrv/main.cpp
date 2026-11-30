@@ -16,6 +16,7 @@
  * was unloaded, it loads it back so the system keeps its sound.
  */
 #include <_xeneva.h>
+#include <xe_cpu.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/_kefile.h>
@@ -100,10 +101,10 @@ static void logf3(const char* fmt, unsigned a, unsigned b, unsigned c) {
 }
 
 static inline void dmb(void) {
-	__asm__ volatile("dmb ish" ::: "memory");
+	xe_dmb_ish();
 }
 static inline void dsb(void) {
-	__asm__ volatile("dsb sy" ::: "memory");
+	xe_dsb_sy();
 }
 
 /* ---- device state ---- */

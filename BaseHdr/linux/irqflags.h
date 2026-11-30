@@ -26,7 +26,7 @@
 #ifndef __LINUX_IRQFLAGS_H__
 #define __LINUX_IRQFLAGS_H__
 
-#include <Hal/AA64/aa64lowlevel.h>	/* read_daif() */
+#include <Hal/lowlevel.h>	/* read_daif() */
 
 static inline int irqs_disabled(void)
 {

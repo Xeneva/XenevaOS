@@ -33,7 +33,7 @@
 #include <Mm/vmarea.h>
 #include <aucon.h>
 #include <Drivers/uart.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 #include <list.h>
 #include <_null.h>
 #include <Mm/vmmngr.h>
@@ -149,7 +149,7 @@ void* CreateMemMapping(void* address, size_t len, int prot, int flags, int fd, u
 	/* for now, memory mapping doesn't support lazy loading
 	 * so everything works at pre-paging */
 	//I'll get on it soon-ish, because the unikernel plan would need it anyway. --axiss
-	AA64Thread* curr_thr = AuGetCurrentThread();
+	AuThread* curr_thr = AuGetCurrentThread();
 	AuProcess* proc = AuProcessFindThread(curr_thr);
 	if (!proc) {
 		proc = AuProcessFindSubThread(curr_thr);
@@ -311,19 +311,19 @@ void* CreateMemMapping(void* address, size_t len, int prot, int flags, int fd, u
 
 		/* check for  protection flag */
 		if (prot & PROTECTION_FLAG_READONLY) {
-			page->bits.ap = 0b11; //EL1 + EL0 readonly
+			AuVPageSetReadOnly(page, true); //EL1 + EL0 readonly
 			isb_flush();
 		}
 		if (prot & PROTECTION_FLAG_NO_EXEC) {
-			page->bits.uxn = 1;
+			AuVPageSetNoExec(page);
 			isb_flush();
 		}
 		if (prot & PROTECTION_FLAG_NO_CACHE) {
-			page->bits.attrindex = PTE_DEVICE_MEM;
+			AuVPageSetDevice(page);
 			isb_flush();
 		}
 		if (prot & PROTECTION_FLAG_READONLY && prot & PROTECTION_FLAG_WRITE) {
-			page->bits.ap = 0b01; //RW for both EL0 EL1
+			AuVPageSetReadOnly(page, false); //RW for both EL0 EL1
 			isb_flush();
 		}
 
@@ -360,7 +360,7 @@ void* CreateMemMapping(void* address, size_t len, int prot, int flags, int fd, u
  * @param prot -- protection flags
  */
 void MemMapDirty(void* startingVaddr, size_t len, int flags, int prot) {
-	AA64Thread* curr_thr = AuGetCurrentThread();
+	AuThread* curr_thr = AuGetCurrentThread();
 	AuProcess* proc = AuProcessFindThread(curr_thr);
 	if (!proc) {
 		proc = AuProcessFindSubThread(curr_thr);
@@ -376,22 +376,22 @@ void MemMapDirty(void* startingVaddr, size_t len, int flags, int prot) {
 			UARTDebugOut("PAGE got : %x \n", page);
 			/* check for  protection flag */
 			if (prot & PROTECTION_FLAG_READONLY) {
-				page->bits.ap = 0b11;
+				AuVPageSetReadOnly(page, true);
 				UARTDebugOut("Memmap dirty setting : readonly \n");
 				isb_flush();
 			}
 			if (prot & PROTECTION_FLAG_NO_EXEC) {
-				page->bits.uxn = 1;
+				AuVPageSetNoExec(page);
 				UARTDebugOut("Memmap dirty setting : no exec \n");
 				isb_flush();
 			}
 			if (prot & PROTECTION_FLAG_NO_CACHE) {
-				page->bits.attrindex = PTE_DEVICE_MEM;
+				AuVPageSetDevice(page);
 				UARTDebugOut("Memmap dirty setting : no cache\n");
 				isb_flush();
 			}
 			if (prot & PROTECTION_FLAG_READONLY && prot & PROTECTION_FLAG_WRITE) {
-				page->bits.ap = 0b01;
+				AuVPageSetReadOnly(page, false);
 				UARTDebugOut("Memmap dirty setting : write \n");
 				isb_flush();
 			}
@@ -399,6 +399,11 @@ void MemMapDirty(void* startingVaddr, size_t len, int flags, int prot) {
 			/*if (flags & MEMMAP_FLAG_COW)
 				page->bits.cow = 1;*/
 		}
+		/* code user space just wrote becomes read-execute (Maibra element
+		 * blocks): push it to the point of unification and drop stale
+		 * instruction cache lines, or a core can run what was there before */
+		if ((prot & PROTECTION_FLAG_READONLY) && !(prot & PROTECTION_FLAG_NO_EXEC))
+			AA64SyncICacheRange(startingVaddr, len);
 	}
 	if (!AuVMAreaGet(proc, (size_t)startingVaddr)) {
 		AuVMArea* area =

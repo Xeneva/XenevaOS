@@ -44,9 +44,9 @@
 #include <sys/_kefile.h>
 #include <_xeneva.h>
 #include <sys/_ketime.h>
-#if defined(ARCH_ARM64)
-#include <arm_neon.h>
-#endif
+#include "maibradrag.h"
+#include "wallpaper.h"
+#include <xe_neon.h>
 
 /* ---- provided by main.cpp ------------------------------------------- */
 extern Window* _get_root_window();
@@ -86,6 +86,9 @@ extern void DeodhaiSendMouseEvent(
 #define DEODHAI3D_DRAG_CAMERA 1
 #define DEODHAI3D_DRAG_WINDOW 2
 #define DEODHAI3D_DRAG_TEAR	  3
+/* a press in a window's content: the window keeps the pointer until the
+ * button comes up (sliders, Maibra drags out of a window) */
+#define DEODHAI3D_DRAG_CONTENT 4
 
 /* tearing: shake over a window, press near the shake point and pull */
 #define DEODHAI3D_MAX_TEARS		   8
@@ -511,7 +514,7 @@ static void _compose3d_panorama_row(uint32_t* row, float py) {
 	const uint32_t* tex = g3d.pano;
 	const float vc = th * 0.5f;
 	int x = 0;
-#if defined(ARCH_ARM64)
+#ifdef XE_NEON
 	const float32x4_t vvc = vdupq_n_f32(vc);
 	const int32x4_t vzero = vdupq_n_s32(0);
 	const int32x4_t vlast = vdupq_n_s32(th - 1);
@@ -1194,7 +1197,7 @@ static bool _compose3d_tear_run(const Tear3D* t,
 			return false; /* untouched: the caller keeps its fast path */
 	}
 	int i = 0;
-#if defined(ARCH_ARM64)
+#ifdef XE_NEON
 	{
 		int32_t lu[4] = {U, U + dU, U + 2 * dU, U + 3 * dU};
 		int32_t lv[4] = {V, V + dV, V + 2 * dV, V + 3 * dV};
@@ -1218,7 +1221,7 @@ static bool _compose3d_tear_run(const Tear3D* t,
 		across[i] = fv * t->dirx - fu * t->diry;
 	}
 	int j = 0;
-#if defined(ARCH_ARM64)
+#ifdef XE_NEON
 	/* four pixels at a time for the common cases -- untouched texels and
 	 * paper pushed aside away from any edge; a group that meets the torn
 	 * edge, the rim or the opening is finished by the scalar code below */
@@ -1990,9 +1993,64 @@ static bool _compose3d_ash_project(const PaperAshPlane* p, float lx, float ly, f
 	return true;
 }
 
+/* ---- wallpaper cross fade ------------------------------------------- */
+
+/* the panorama on screen before the change and the new one, both rendered
+ * for the current camera; the back surface is blended between them */
+static uint32_t* g_fadeFrom;
+static uint32_t* g_fadeTo;
+static uint64_t g_fadeStart;
+static bool g_fadeActive;
+
+/**
+ * @brief Deodhai3DFadeRelease -- end the wallpaper fade and free its images
+ */
+static void Deodhai3DFadeRelease() {
+	size_t bytes = (size_t)g3d.W * (size_t)g3d.H * 4;
+	if (g_fadeFrom)
+		_KeMemUnmap(g_fadeFrom, bytes);
+	if (g_fadeTo)
+		_KeMemUnmap(g_fadeTo, bytes);
+	g_fadeFrom = g_fadeTo = NULL;
+	g_fadeActive = false;
+}
+
+/**
+ * @brief Deodhai3DSetWallpaper -- replace the wallpaper of the 3D space
+ */
+void Deodhai3DSetWallpaper(const uint32_t* flat, uint32_t* pano, int panoW, int panoH, bool fade) {
+	if (!g3d.ready || !g3d.flat) {
+		if (pano)
+			_KeMemUnmap(pano, (size_t)panoW * (size_t)panoH * 4);
+		return;
+	}
+	size_t bytes = (size_t)g3d.W * (size_t)g3d.H * 4;
+	if (fade && g3d.enabled) {
+		uint32_t* back = DeoGetBackSurface();
+		if (!g_fadeFrom)
+			g_fadeFrom = (uint32_t*)_KeMemMap(NULL, bytes, 0, 0, MEMMAP_NO_FILEDESC, 0);
+		if (!g_fadeTo)
+			g_fadeTo = (uint32_t*)_KeMemMap(NULL, bytes, 0, 0, MEMMAP_NO_FILEDESC, 0);
+		if (back && g_fadeFrom && g_fadeTo) {
+			memcpy(g_fadeFrom, back, bytes);
+			g_fadeStart = _KeGetCurrentMS();
+			g_fadeActive = true;
+		} else {
+			Deodhai3DFadeRelease();
+		}
+	}
+	if (flat)
+		memcpy(g3d.flat, (void*)flat, bytes);
+	if (pano)
+		_compose3d_set_texture(pano, panoW, panoH, DEODHAI3D_TWO_PI, false, true);
+	else if (flat)
+		_compose3d_set_texture(g3d.flat, g3d.W, g3d.H, DEODHAI3D_FOV_X, true, false);
+}
+
 /* ---- public API ----------------------------------------------------- */
 
 static void _compose3d_release_buffers() {
+	Deodhai3DFadeRelease();
 	size_t bytes = (size_t)g3d.W * (size_t)g3d.H * 4;
 	if (g3d.panoOwned && g3d.pano)
 		_KeMemUnmap(g3d.pano, (size_t)g3d.panoW * (size_t)g3d.panoH * 4);
@@ -2069,6 +2127,20 @@ bool Deodhai3DEnabled() {
 	return g3d.ready && g3d.enabled;
 }
 
+/* the window the 3D view shows under (x, y), and the point on it in the
+ * window's own pixels; NULL over the panorama or the HUD */
+Window* Deodhai3DWindowAt(int x, int y, int* wx, int* wy) {
+	if (!Deodhai3DEnabled() || _compose3d_zoom_active() || _compose3d_hud_at(x, y))
+		return NULL;
+	float u = 0, v = 0;
+	Win3D* hit = _compose3d_window_at(x, y, &u, &v);
+	if (!hit || hit->popup)
+		return NULL;
+	*wx = (int)u;
+	*wy = (int)v;
+	return hit->win;
+}
+
 static void _compose3d_leave_hovered(int x, int y, int button) {
 	if (g3d.hovered && _compose3d_window_alive(g3d.hovered, g3d.hoveredHandle)) {
 		uint8_t type = (g3d.hovered->flags & WINDOW_FLAG_POPUP) ? HANDLE_TYPE_POPUP_WINDOW
@@ -2090,6 +2162,7 @@ static void _compose3d_leave_hovered(int x, int y, int button) {
 void Deodhai3DSetEnabled(bool enable) {
 	if (!g3d.ready || enable == g3d.enabled)
 		return;
+	Deodhai3DFadeRelease();
 	g3d.dragMode = DEODHAI3D_DRAG_NONE;
 	_compose3d_leave_hovered(g3d.lastX, g3d.lastY, 0);
 	if (enable) {
@@ -2447,17 +2520,34 @@ void XRComposeFrame3D(ChCanvas* canvas) {
 		CursorDrawBack(canvas, cur, cur->oldXPos, cur->oldYPos);
 		AddDirtyClip(cur->oldXPos, cur->oldYPos, DEODHAI3D_CURSOR_SIZE, DEODHAI3D_CURSOR_SIZE);
 	}
+	DeodhaiMaibraUndraw(canvas); /* drawn before the cursor, taken away after it */
 
 	/* 1. panorama: only when the camera moved; written to the back surface
 	 * and, row by row while hot in cache, to the canvas */
 	bool full = g3d.cameraDirty;
 	bool lod = false;
+	bool fading = g_fadeActive;
 	if (full) {
 		uint32_t* back = DeoGetBackSurface();
 		lod = DEODHAI3D_DRAG_LOD && g3d.dragMode == DEODHAI3D_DRAG_CAMERA;
-		if (back)
+		if (fading)
+			_compose3d_render_panorama(g_fadeTo, NULL, lod);
+		else if (back)
 			_compose3d_render_panorama(back, canvas->buffer, lod);
 		g3d.cameraDirty = false;
+		g3d.blurStale = true;
+		hudFull = true;
+		_compose3d_add_region(0, 0, g3d.W, g3d.H);
+	}
+	/* wallpaper change: the back surface moves from the old panorama to
+	 * the new one, the canvas is refreshed from it below */
+	if (fading) {
+		uint32_t* back = DeoGetBackSurface();
+		int a = DeodhaiWallpaperEase(g_fadeStart, g3d.now);
+		if (back)
+			DeodhaiWallpaperBlend(back, g_fadeFrom, g_fadeTo, (size_t)g3d.W * (size_t)g3d.H, a);
+		if (a >= 256)
+			Deodhai3DFadeRelease();
 		g3d.blurStale = true;
 		hudFull = true;
 		_compose3d_add_region(0, 0, g3d.W, g3d.H);
@@ -2522,7 +2612,7 @@ void XRComposeFrame3D(ChCanvas* canvas) {
 		for (int r = 0; r < g_regionCount; r++) {
 			const Rect* reg = &g_regions[r];
 			/* a full frame already copied the fresh panorama to the canvas */
-			if (pass == 0 && !full)
+			if (pass == 0 && (!full || fading))
 				DeodhaiBackSurfaceUpdate(canvas, reg->x, reg->y, reg->w, reg->h);
 			for (int i = w0; i < w1; i++) {
 				const Win3D* e = g_order[i];
@@ -2566,7 +2656,9 @@ void XRComposeFrame3D(ChCanvas* canvas) {
 			info->windowReady = 1; /* clients block on this after create */
 	}
 
-	/* 4. cursor */
+	/* 4. a widget being carried between apps (Maibra), then the cursor */
+	if (cur)
+		DeodhaiMaibraDraw(canvas, cur);
 	if (cur) {
 		CursorStoreBack(canvas, cur, cur->xpos, cur->ypos);
 		CursorDraw(canvas, cur, cur->xpos, cur->ypos);
@@ -2777,6 +2869,19 @@ bool Deodhai3DHandleMouse(ChCanvas* canvas, int x, int y, int button) {
 			g3d.dragMode = DEODHAI3D_DRAG_NONE;
 			g3d.cameraDirty = true; /* full resolution panorama again */
 		}
+	} else if (g3d.dragMode == DEODHAI3D_DRAG_CONTENT) {
+		Win3D* e = g3d.dragEntry;
+		if (e && e->used && e->handle == g3d.dragHandle) {
+			float u = g3d.grabU, v = g3d.grabV;
+			if (_compose3d_screen_to_plane(e, x, y, &u, &v)) {
+				g3d.grabU = u;
+				g3d.grabV = v;
+			}
+			WinSharedInfo* info = (WinSharedInfo*)e->win->sharedInfo;
+			_compose3d_forward(e->win, info->x + (int)u, info->y + (int)v, x, y, button);
+		}
+		if (!button || !e || !e->used)
+			g3d.dragMode = DEODHAI3D_DRAG_NONE;
 	} else if (g3d.dragMode == DEODHAI3D_DRAG_WINDOW) {
 		Win3D* e = g3d.dragEntry;
 		if (e && e->used && e->handle == g3d.dragHandle) {
@@ -2868,6 +2973,12 @@ bool Deodhai3DHandleMouse(ChCanvas* canvas, int x, int y, int button) {
 						g3d.dragHandle = hit->handle;
 						g3d.dragMode = DEODHAI3D_DRAG_WINDOW;
 						hit->depthAnimating = false; /* the hand wins over easing */
+					} else if (!hit->popup) {
+						g3d.grabU = u;
+						g3d.grabV = v;
+						g3d.dragEntry = hit;
+						g3d.dragHandle = hit->handle;
+						g3d.dragMode = DEODHAI3D_DRAG_CONTENT;
 					}
 				}
 				_compose3d_forward(w, info->x + (int)u, info->y + (int)v, x, y, button);

@@ -32,18 +32,22 @@
 #include <aurora.h>
 #include <stdint.h>
 #include <aucon.h>
-#include <Hal/AA64/aa64cpu.h>
+#include <Hal/cpu.h>
 #include <dtb.h>
 #include <Mm/pmmngr.h>
 #include <Mm/vmmngr.h>
 #include <Mm/kmalloc.h>
+#include <Mm/weight_cache.h>
+#include <Mm/weight_store.h>
 #include <Mm/shm.h>
 #include <Mm/mmfile.h>
 #include <Mm/dma.h>
 #include <_null.h>
-#include <Hal/AA64/gic.h>
+#include <Hal/irqctl.h>
 #include <Hal/basicacpi.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
+#include <Hal/smp.h>
+#include <Hal/percpu.h>
 #include <loader.h>
 #include <Drivers/uart.h>
 #include <Hal/AA64/qemu.h>
@@ -54,7 +58,7 @@
 #include <Drivers/virtio.h>
 #include <Drivers/usb.h>
 #include <audrv.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/sched.h>
 #include <Fs/tty.h>
 #include <ftmngr.h>
 #include <Ipc/postbox.h>
@@ -74,6 +78,10 @@
 #include <Log/klog.h>
 #include <linux/module_loader.h>
 #include <fixup.h>
+#include <bootdiag.h>
+#ifdef __TARGET_BUILD_RPI5__
+#include <Board/Rpi5/rpi5.h>
+#endif
 
 extern void AuBtInitialize(void);
 
@@ -85,10 +93,29 @@ static bool _littleboot_used;
  * @param c -- Character to put
  */
 void AuUartPutc(char c) {
-	char* uart0 = (char*)UART0;
-	while ((*(uart0 + 0x18) & (1 << 5)))
+#ifdef ARCH_X64
+	/* COM1, programmed by the firmware; Hal/x86_64/x86_64_serial.c takes
+	 * over once UARTInitialize ran */
+	while (!(x64_inportb(0x3F8 + 5) & 0x20))
 		;
-	*uart0 = c;
+	x64_outportb(0x3F8, (uint8_t)c);
+	return;
+#else
+#ifdef __TARGET_BOARD_RPI3__
+	/* the console is the mini UART; the PL011 is the Bluetooth link */
+	volatile uint32_t* aux = (volatile uint32_t*)RPI_CONSOLE_UART;
+	while (!(aux[RPI_AUX_MU_LSR / 4] & RPI_AUX_MU_LSR_TXE))
+		;
+	aux[RPI_AUX_MU_IO / 4] = (uint32_t)(uint8_t)c;
+	return;
+#endif
+	/* volatile 32-bit accesses: the BCM2837 peripheral bus does not do
+	 * byte reads of FR / byte writes of DR (QEMU tolerates them) */
+	volatile uint32_t* uart0 = (volatile uint32_t*)UART0;
+	while (uart0[0x18 / 4] & (1 << 5))
+		;
+	uart0[0] = (uint32_t)(uint8_t)c;
+#endif
 }
 
 /**
@@ -128,7 +155,7 @@ void AuEntryTest(uint64_t test) {
 void AuEntryTest2(uint64_t test) {
 	int d = 10;
 	//enable_irqs();
-	/*AA64Thread* thr = AuThreadFindByIDBlockList(1);
+	/*AuThread* thr = AuThreadFindByIDBlockList(1);
 	if (thr) {
 		UARTDebugOut("Unblocking thr : %s \n", thr->name);
 		AuUnblockThread(thr);
@@ -145,7 +172,7 @@ void AuEntryTest2(uint64_t test) {
 void AuEntryTest4(uint64_t test) {
 	int d = 10;
 	//enable_irqs();
-	/*AA64Thread* thr = AuThreadFindByIDBlockList(1);
+	/*AuThread* thr = AuThreadFindByIDBlockList(1);
 	if (thr) {
 		UARTDebugOut("Unblocking thr : %s \n", thr->nme);
 		AuUnblockThread(thr);
@@ -206,6 +233,16 @@ extern void DclSerialTestRun(void);
  * by bootloader
  **/
 void _AuMain(KERNEL_BOOT_INFO* info) {
+	/* TPIDR_EL1 holds the per cpu pointer (AuGetPerCPU). It is UNKNOWN
+	 * out of reset on real hardware, and UARTDebugOut consults it long
+	 * before AA64CpuInitialize: make it read "no per cpu data yet" now */
+#ifdef ARCH_X64
+	/* the same for the GS base: AuGetPerCPU() reads NULL until the boot
+	 * core's block is installed */
+	X64PerCPUEarlyInitialize();
+#else
+	__asm__ volatile("msr tpidr_el1, xzr\n isb" ::: "memory");
+#endif
 	_littleboot_used = false;
 	AuUartPutString("[aurora]: kernel entry reached \r\n");
 	if (info->boot_type == BOOT_LITTLEBOOT_ARM64) {
@@ -215,31 +252,59 @@ void _AuMain(KERNEL_BOOT_INFO* info) {
 
 	bootinfo = info;
 
+	AuBootDiagInitialize(info);
+	AuBootDiagStage(AU_BOOT_DIAG_ENTRY);
+
 #ifdef __KERNEL_PROFILER_ON__
 	PROFILE_START("_AuMain");
 #endif
 
 	AuConsoleInitialize(info, true);
 	B_KLogInit();
+#ifdef ARCH_ARM64
 	AuDeviceTreeInitialize(info);
+#endif
 	AA64CpuInitialize();
 	mask_irqs();
 	AuTextOut("[aurora]: CPU initialized \r\n");
 	AuPmmngrInitialize(info);
+	AuBootDiagStage(AU_BOOT_DIAG_PMM);
 	AuVmmngrInitialize();
 	AuTextOut("[aurora]: virtual memory manager initialized \r\n");
+	AuVmmAsidInitialize();
+	AA64PerCPUBootInitialize();
 	AuHeapInitialize();
+	AuBootDiagStage(AU_BOOT_DIAG_HEAP);
+
+	AuWeightCacheInitialize();
+#ifdef ARCH_ARM64
 	AuDeviceTreeMapMMIO();
+#endif
 	AA64CPUPostInitialize(info);
+	AuBootDiagStage(AU_BOOT_DIAG_CPU);
 	AuAA64BoardInitialize();
+	AuBootDiagStage(AU_BOOT_DIAG_BOARD);
+
+	/* bring up the secondary cores, they print themselves and park
+	 * until the scheduler learns to use them */
+	AA64SMPInitialize();
+	AuBootDiagStage(AU_BOOT_DIAG_SMP);
+
 	AuVFSInitialise();
 	AuInitrdInitialize(info);
-	/* Device nodes published by AuConsolePostInitialise (notably /dev/graph)
+	AuBootDiagStage(AU_BOOT_DIAG_INITRD);
+
+	/* NOTE: Device nodes published by AuConsolePostInitialise (notably /dev/graph)
 	 * use the global group table.  Initialize it before those nodes are
 	 * created so user-space compositor and GPU services receive the same
 	 * world-group ID as their credentials. */
 	AuCredGroupInitialize();
+	AuBootDiagFinish();
 	AuConsolePostInitialise(info);
+#ifdef __TARGET_BUILD_RPI5__
+	/* desktop smaller than the HDMI mode: stretched by the kernel */
+	AuRPI5DisplayInitialize(info);
+#endif
 	//AuConsoleBypassAuTextOut();
 
 	AuroraTimerInitialize();
@@ -266,9 +331,9 @@ void _AuMain(KERNEL_BOOT_INFO* info) {
 	/* initialize process token layer */
 	AuProcessTokenInitialize();
 
-#ifdef __TARGET_BOARD_RPI3__
-	XPT2046Initialise();
-#endif
+	/* Raspberry Pi 3: peripheral drivers (XPT2046 touch panel, SPI LCD,
+	 * dwc2 USB) are not started at boot for now; the HDMI framebuffer
+	 * from LittleBoot and the PL011 console are all that is needed */
 
 	/* initialize our basic requirement */
 #if defined(__TARGET_BOARD_QEMU_VIRT__) && !defined(__XENEVA_BYPASS_VIRTIO_INPUT__)
@@ -276,7 +341,7 @@ void _AuMain(KERNEL_BOOT_INFO* info) {
 	 * build these PCI functions belong to DCL's virtio scan instead. */
 //	AuVirtIOInputInitialize();
 #endif
-#ifdef __TARGET_BOARD_QEMU_VIRT__
+#if defined(__TARGET_BOARD_QEMU_VIRT__) || defined(__TARGET_BOARD_PC__)
 	/* qemu-xhci is independent of the virtio input pair: it owns the
 	 * usb-kbd/usb-tablet devices on the same machine and delivers their
 	 * HID reports through the native /dev/kybrd and /dev/mice queues.
@@ -349,11 +414,16 @@ void _AuMain(KERNEL_BOOT_INFO* info) {
 #elif __TARGET_BOARD_RPI3__
 	AuTextOut(
 		"[aurora]: Board Model : Raspberry Pi 3B+ (Xeneva Build %s - %s)\r\n", __DATE__, __TIME__);
+#elif __TARGET_BUILD_RPI5__
+	AuTextOut(
+		"[aurora]: Board Model : Raspberry Pi 5 (Xeneva Build %s - %s)\r\n", __DATE__, __TIME__);
 #elif __TARGET_BOARD_QEMU_VIRT__
 	UARTDebugOut(
 		"[aurora]: Board Model : QEMU Virt Machine (Xeneva Build %s - %s)\r\n", __DATE__, __TIME__);
+#elif __TARGET_BOARD_PC__
+	UARTDebugOut("[aurora]: Board Model : x86_64 PC (Xeneva Build %s - %s)\r\n", __DATE__, __TIME__);
 #endif
-	UARTDebugOut("[aurora]: starting xeneva (ARM64) please wait...\r\n");
+	UARTDebugOut("[aurora]: starting xeneva (%s) please wait...\r\n", XENEVA_KERNEL_ARCH);
 
 	/* clear out the lower half memory */
 	AuVmmngrBootFree();
@@ -364,20 +434,30 @@ void _AuMain(KERNEL_BOOT_INFO* info) {
 
 	AuSchedulerInitialize();
 
-#ifdef __TARGET_BOARD_QEMU_VIRT__
+	/* board driver threads (Raspberry Pi 3: XPT2046 touch sampling) */
+	AuAA64BoardPostSchedulerInitialize();
+
+#if defined(__TARGET_BOARD_QEMU_VIRT__) || defined(__TARGET_BOARD_PC__)
 	/* The controller is already enumerated. Starting the HID poll thread
 	 * here, after AuSchedulerInitialize(), ensures it survives the thread
 	 * list reset and receives CPU once the scheduler starts. */
 	AuXhciStartPolling();
+#endif
+#ifdef __TARGET_BOARD_QEMU_VIRT__
 	/* QEMU virt always has UART1 (a null backend under --no-bt), and the
 	 * gate does not add a USB Bluetooth dongle. Bt/host.c probes UART1,
 	 * then the virtio-serial function, then falls back to the in-guest
 	 * mock controller, which publishes /dev/bt0. */
 	AuBtInitialize();
 #endif
+
+	AuWeightStoreInitialize();
 	//AuEDFSelfTestStart();
 #ifdef __XENEVA_SOAK__
 	AuSoakStart();
+#endif
+#ifdef __XENEVA_SMP_SOAK__
+	AuSMPSoakStart();
 #endif
 
 	AuProcess* proc = AuCreateProcessSlot(0, "exec");

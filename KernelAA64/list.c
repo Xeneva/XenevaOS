@@ -33,7 +33,7 @@
 #include <Mm/kmalloc.h>
 #include <aucon.h>
 #include <_null.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 
 list_t* initialize_list() {
 	list_t* list = (list_t*)kmalloc(sizeof(list_t));

@@ -30,6 +30,7 @@
 **/
 
 #include <Sound/sound.h>
+#include <Sound/sndstats.h>
 #include <Mm/kmalloc.h>
 #include <Fs/vfs.h>
 #include <Fs/Dev/devfs.h>
@@ -46,6 +47,9 @@
 
 AuSound* _cards[AURORA_MAX_SOUND_CARDS];
 int au_sound_last_id = -1;
+/* where clients that chose no card play: a USB sound card while one is
+ * plugged in, else the first card registered; -1 with no card at all */
+static int au_sound_default = -1;
 
 static AuDSP* dsp_first;
 static AuDSP* dsp_last;
@@ -53,6 +57,11 @@ static uint8_t* mixbuf;
 
 static bool _audio_started_;
 static bool _audio_stopped_;
+
+/* master output level, 0..100, and the mute switch. Applied in software
+ * to every PCM block written to /dev/sound, so every card follows it */
+static volatile uint32_t au_sound_volume = 100;
+static volatile bool au_sound_muted = false;
 
 #define SOUND_REGISTER_SNDPLR	100
 #define SOUND_START_OUTPUT		102
@@ -140,13 +149,16 @@ static int _AuSoundGetFreeID() {
 	return -1;
 }
 
+static int snd_route(AuDSP* dsp);
+static int snd_is_usb(AuSound* card);
+
 /**
  * @brief AuSoundIOControl -- io control for sound file
  */
 int AuSoundIOControl(AuVFSNode* node, int code, void* arg) {
 	AuFileIOControl* _ioctl = (AuFileIOControl*)arg;
 
-	AA64Thread* thr = AuGetCurrentThread();
+	AuThread* thr = AuGetCurrentThread();
 	switch (code) {
 	case SOUND_REGISTER_SNDPLR: {
 		UARTDebugOut("Registering sound player \r\n");
@@ -181,6 +193,23 @@ int AuSoundIOControl(AuVFSNode* node, int code, void* arg) {
 		break;
 	}
 	case SOUND_SET_VOLUME: {
+		uint32_t vol = _ioctl->uint_1;
+		if (vol > 100)
+			vol = 100;
+		au_sound_volume = vol;
+		break;
+	}
+	case SOUND_GET_VOLUME: {
+		_ioctl->uint_1 = au_sound_volume;
+		_ioctl->uint_2 = au_sound_muted ? 1 : 0;
+		break;
+	}
+	case SOUND_MUTE_ENABLE: {
+		au_sound_muted = true;
+		break;
+	}
+	case SOUND_MUTE_DISABLE: {
+		au_sound_muted = false;
 		break;
 	}
 	case SOUND_UNREGISTER_SNDPLR: {
@@ -203,6 +232,22 @@ int AuSoundIOControl(AuVFSNode* node, int code, void* arg) {
 		break;
 	}
 
+	case AU_SOUND_GET_CARD_STATS: {
+		/* the card this player is heard on; only a USB card knows the
+		 * code, so no other driver's control() sees it */
+		AuDSP* dsp_ = AuSoundGetDSP(thr->thread_id);
+		AuSoundCardStats* st = (AuSoundCardStats*)_ioctl->ulong_1;
+		if (!dsp_ || !st)
+			return 1;
+		memset(st, 0, sizeof(AuSoundCardStats));
+		int cid = snd_route(dsp_);
+		if (cid == -1)
+			return 1;
+		strncpy(st->name, _cards[cid]->name, sizeof(st->name) - 1);
+		if (snd_is_usb(_cards[cid]) && _cards[cid]->control)
+			_cards[cid]->control(st, AU_SOUND_GET_CARD_STATS);
+		return 0;
+	}
 	case SOUND_GET_CARD_TOTALNUM: {
 		int total_card_count = 0;
 		for (int i = 0; i < AURORA_MAX_SOUND_CARDS; i++) {
@@ -230,22 +275,113 @@ static int snd_is_virtio(AuSound* card) {
 	return card && card->name[0] == 'v' && card->name[1] == 'i' && card->name[2] == 'r';
 }
 
+/* Pi headphone jack: its write waits for a free DMA period, so it is muted
+ * while bredr0 streams, like virtio. */
+static int snd_is_rpi_pwm(AuSound* card) {
+	return card && card->name[0] == 'r' && card->name[1] == 'p' && card->name[2] == 'i' &&
+		   card->name[3] == '3' && card->name[4] == '-' && card->name[5] == 'p';
+}
+
+/* a USB sound card ("usb-audio", Drivers/USB/usb-audio): plugged in to be
+ * heard, so it becomes the default output */
+static int snd_is_usb(AuSound* card) {
+	return card && card->name[0] == 'u' && card->name[1] == 's' && card->name[2] == 'b';
+}
+
+/* a new default output after the old one left: a USB card, else the first */
+static void snd_pick_default() {
+	au_sound_default = -1;
+	for (int i = 0; i < AURORA_MAX_SOUND_CARDS; i++) {
+		if (!_cards[i])
+			continue;
+		if (snd_is_usb(_cards[i])) {
+			au_sound_default = i;
+			return;
+		}
+		if (au_sound_default == -1)
+			au_sound_default = i;
+	}
+}
+
+/* the card a client's writes go to. One it picked by name (a card that
+ * existed when it registered) stays its card; one that picked none, picked
+ * an index before any card existed (a Pi 5 boots without a sound card) or
+ * lost its card plays on the default output. */
+static int snd_route(AuDSP* dsp) {
+	int id = dsp->_cardID;
+	bool valid = id >= 0 && id < AURORA_MAX_SOUND_CARDS && _cards[id];
+	if (valid && dsp->card_name[0])
+		return id;
+	if (au_sound_default != -1)
+		return au_sound_default;
+	return valid ? id : -1;
+}
+
 static int snd_is_bredr(AuSound* card) {
 	return card && card->name[0] == 'b' && card->name[1] == 'r' && card->name[2] == 'e' &&
 		   card->name[3] == 'd' && card->name[4] == 'r';
 }
 
+/**
+ * @brief snd_apply_gain -- copy a block of signed 16 bit PCM and scale it
+ * by the master level. The level follows a square curve so the slider
+ * steps sound even to the ear.
+ * @param src -- the block the client wrote
+ * @param length -- size of the block in bytes
+ * @return a kernel copy to be released with kfree, or NULL when the block
+ * plays unchanged
+ */
+static uint8_t* snd_apply_gain(const uint8_t* src, uint32_t length) {
+	uint32_t vol = au_sound_volume;
+	bool muted = au_sound_muted;
+	if (!muted && vol >= 100)
+		return NULL;
+	/* the software buffer path copies SND_BUFF_SZ bytes per write */
+	uint32_t alloc = length < SND_BUFF_SZ ? SND_BUFF_SZ : length;
+	uint8_t* out = (uint8_t*)kmalloc(alloc);
+	if (!out)
+		return NULL;
+	memset(out, 0, alloc);
+	if (muted || vol == 0)
+		return out;
+	/* gain in Q15: (vol / 100)^2 */
+	int32_t gain = (int32_t)((vol * vol * 32768u) / 10000u);
+	const int16_t* in = (const int16_t*)src;
+	int16_t* dst = (int16_t*)out;
+	uint32_t samples = length / sizeof(int16_t);
+	for (uint32_t i = 0; i < samples; i++)
+		dst[i] = (int16_t)(((int32_t)in[i] * gain) >> 15);
+	if (length & 1)
+		out[length - 1] = src[length - 1];
+	return out;
+}
+
+/**
+ * @brief AuSoundWriteBlock -- route one PCM block to the cards and the
+ * client's software buffer
+ */
+static size_t AuSoundWriteBlock(AuDSP* dsp, uint64_t* buffer, uint32_t length);
+
 size_t AuSoundWrite(AuVFSNode* fsys, AuVFSNode* file, uint64_t* buffer, uint32_t length) {
-	AA64Thread* t = AuGetCurrentThread();
+	AuThread* t = AuGetCurrentThread();
 	AuDSP* dsp = AuSoundGetDSP(t->thread_id);
 	if (!dsp)
 		return 0;
+	uint8_t* scaled = snd_apply_gain((const uint8_t*)buffer, length);
+	size_t ret = AuSoundWriteBlock(dsp, scaled ? (uint64_t*)scaled : buffer, length);
+	if (scaled)
+		kfree(scaled);
+	return ret;
+}
+
+static size_t AuSoundWriteBlock(AuDSP* dsp, uint64_t* buffer, uint32_t length) {
 	uint8_t* aligned_buf = (uint8_t*)buffer;
 	/** see if dps has card attached to it, also
 	 * verify if the card is in force write mode
 	 */
-	if (dsp->_cardID != -1) {
-		AuSound* card = _cards[dsp->_cardID];
+	int cid = snd_route(dsp);
+	if (cid != -1) {
+		AuSound* card = _cards[cid];
 		int i;
 		int bredr = 0;
 		for (i = 0; i < AURORA_MAX_SOUND_CARDS; i++) {
@@ -261,7 +397,7 @@ size_t AuSoundWrite(AuVFSNode* fsys, AuVFSNode* file, uint64_t* buffer, uint32_t
 				AuSound* other = _cards[i];
 				if (!other || !other->_force_write || !other->write)
 					continue;
-				if (snd_is_virtio(other))
+				if (snd_is_virtio(other) || snd_is_rpi_pwm(other))
 					continue;
 				other->write((uint8_t*)buffer, length);
 			}
@@ -271,7 +407,7 @@ size_t AuSoundWrite(AuVFSNode* fsys, AuVFSNode* file, uint64_t* buffer, uint32_t
 			card->write((uint8_t*)buffer, length);
 		for (i = 0; i < AURORA_MAX_SOUND_CARDS; i++) {
 			AuSound* other;
-			if (i == (int)dsp->_cardID)
+			if (i == cid)
 				continue;
 			other = _cards[i];
 			if (other && other->_force_write && other->write)
@@ -315,6 +451,7 @@ void AuSoundInitialise() {
 
 	dsp_first = NULL;
 	dsp_last = NULL;
+	au_sound_default = -1;
 
 	_audio_started_ = false;
 	_audio_stopped_ = false;
@@ -355,6 +492,8 @@ int AuSoundUnregisterCard(AuSound* snd) {
 		if (_cards[i] != snd)
 			continue;
 		_cards[i] = 0;
+		if (au_sound_default == i)
+			snd_pick_default();
 		int detached = 0;
 		for (AuDSP* dsp = dsp_first; dsp; dsp = dsp->next) {
 			if (dsp->_cardID == i) {
@@ -376,6 +515,10 @@ int AuSoundRegisterCard(AuSound* snd) {
 	}
 	_cards[index] = snd;
 	au_sound_last_id = index;
+	if (au_sound_default == -1 || snd_is_usb(snd)) {
+		au_sound_default = index;
+		UARTDebugOut("[sound]: card %d (%s) is the default output \r\n", index, snd->name);
+	}
 	/* clients that lost a card of this name come back to it */
 	int rebound = 0;
 	for (AuDSP* dsp = dsp_first; dsp; dsp = dsp->next) {

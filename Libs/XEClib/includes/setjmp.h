@@ -31,7 +31,12 @@
 
 #include <_xeneva.h>
 
+#ifdef ARCH_X64
+/* rbx rbp rdi rsi r12-r15 rsp rip, xmm6-xmm15, MXCSR, x87 CW: setjmp_x86_64.S */
+#define _JBLEN 32
+#else
 #define _JBLEN 9
+#endif
 typedef long long jmp_buf[_JBLEN];
 
 //#pragma pack(push,1)

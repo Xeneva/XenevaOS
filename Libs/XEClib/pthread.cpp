@@ -60,7 +60,11 @@ struct xe_futex_timespec {
 static inline void xe_spin_lock(volatile int* lock) {
 	while (__atomic_exchange_n(lock, 1, __ATOMIC_ACQUIRE)) {
 		while (__atomic_load_n(lock, __ATOMIC_RELAXED))
+#ifdef ARCH_X64
+			__asm__ __volatile__("pause" : : : "memory");
+#else
 			__asm__ __volatile__("yield" : : : "memory");
+#endif
 	}
 }
 

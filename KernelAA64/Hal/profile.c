@@ -29,7 +29,7 @@
 *
 **/
 
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 #include <Hal/AA64/profile.h>
 
 uint64_t AuProfileReadCycles() {

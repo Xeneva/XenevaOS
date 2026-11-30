@@ -34,7 +34,7 @@
 #include "dwc2_usbdev.h"
 #include <Drivers/uart.h>
 #include <string.h>
-#include <Hal/AA64/aa64cpu.h>
+#include <Hal/cpu.h>
 
 
 /**

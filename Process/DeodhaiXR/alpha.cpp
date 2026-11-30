@@ -31,14 +31,12 @@
 
 #include "deodxr.h"
 #include "alpha.h"
-#if defined(ARCH_ARM64)
-#include <arm_neon.h>
-#endif
+#include <xe_neon.h>
 #include "window.h"
 #include <stdlib.h>
 
 void __pixel_blend_neon(uint32_t* dst, const uint32_t* src, int width) {
-#if defined(ARCH_ARM64)
+#ifdef XE_NEON
 	int x = 0;
 	for (; x <= width - 4; x += 4) {
 		uint32x4_t src4 = vld1q_u32(src + x);
@@ -302,7 +300,7 @@ void _blend_scanline_glass_neon(uint32_t* canvas_row,
 								const uint32_t* blur_row,
 								int width) {
 	int x = 0;
-#if defined(ARCH_ARM64)
+#ifdef XE_NEON
 	for (; x <= width - 4; x += 4) {
 		uint32x4_t src4 = vld1q_u32(win_row + x);
 		uint32x4_t alpha = vshrq_n_u32(src4, 24);

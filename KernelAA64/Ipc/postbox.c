@@ -30,7 +30,7 @@
 **/
 
 #include <Ipc/postbox.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/sched.h>
 #include <Mm/kmalloc.h>
 #include <Mm/pmmngr.h>
 #include <Mm/vmmngr.h>
@@ -38,7 +38,7 @@
 #include <_null.h>
 #include <Fs/vfs.h>
 #include <Fs/Dev/devfs.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 #include <Drivers/uart.h>
 #include <aucon.h>
 #include <Cred/cred.h>
@@ -188,15 +188,20 @@ void PostBoxPutEvent(PostEvent* event) {
 		}
 	}
 
-	AA64Thread* thread = AuThreadFindByID(owner_id);
+	AuThread* thread = AuThreadFindByID(owner_id);
 	if (!thread)
 		thread = AuThreadFindByIDBlockList(owner_id);
+	if (!thread)
+		thread = AuThreadFindByIDSleepList(owner_id);
 
-	if (thread != NULL && thread->state == THREAD_STATE_BLOCKED) {
+	if (thread != NULL) {
 		/* sometime i don't know, this happens */
 		if (strcmp(thread->name, "exec") == 0)
 			return;
-		AuUnblockThread(thread);
+		/* the owner may be running on another core between finding its
+		 * box empty and pausing: unpark wakes it if blocked, else leaves
+		 * a token so that pause returns at once (no lost wakeup) */
+		AuThreadUnpark(thread);
 	}
 
 	return;
@@ -209,7 +214,7 @@ void PostBoxPutEvent(PostEvent* event) {
  * @param root -- is this post box is root
  * @param curr_thread -- Pointer to current thread
  */
-int PostBoxGetEvent(PostEvent* event, bool root, AA64Thread* curr_thread) {
+int PostBoxGetEvent(PostEvent* event, bool root, AuThread* curr_thread) {
 	int ret_code = POSTBOX_NO_EVENT;
 	uint16_t owner_id = 0;
 	if (root)
@@ -245,7 +250,7 @@ int PostBoxGetEvent(PostEvent* event, bool root, AA64Thread* curr_thread) {
  */
 int PostBoxIOControl(AuVFSNode* file, int code, void* arg) {
 	int ret_code = 1;
-	AA64Thread* curr_thr = AuGetCurrentThread();
+	AuThread* curr_thr = AuGetCurrentThread();
 	if (!curr_thr)
 		return 0;
 	switch (code) {

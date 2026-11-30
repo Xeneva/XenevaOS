@@ -826,9 +826,13 @@ extern void store_x3_x7(uint8_t* buffer);
 
 int _sprintf(char* output, const char* format, ...) {
 	va_list list;
+#ifdef ARCH_X64
+	va_start(list, format);
+#else
 	uint8_t buffer[192];
 	store_x2_x7(buffer);
 	list = (va_list)buffer;
+#endif
 	int len = 0;
 	len = _xeprint(output, MAX_STRING_LENGTH, format, list);
 	va_end(list);
@@ -837,9 +841,13 @@ int _sprintf(char* output, const char* format, ...) {
 
 int _snprintf(char* output, size_t sz, const char* format, ...) {
 	va_list list;
+#ifdef ARCH_X64
+	va_start(list, format);
+#else
 	uint8_t buffer[192];
 	store_x3_x7(buffer);
 	list = (va_list)buffer;
+#endif
 	int len = 0;
 	memset(output, 0, sz);
 	len = _xeprint(output, MAX_STRING_LENGTH, format, list);

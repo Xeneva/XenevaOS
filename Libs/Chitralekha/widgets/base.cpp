@@ -35,6 +35,7 @@
 #include "../font.h"
 #include "../keycode.h"
 #include "icon.h"
+#include "../maibra/chmaibra.h"
 
 ChitralekhaApp* baseapp;
 
@@ -70,6 +71,8 @@ ChitralekhaApp* ChitralekhaStartApp(int argc, char* argv[]) {
 
 	ChitralekhaKeyInitialise();
 	ChInitialiseDefaultIcons();
+	/* every app opens the Maibra node: it can send widgets from now on */
+	ChMaibraStart(app);
 	return app;
 }
 

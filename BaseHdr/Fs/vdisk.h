@@ -65,6 +65,21 @@ typedef int(*vdisk_write) (struct _VDISK_ *disk, uint64_t lba, uint32_t count, u
  * driver built against an older copy of this header leaves Flush
  * uninitialized and AuVDiskFlushAll() jumps to garbage on shutdown --axiss */
 typedef int(*vdisk_flush) (struct _VDISK_ *disk);
+/* Optional asynchronous reads, for drivers with a polled queue (NVMe), used
+ * by the LLM weight loader to overlap device reads with decompression.
+ * Added at the end of AuVDisk for the same reason as Flush; NULL means the
+ * driver only does synchronous Read.
+ *
+ * SubmitRead queues a read of `count` blocks at `lba` into `buffer` (a
+ * direct-mapped kernel buffer, as for Read) and returns 0 with *tag set,
+ * VDISK_IO_BUSY when no queue slot is free (poll something and retry), or
+ * another negative value on error. PollIO reaps completions and returns
+ * 1 once the request finished OK, 0 while it is in flight, negative if it
+ * failed; after a non-zero result the tag is free again. */
+#define VDISK_IO_BUSY  (-2)
+typedef int(*vdisk_submit_read) (struct _VDISK_ *disk, uint64_t lba, uint32_t count,
+	uint64_t* buffer, uint32_t* tag);
+typedef int(*vdisk_poll_io) (struct _VDISK_ *disk, uint32_t tag);
 
 /* will needed in future */
 typedef struct _au_partition_data_ {
@@ -123,12 +138,12 @@ typedef struct _VDISK_ {
 	/* Set while the file system node is attached to the VFS.  An explicit
 	 * unmount clears it but keeps the reserved mount letter. */
 	uint8_t mounted;
+	/* optional asynchronous reads, see vdisk_submit_read above */
+	vdisk_submit_read SubmitRead;
+	vdisk_poll_io PollIO;
 }AuVDisk;
 //#pragma pack(pop)
 
-#ifdef ARCH_X64
-#pragma pack(push,1)
-#endif
 typedef struct _vdisk_info_ {
 	char diskname[40];
 	char serialNumber[20];
@@ -137,22 +152,13 @@ typedef struct _vdisk_info_ {
 	uint64_t maxBlocks;
 	uint64_t blocksSize;
 }AuVDiskInfo;
-#ifdef ARCH_X64
-#pragma pack(pop)
-#endif
 
-#ifdef ARCH_X64
-#pragma pack(push,1)
-#endif
 typedef struct _vdisk_partition_info_ {
 	char mountedName[32];
 	GUID partitionGUID;
 	GUID uniqueGUID;
 	uint64_t startingLBA;
 }AuVDiskPartitionInfo;
-#ifdef ARCH_X64
-#pragma pack(pop)
-#endif
 
 
 

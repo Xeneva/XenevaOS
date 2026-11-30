@@ -30,15 +30,15 @@
 **/
 
 #include <pcie.h>
-#include <Hal/AA64/aa64lowlevel.h>
-#include <Hal/AA64/gic.h>
+#include <Hal/lowlevel.h>
+#include <Hal/irqctl.h>
 #include <Fs/Dev/devinput.h>
 #include <Drivers/virtio.h>
 #include <Drivers/uart.h>
 #include <Mm/pmmngr.h>
 #include <aucon.h>
 #include <Mm/vmmngr.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/sched.h>
 #include <string.h>
 #include <aubuiltin.h>
 

@@ -30,7 +30,7 @@
 #include <Log/klog.h>
 #include <stdint.h>
 #include <string.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 #include <timer.h>
 #include <Log/_print.h>
 #include <aucon.h>
@@ -151,8 +151,14 @@ extern void store_x2_x7(uint8_t* buffer);
  * @param fmt -- formatted string
  */
 void BPrintK(BLogLevel level, const char* fmt, ...) {
+#ifdef ARCH_X64
+	va_list va;
+	va_start(va, fmt);
+	uint8_t* buffer = (uint8_t*)va;
+#else
 	uint8_t buffer[192];
 	store_x2_x7(buffer);
+#endif
 
 	char line[LOG_LINE_MAX];
 

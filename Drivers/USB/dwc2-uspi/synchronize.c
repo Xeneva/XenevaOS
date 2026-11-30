@@ -20,7 +20,7 @@
 #include "uspi/synchronize.h"
 #include "uspi/types.h"
 #include "uspi/assert.h"
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 
 #ifndef ARCH_ARM64
 	#define	EnableInterrupts()	__asm volatile ("cpsie i")

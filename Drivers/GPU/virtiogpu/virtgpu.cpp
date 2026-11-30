@@ -38,11 +38,11 @@
 #include <Mm/vmmngr.h>
 #include <Mm/pmmngr.h>
 #include <Mm/kmalloc.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 #include <string.h>
 #include "virtiogpu.h"
 #include "virtscreen.h"
-#include <Hal/AA64/gic.h>
+#include <Hal/irqctl.h>
 #include <Fs/vfs.h>
 #include <Fs/Dev/devfs.h>
 #include "cmd2d.h"

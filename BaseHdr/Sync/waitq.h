@@ -31,13 +31,13 @@
 #define __WAIT_QUEUE_H__
 
 #include <stdint.h>
-#include <Hal/AA64/aa64cpu.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/cpu.h>
+#include <Hal/sched.h>
 
 struct _au_wait_queue;
 
 typedef struct _au_waitq_entry_ {
-	AA64Thread* thread;
+	AuThread* thread;
 	void* data;
 	struct _au_wait_queue* queue;
 	struct _au_waitq_entry_* next;

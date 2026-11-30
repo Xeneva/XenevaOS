@@ -36,7 +36,7 @@
 #include <process.h>
 #include <Fs/vfs.h>
 #include <Drivers/uart.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 #include <aucon.h>
 
 /** global group ID's for kernel use **/
@@ -196,7 +196,7 @@ GID_NUM AuCredGetGroupID(uint8_t category) {
  * @param gid -- groupd id number
  */
 int AuCredChangeID(int fd, UID_NUM uid, GID_NUM gid) {
-	AA64Thread* current_thr = AuGetCurrentThread();
+	AuThread* current_thr = AuGetCurrentThread();
 	AuProcess* proc = AuProcessFindThread(current_thr);
 	/* a secondary thread is not its process's main thread */
 	if (!proc)
@@ -229,7 +229,7 @@ int AuCredChangeID(int fd, UID_NUM uid, GID_NUM gid) {
  * @param sgid -- sgid number
  */
 int AuCredAddSGroup(int proc_id, int sgid) {
-	AA64Thread* current_thr = AuGetCurrentThread();
+	AuThread* current_thr = AuGetCurrentThread();
 	AuProcess* proc = AuProcessFindThread(current_thr);
 	/* a secondary thread is not its process's main thread */
 	if (!proc)
@@ -262,7 +262,7 @@ int AuCredAddSGroup(int proc_id, int sgid) {
  * @param cap -- capability to add
  */
 int AuCredSetCap(int proc_id, int cap) {
-	AA64Thread* current_thr = AuGetCurrentThread();
+	AuThread* current_thr = AuGetCurrentThread();
 	AuProcess* proc = AuProcessFindThread(current_thr);
 	/* a secondary thread is not its process's main thread */
 	if (!proc)
@@ -289,7 +289,7 @@ int AuCredSetCap(int proc_id, int cap) {
  * @param proc_id -- process id, zero for current process
  */
 int AuCredGetCap(int proc_id) {
-	AA64Thread* current_thr = AuGetCurrentThread();
+	AuThread* current_thr = AuGetCurrentThread();
 	AuProcess* proc = AuProcessFindThread(current_thr);
 	/* a secondary thread is not its process's main thread */
 	if (!proc)
@@ -359,7 +359,7 @@ int AuCredCheckPermissions(AuVFSNode* node, AuProcCredentials* cred) {
  * @param uid -- User id
  */
 int AuSetUID(int proc_id, UID_NUM uid) {
-	AA64Thread* current_thr = AuGetCurrentThread();
+	AuThread* current_thr = AuGetCurrentThread();
 	AuProcess* caller = AuProcessFindThread(current_thr);
 	AuProcess* proc;
 
@@ -406,7 +406,7 @@ int AuSetUID(int proc_id, UID_NUM uid) {
  * @param uid -- User id
  */
 int AuSetGID(int proc_id, GID_NUM gid) {
-	AA64Thread* current_thr = AuGetCurrentThread();
+	AuThread* current_thr = AuGetCurrentThread();
 	AuProcess* caller = AuProcessFindThread(current_thr);
 	AuProcess* proc;
 

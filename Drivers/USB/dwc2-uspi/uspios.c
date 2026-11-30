@@ -21,12 +21,12 @@
 
 #include "uspios.h"
 #include <Mm/kmalloc.h>
-#include <Hal/AA64/aa64cpu.h>
+#include <Hal/cpu.h>
 #include <Drivers/uart.h>
 #include <Board/RPI3bp/rpi3bp.h>
-#include <Hal/AA64/gic.h>
-#include <Hal/AA64/aa64cpu.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/irqctl.h>
+#include <Hal/cpu.h>
+#include <Hal/lowlevel.h>
 
 void* malloc(unsigned nSize) {
 	return kmalloc(nSize);

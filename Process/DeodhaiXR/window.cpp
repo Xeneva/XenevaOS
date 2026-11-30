@@ -103,13 +103,36 @@ void ReleaseWindowEffects(Window* win) {
 #endif
 }
 
+/**
+ * @brief WindowStretchCopy -- nearest neighbour copy of one pixel buffer
+ * into another of a different size
+ * @param dst -- destination buffer, dstW x dstH
+ * @param src -- source buffer, srcW x srcH
+ */
+static void WindowStretchCopy(uint32_t* dst, int dstW, int dstH, const uint32_t* src, int srcW, int srcH) {
+	uint32_t xstep = (uint32_t)(((uint64_t)(uint32_t)srcW << 16) / (uint32_t)dstW);
+	uint32_t ystep = (uint32_t)(((uint64_t)(uint32_t)srcH << 16) / (uint32_t)dstH);
+	for (int y = 0; y < dstH; y++) {
+		const uint32_t* srow = src + (size_t)((((uint64_t)y * ystep) >> 16)) * srcW;
+		uint32_t* drow = dst + (size_t)y * dstW;
+		uint32_t xpos = 0;
+		for (int x = 0; x < dstW; x++, xpos += xstep)
+			drow[x] = srow[xpos >> 16];
+	}
+}
+
 bool ResizeWindowBackBuffer(Window* win, int width, int height) {
 	uint16_t key = 0;
 	size_t bytes = (size_t)width * height * sizeof(uint32_t);
 	uint32_t* buffer = (uint32_t*)CreateNewBackBuffer(win->ownerId, bytes, &key);
 	if (!buffer)
 		return false;
-	memset(buffer, 0, bytes);
+	/* the new buffer starts as the old contents stretched to the new size,
+	 * so the window does not flash empty before the client repaints */
+	if (win->backBuffer && win->originalW > 0 && win->originalH > 0)
+		WindowStretchCopy(buffer, width, height, win->backBuffer, win->originalW, win->originalH);
+	else
+		memset(buffer, 0, bytes);
 	_KeUnmapSharedMem(win->backBufferKey);
 	win->backBuffer = buffer;
 	win->backBufferKey = key;
@@ -218,6 +241,7 @@ Window* CreateWindow(int x, int y, int w, int h, uint16_t flags, uint16_t ownerI
 	shwin->hide = false;
 	shwin->alphaValue = 1.0;
 	shwin->zoomed = false;
+	shwin->maximized = false;
 	win->handle = DeodhaiAllocateNewHandle();
 	if (flags & WINDOW_FLAG_GLASS) {
 		win->glassBlur = (uint32_t*)_KeMemMap(

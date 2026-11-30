@@ -1,0 +1,69 @@
+/* Xeneva freestanding C++ shim for HarfBuzz: the type traits it uses, on
+ * clang's built-in trait functions */
+#pragma once
+#include <stddef.h>
+namespace std {
+template <class T, T v> struct integral_constant {
+	static constexpr T value = v;
+	typedef T value_type;
+	typedef integral_constant type;
+	constexpr operator value_type() const { return value; }
+};
+typedef integral_constant<bool, true> true_type;
+typedef integral_constant<bool, false> false_type;
+
+template <bool B, class T, class F> struct conditional { typedef T type; };
+template <class T, class F> struct conditional<false, T, F> { typedef F type; };
+template <bool B, class T = void> struct enable_if {};
+template <class T> struct enable_if<true, T> { typedef T type; };
+
+template <class T> struct remove_reference { typedef T type; };
+template <class T> struct remove_reference<T&> { typedef T type; };
+template <class T> struct remove_reference<T&&> { typedef T type; };
+template <class T> struct remove_const { typedef T type; };
+template <class T> struct remove_const<const T> { typedef T type; };
+template <class T> struct remove_volatile { typedef T type; };
+template <class T> struct remove_volatile<volatile T> { typedef T type; };
+template <class T> struct remove_cv { typedef typename remove_volatile<typename remove_const<T>::type>::type type; };
+template <class T> struct remove_extent { typedef T type; };
+template <class T> struct remove_extent<T[]> { typedef T type; };
+template <class T, size_t N> struct remove_extent<T[N]> { typedef T type; };
+template <class T> struct add_pointer { typedef typename remove_reference<T>::type* type; };
+template <class T> struct add_const { typedef const T type; };
+template <class T> struct add_lvalue_reference { typedef T& type; };
+template <> struct add_lvalue_reference<void> { typedef void type; };
+template <class T> struct add_rvalue_reference { typedef T&& type; };
+template <> struct add_rvalue_reference<void> { typedef void type; };
+
+template <class T> struct is_array : integral_constant<bool, __is_array(T)> {};
+template <class T> struct is_function : integral_constant<bool, __is_function(T)> {};
+template <class T> struct decay {
+	typedef typename remove_reference<T>::type U;
+	typedef typename conditional<__is_array(U), typename remove_extent<U>::type*,
+		typename conditional<__is_function(U), typename add_pointer<U>::type, typename remove_cv<U>::type>::type>::type type;
+};
+
+template <class T> struct is_integral : integral_constant<bool, __is_integral(T)> {};
+template <class T> struct is_floating_point : integral_constant<bool, __is_floating_point(T)> {};
+template <class T> struct is_signed : integral_constant<bool, __is_signed(T)> {};
+template <class T> struct is_reference : integral_constant<bool, __is_reference(T)> {};
+template <class T> struct is_const : integral_constant<bool, __is_const(T)> {};
+template <class A, class B> struct is_same : false_type {};
+template <class A> struct is_same<A, A> : true_type {};
+template <class F, class T> struct is_convertible : integral_constant<bool, __is_convertible_to(F, T)> {};
+template <class T> struct is_trivially_destructible : integral_constant<bool, __is_trivially_destructible(T)> {};
+template <class T> struct is_trivially_copyable : integral_constant<bool, __is_trivially_copyable(T)> {};
+template <class T, class... A> struct is_constructible : integral_constant<bool, __is_constructible(T, A...)> {};
+template <class T, class... A> struct is_trivially_constructible : integral_constant<bool, __is_trivially_constructible(T, A...)> {};
+template <class T> struct is_default_constructible : integral_constant<bool, __is_constructible(T)> {};
+template <class T> struct is_copy_constructible
+	: integral_constant<bool, __is_constructible(T, typename add_lvalue_reference<typename add_const<T>::type>::type)> {};
+template <class T> struct is_trivially_copy_constructible
+	: integral_constant<bool, __is_trivially_constructible(T, typename add_lvalue_reference<typename add_const<T>::type>::type)> {};
+template <class T> struct is_copy_assignable
+	: integral_constant<bool, __is_assignable(typename add_lvalue_reference<T>::type,
+		typename add_lvalue_reference<typename add_const<T>::type>::type)> {};
+template <class T> struct is_trivially_copy_assignable
+	: integral_constant<bool, __is_trivially_assignable(typename add_lvalue_reference<T>::type,
+		typename add_lvalue_reference<typename add_const<T>::type>::type)> {};
+}

@@ -59,7 +59,7 @@
  * in user mode with 0 in x0/x6; this function only returns for immediate
  * failures (EAGAIN/EINVAL).
  */
-extern int AuFutexWait(AuProcess* proc, AA64Thread* thr, uint32_t* uaddr,
+extern int AuFutexWait(AuProcess* proc, AuThread* thr, uint32_t* uaddr,
 					   uint32_t val, uint32_t bitset, int timed,
 					   uint64_t timeout_ms);
 

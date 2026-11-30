@@ -31,7 +31,7 @@
 #include <bordoisila_ptr.h>
 #include <Log/klog.h>
 #include <Log/_print.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/sched.h>
 #include <timer.h>
 #include <Fs/vfs.h>
 #include <process.h>
@@ -42,7 +42,7 @@
 
 #define POLL_MAX_FD_MONITOR 1024
 
-AuVFSNode* AuPollGetFile(AA64Thread* thr, int fd) {
+AuVFSNode* AuPollGetFile(AuThread* thr, int fd) {
 	if (!thr)
 		return NULL;
 	if (fd == -1)
@@ -102,7 +102,7 @@ int AuPoll(_AuUser_PollFD fds[], nfds_t num_fd, int timeout) {
 		return -1;
 	}
 
-	AA64Thread* curr_thr = AuGetCurrentThread();
+	AuThread* curr_thr = AuGetCurrentThread();
 
 	_AuUser_PollFD* _kfds = (_AuUser_PollFD*)kmalloc(sizeof(_AuUser_PollFD) * num_fd);
 	memset(_kfds, 0, sizeof(_AuUser_PollFD) * num_fd);

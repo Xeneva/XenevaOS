@@ -32,7 +32,7 @@
 #include <Net/socket.h>
 #include <Net/ipv4.h>
 #include <Net/ipv6.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 #include <Mm/kmalloc.h>
 #include <string.h>
 #include <_null.h>
@@ -43,7 +43,7 @@
 #include <aucon.h>
 #include <Net/route.h>
 #include <Net/netfilter.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/sched.h>
 #include <Hal/AA64/profile.h>
 #include <process.h>
 
@@ -135,7 +135,7 @@ int AuRawSocketSend(AuSocket* sock, msghdr* msg, int flags) {
 #define SOL_SOCKET 0
 
 AuSocket* AuSocketFromFd(int sockfd) {
-	AA64Thread* thr;
+	AuThread* thr;
 	AuProcess* proc;
 	AuVFSNode* node;
 
@@ -198,7 +198,7 @@ int AuSocketCopyMsgName(msghdr* msg, const void* src, socklen_t srclen) {
 }
 
 int AuSocketInstallFd(AuSocket* sock, const char* name,
-	int (*closefn)(AuVFSNode*, AuVFSNode*)) {	AA64Thread* thr;
+	int (*closefn)(AuVFSNode*, AuVFSNode*)) {	AuThread* thr;
 	AuProcess* proc;
 	AuVFSNode* node;
 	int fd;
@@ -440,7 +440,7 @@ void AuSocketWakeAccept(AuSocket* sock) {
 
 void AuSocketWaitSlice(AuWaitQueue* q, uint64_t ms) {
 	AuWaitQEntry e;
-	AA64Thread* thr = AuGetCurrentThread();
+	AuThread* thr = AuGetCurrentThread();
 
 	if (!q || !thr)
 		return;

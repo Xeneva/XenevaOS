@@ -31,11 +31,8 @@
 #define __CLEAN_H__
 
 #include <process.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/sched.h>
 
-#ifdef ARCH_X64
-#include <Hal/x86_64_sched.h>
-#endif
 #include <stdint.h>
 
 /**
@@ -51,5 +48,5 @@ extern void AuProcessClean(AuProcess* parent, AuProcess* killable);
  * @param thread -- pointer to killable thread
  * @param thread_id -- sub thread id
  */
-extern void AuExitSubThread(AuProcess* proc, AA64Thread* thread, int thread_id);
+extern void AuExitSubThread(AuProcess* proc, AuThread* thread, int thread_id);
 #endif

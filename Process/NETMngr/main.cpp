@@ -36,6 +36,8 @@
 #include <string.h>
 #include <stdlib.h>
 #include <sys/socket.h>
+#include <sys/_ketime.h>
+#include <sys/ctrlsettings.h>
 
 /*
  * ===========================================================================
@@ -262,35 +264,255 @@ void ip_ntoa(uint32_t src_addr, char* out) {
 /*
 * main -- main entry
 */
-int main(int argc, char* argv[]) {
-	printf("\nNetwork Manager Started ...\n");
-	printf("Identifying Network...\n");
-	_KePrint("Network manager started \r\n");
-	/* for now we have only ethernet driver, so
-	 * we will use that
-	 */
-	int e1000 = _KeOpenFile("/dev/net/virtio-net", FILE_OPEN_READ_ONLY);
-	if (e1000 < 0) {
-		printf("netmngr: virtio-net is not open\n");
-		return 1;
+/* DHCP options are padded to this: 236 fixed + 4 magic + 60 = the 300
+ * byte BOOTP minimum some servers insist on */
+#define DHCP_OPT_LEN 60
+#define DHCP_RESEND_POLLS 30 /* x 100 ms */
+#define DHCP_MAX_SENDS 6
+
+static uint32_t dhcp_offered;
+static uint32_t dhcp_server;
+
+/* option 53 (message type) of a received packet, 0 if absent */
+static uint8_t dhcp_msg_type(DHCPPack* dhcp, int optlen, uint32_t* server) {
+	uint8_t* opt = dhcp->options;
+	uint8_t type = 0;
+	int i = 0;
+	while (i < optlen && opt[i] != 255) {
+		if (opt[i] == 0) {
+			i++;
+			continue;
+		}
+		if (i + 1 >= optlen)
+			break;
+		uint8_t t = opt[i], l = opt[i + 1];
+		if (i + 2 + l > optlen)
+			break;
+		if (t == 53 && l >= 1)
+			type = opt[i + 2];
+		if (t == 54 && l == 4 && server)
+			memcpy(server, &opt[i + 2], 4);
+		i += 2 + l;
+	}
+	return type;
+}
+
+/* stage 1: DISCOVER; stage 2: REQUEST for the offered address */
+static void dhcp_send(int sock_fd, int stage) {
+	uint8_t payload[DHCP_OPT_LEN];
+	int n = 0;
+	memset(payload, 0, sizeof(payload));
+	payload[n++] = 53;
+	payload[n++] = 1;
+	payload[n++] = stage == 1 ? 1 : 3;
+	if (stage == 2) {
+		payload[n++] = 50; /* requested address */
+		payload[n++] = 4;
+		memcpy(&payload[n], &dhcp_offered, 4);
+		n += 4;
+		if (dhcp_server) {
+			payload[n++] = 54; /* server identifier (RFC 2131 SELECTING) */
+			payload[n++] = 4;
+			memcpy(&payload[n], &dhcp_server, 4);
+			n += 4;
+		}
+	}
+	payload[n++] = 55; /* parameters: subnet, router, DNS */
+	payload[n++] = 3;
+	payload[n++] = 1;
+	payload[n++] = 3;
+	payload[n++] = 6;
+	payload[n++] = 255;
+	Ethernet* eth = fillDHCP(payload, DHCP_OPT_LEN);
+	uint32_t totalsz = sizeof(Ethernet) + sizeof(IPV4) + sizeof(UDPPack) + sizeof(DHCPPack) + DHCP_OPT_LEN;
+	socket_send(sock_fd, eth, totalsz, 0);
+	ClearDHCP(eth);
+}
+
+/**
+ * @brief ControlNetworkParseAddress -- dotted IPv4 text to the NIC (wire)
+ * byte order used by NET_SET_IPV4_ADDRESS
+ * @return true for a valid address
+ */
+static bool ControlNetworkParseAddress(const char* text, uint32_t* out) {
+	uint32_t part[4];
+	int n = 0;
+	const char* p = text;
+	if (!p || !*p)
+		return false;
+	while (n < 4) {
+		if (*p < '0' || *p > '9')
+			return false;
+		uint32_t v = 0;
+		while (*p >= '0' && *p <= '9') {
+			v = v * 10 + (uint32_t)(*p++ - '0');
+			if (v > 255)
+				return false;
+		}
+		part[n++] = v;
+		if (n < 4) {
+			if (*p != '.')
+				return false;
+			p++;
+		}
+	}
+	if (*p)
+		return false;
+	*out = part[3] << 24 | part[2] << 16 | part[1] << 8 | part[0];
+	return true;
+}
+
+/**
+ * @brief ControlNetworkFormatAddress -- NIC byte order address to dotted text
+ */
+static void ControlNetworkFormatAddress(uint32_t addr, char* out, int cap) {
+	snprintf(out, (size_t)cap, "%u.%u.%u.%u", addr & 0xFF, (addr >> 8) & 0xFF, (addr >> 16) & 0xFF, addr >> 24);
+}
+
+/**
+ * @brief ControlNetworkApplyDns -- DNS servers chosen in Control replace the
+ * ones from DHCP when the DNS mode is manual
+ */
+static void ControlNetworkApplyDns(int sock_fd) {
+	const char* mode = ControlSettingsGet("net.dns.mode", "auto");
+	if (strcmp(mode, "manual") != 0)
+		return;
+	char body[160];
+	int len = 0;
+	const char* keys[2] = { "net.dns.server1", "net.dns.server2" };
+	for (int i = 0; i < 2; i++) {
+		uint32_t addr = 0;
+		if (!ControlNetworkParseAddress(ControlSettingsGet(keys[i], ""), &addr))
+			continue;
+		XEDNSEntry dns;
+		dns.index = i + 1;
+		dns.address = addr;
+		_KeFileIoControl(sock_fd, SOCK_ADD_DNS_SERVER, &dns);
+		char text[16];
+		ControlNetworkFormatAddress(addr, text, sizeof(text));
+		len += snprintf(body + len, sizeof(body) - (size_t)len, "nameserver %s\n", text);
+	}
+	if (!len)
+		return;
+	FILE* rf = fopen("/resolv.cnf", "w+");
+	if (rf) {
+		fwrite(body, 1, (size_t)len, rf);
+		fclose(rf);
+	}
+	_KePrint("[netmngr]: manual DNS servers applied\r\n");
+}
+
+/**
+ * @brief ControlNetworkApplySaved -- a static address saved in Control for
+ * this interface replaces DHCP
+ * @return true when the interface was configured statically
+ */
+static bool ControlNetworkApplySaved(int nic, int sock_fd, const char* ifname, XERouteEntry* rtentry) {
+	char key[CONTROL_SETTINGS_KEY_MAX];
+	snprintf(key, sizeof(key), "net.%s.mode", ifname);
+	if (strcmp(ControlSettingsGet(key, "dhcp"), "static") != 0)
+		return false;
+	uint32_t addr = 0, mask = 0, gateway = 0;
+	snprintf(key, sizeof(key), "net.%s.address", ifname);
+	if (!ControlNetworkParseAddress(ControlSettingsGet(key, ""), &addr))
+		return false;
+	snprintf(key, sizeof(key), "net.%s.netmask", ifname);
+	if (!ControlNetworkParseAddress(ControlSettingsGet(key, ""), &mask))
+		mask = 0x00FFFFFF;
+	snprintf(key, sizeof(key), "net.%s.gateway", ifname);
+	ControlNetworkParseAddress(ControlSettingsGet(key, ""), &gateway);
+
+	/* the connected route of the previous address goes away first */
+	uint32_t oldAddr = 0, oldMask = 0;
+	_KeFileIoControl(nic, NET_GET_IPV4_ADDRESS, &oldAddr);
+	_KeFileIoControl(nic, NET_GET_SUBNET_MASK, &oldMask);
+	if (oldAddr && oldMask && ((oldAddr & oldMask) != (addr & mask) || oldMask != mask)) {
+		rtentry->dest = oldAddr & oldMask;
+		rtentry->netmask = oldMask;
+		_KeFileIoControl(sock_fd, SOCK_ROUTE_TABLE_DELETE, rtentry);
 	}
 
-	_KePrint("e1000 opened %d \r\n", e1000);
-	_KeFileIoControl(e1000, NET_GET_HARDWARE_ADDRESS, mac);
+	_KeFileIoControl(nic, NET_SET_IPV4_ADDRESS, &addr);
+	_KeFileIoControl(nic, NET_SET_SUBNET_MASK, &mask);
+	_KeFileIoControl(nic, NET_SET_GATEWAY_ADDRESS, &gateway);
 
-	_KePrint("Mac address retreived \r\n");
+	rtentry->dest = addr & mask;
+	rtentry->netmask = mask;
+	rtentry->ifaddress = addr;
+	rtentry->gateway = 0;
+	rtentry->flags = RTF_UP | RTF_CONNECTED;
+	_KeFileIoControl(sock_fd, SOCK_ROUTE_TABLE_ADD, rtentry);
+	if (gateway) {
+		rtentry->dest = 0;
+		rtentry->netmask = 0;
+		rtentry->ifaddress = addr;
+		rtentry->gateway = gateway;
+		rtentry->flags = RTF_UP | RTF_GATEWAY;
+		_KeFileIoControl(sock_fd, SOCK_ROUTE_TABLE_ADD, rtentry);
+	}
+	char text[16];
+	ControlNetworkFormatAddress(addr, text, sizeof(text));
+	_KePrint("[netmngr]: %s static address %s\r\n", ifname, text);
+	return true;
+}
+
+/*
+ * netmngr [ifname] -- DHCP for one interface. Without an argument it
+ * configures virtio-net and stays resident (the QEMU flow, unchanged);
+ * with one (netmngr wlan0, started after a Wi-Fi connect) it exits when
+ * the lease is in or the server never answered
+ */
+int main(int argc, char* argv[]) {
+	char ifname[16];
+	char devpath[40];
+	bool per_if = false;
+	strcpy(ifname, "virtio-net");
+	/* loaders differ in whether argv[0] is the program path: take the
+	 * first argument that looks like an interface name */
+	for (int i = 0; i < argc; i++) {
+		const char* a = argv[i];
+		size_t n = a ? strlen(a) : 0;
+		if (!n || a[0] == '/' || a[0] == '-' || (n > 4 && !strcmp(a + n - 4, ".exe")) || n >= sizeof(ifname))
+			continue;
+		if (!strcmp(a, "netmngr"))
+			continue;
+		strcpy(ifname, a);
+		per_if = true;
+		break;
+	}
+	snprintf(devpath, sizeof(devpath), "/dev/net/%s", ifname);
+
+	printf("\nNetwork Manager Started ...\n");
+	_KePrint("[netmngr]: DHCP on %s \r\n", ifname);
+	int nic = _KeOpenFile(devpath, FILE_OPEN_READ_ONLY);
+	if (nic < 0) {
+		printf("netmngr: %s is not open\n", devpath);
+		_KePrint("[netmngr]: %s is not open \r\n", devpath);
+		return 1;
+	}
+	_KeFileIoControl(nic, NET_GET_HARDWARE_ADDRESS, mac);
 
 	int sock_fd = socket(AF_RAW, SOCK_RAW, 0);
-
-	char ifname[12];
-	strcpy(ifname, "virtio-net");
-
 	socket_setopt(sock_fd, SOL_SOCKET, SO_BINDTODEVICE, ifname, strlen(ifname) + 1);
 
 	XERouteEntry* rtentry = (XERouteEntry*)malloc(sizeof(XERouteEntry));
 	memset(rtentry, 0, sizeof(XERouteEntry));
 	rtentry->ifname = (char*)malloc(16);
-	strcpy(rtentry->ifname, "virtio-net");
+	strcpy(rtentry->ifname, ifname);
+
+	/* a static address saved in Control skips DHCP */
+	if (ControlNetworkApplySaved(nic, sock_fd, ifname, rtentry)) {
+		ControlNetworkApplyDns(sock_fd);
+		free(rtentry->ifname);
+		free(rtentry);
+		if (per_if) {
+			_KeCloseFile(sock_fd);
+			_KeCloseFile(nic);
+			return 0;
+		}
+		while (1)
+			_KeProcessSleep(5000);
+	}
 
 	/*
 	 * virtnet.dll sets QEMU usernet addresses on the NIC; seed connected
@@ -298,9 +520,9 @@ int main(int argc, char* argv[]) {
 	 */
 	{
 		uint32_t ifaddr = 0, gateway = 0, subnet = 0;
-		_KeFileIoControl(e1000, NET_GET_IPV4_ADDRESS, &ifaddr);
-		_KeFileIoControl(e1000, NET_GET_GATEWAY_ADDRESS, &gateway);
-		_KeFileIoControl(e1000, NET_GET_SUBNET_MASK, &subnet);
+		_KeFileIoControl(nic, NET_GET_IPV4_ADDRESS, &ifaddr);
+		_KeFileIoControl(nic, NET_GET_GATEWAY_ADDRESS, &gateway);
+		_KeFileIoControl(nic, NET_GET_SUBNET_MASK, &subnet);
 		if (ifaddr && subnet) {
 			rtentry->dest = ifaddr & subnet;
 			rtentry->netmask = subnet;
@@ -322,14 +544,12 @@ int main(int argc, char* argv[]) {
 	}
 
 	uint8_t stage = 1;
-	xid = rand();
-	/* preparation for the first DHCP Stage */
-	uint8_t payload[] = {53, 1, 1, 55, 2, 3, 6, 255, 0};
-	Ethernet* eth = fillDHCP(payload, 8);
-	uint32_t totalsz = (sizeof(Ethernet) + sizeof(IPV4) + sizeof(UDPPack) + sizeof(DHCPPack) + 32);
-	socket_send(sock_fd, eth, totalsz, 0);
-	_KePrint("Packet sent \n");
-	ClearDHCP(eth);
+	xid = rand() ^ (uint32_t)_KeGetCurrentMS();
+	dhcp_offered = 0;
+	dhcp_server = 0;
+	dhcp_send(sock_fd, stage);
+	int sends = 1, quiet = 0;
+	bool leased = false;
 
 	uint8_t* buf = (uint8_t*)malloc(4096);
 
@@ -340,8 +560,18 @@ int main(int argc, char* argv[]) {
 	while (timeout--) {
 		int size = socket_receive(sock_fd, buf, 4096, 0);
 		if (size <= 0) {
-			/* 0 = empty queue; negative = transient — keep polling for Offer/ACK */
+			/* 0 = empty queue; negative = transient -- keep polling, and
+			 * repeat the last message: a radio link loses frames */
 			_KeProcessSleep(100);
+			if (++quiet >= DHCP_RESEND_POLLS) {
+				quiet = 0;
+				if (sends >= DHCP_MAX_SENDS) {
+					_KePrint("[netmngr]: no answer from a DHCP server on %s \r\n", ifname);
+					break;
+				}
+				dhcp_send(sock_fd, stage);
+				sends++;
+			}
 			continue;
 		}
 
@@ -349,8 +579,12 @@ int main(int argc, char* argv[]) {
 
 		if (memcmp(eth->dest, mac, 6) && memcmp(eth->dest, eth_broadcast, 6))
 			continue;
+		if (ntohs(eth->typeLen) != 0x0800)
+			continue;
 
 		IPV4* ip = (IPV4*)&eth->payload;
+		if (ip->protocol != IPV4_PROT_UDP)
+			continue;
 		UDPPack* udp = (UDPPack*)&ip->payload;
 		int udp_port = ntohs(udp->destinationPort);
 
@@ -359,37 +593,35 @@ int main(int argc, char* argv[]) {
 
 		DHCPPack* dhcp = (DHCPPack*)&udp->payload;
 
-		if (ntohl(dhcp->xid) != xid) {
-			printf("DHCP not out transaction of xid : %d \n", xid);
-			_KePrint("DHCP not out transaction of xid : %d \r\n", xid);
+		if (ntohl(dhcp->xid) != xid)
 			continue;
-		}
+		int optlen = size - (int)((uint8_t*)dhcp->options - buf);
+		uint32_t server = 0;
+		uint8_t type = dhcp_msg_type(dhcp, optlen, &server);
 
 		if (stage == 1) {
-			_KePrint("DHCP Received %x stage1\r\n", ntohl(dhcp->xid));
-			uint32_t yiaddr = dhcp->yiaddr;
-			uint8_t payload2[] = {53,
-								  1,
-								  3,
-								  50,
-								  4,
-								  (yiaddr) & 0xFF,
-								  (yiaddr >> 8) & 0xFF,
-								  (yiaddr >> 16) & 0xFF,
-								  (yiaddr >> 24) & 0xFF,
-								  55,
-								  2,
-								  3,
-								  6,
-								  255,
-								  0};
-			Ethernet* eth2 = fillDHCP(payload2, 14);
-			uint32_t totalsz2 =
-				(sizeof(Ethernet) + sizeof(IPV4) + sizeof(UDPPack) + sizeof(DHCPPack) + 32);
-			_KePrint("Sending another DHCP \r\n");
-			socket_send(sock_fd, eth2, totalsz2, 0);
+			if (type != 2) /* OFFER */
+				continue;
+			dhcp_offered = dhcp->yiaddr;
+			dhcp_server = server;
+			_KePrint("DHCP offer received, requesting it \r\n");
 			stage = 2;
+			dhcp_send(sock_fd, stage);
+			sends = 1;
+			quiet = 0;
 		} else if (stage == 2) {
+			if (type == 6) { /* NAK: start over */
+				_KePrint("[netmngr]: DHCP NAK, discovering again \r\n");
+				stage = 1;
+				dhcp_offered = 0;
+				dhcp_server = 0;
+				dhcp_send(sock_fd, stage);
+				sends = 1;
+				quiet = 0;
+				continue;
+			}
+			if (type != 5) /* ACK */
+				continue;
 			char src_ip[16];
 			ip_ntoa(ntohl(ip->source), src_ip);
 			printf("DHCP Packet received from -> %s \r\n", src_ip);
@@ -399,19 +631,27 @@ int main(int argc, char* argv[]) {
 			uint32_t gateway = 0;
 			char yiaddr_ip[16];
 			ip_ntoa(ntohl(yiaddr), yiaddr_ip);
-			_KeFileIoControl(e1000, NET_SET_IPV4_ADDRESS, &yiaddr);
+			_KeFileIoControl(nic, NET_SET_IPV4_ADDRESS, &yiaddr);
 			printf("Interface address -> %s  %x\r\n", yiaddr_ip, yiaddr);
+			_KePrint("[netmngr]: %s address %s \r\n", ifname, yiaddr_ip);
 			/* check for gateway and subnet */
 			uint8_t* opt = dhcp->options;
-			while (*opt && *opt != 255) {
+			uint8_t* opt_end = buf + size;
+			while (opt < opt_end && *opt != 255) {
+				if (*opt == 0) {
+					opt++;
+					continue;
+				}
 				uint8_t opt_type = *opt++;
 				uint8_t len = *opt++;
+				if (opt + len > opt_end)
+					break;
 				if (opt_type == 1) {
 					/* subnet mask */
 					memcpy(&subnet, opt, 4);
 					char addr[16];
 					ip_ntoa(ntohl(subnet), addr);
-					_KeFileIoControl(e1000, NET_SET_SUBNET_MASK, &subnet);
+					_KeFileIoControl(nic, NET_SET_SUBNET_MASK, &subnet);
 					printf("Subnet mask %s %x\n", addr, subnet);
 					_KePrint("Subnet mask %s %x \n", addr, subnet);
 				} else if (opt_type == 3) {
@@ -419,7 +659,7 @@ int main(int argc, char* argv[]) {
 					memcpy(&gateway, opt, 4);
 					char addr[16];
 					ip_ntoa(ntohl(gateway), addr);
-					_KeFileIoControl(e1000, NET_SET_GATEWAY_ADDRESS, &gateway);
+					_KeFileIoControl(nic, NET_SET_GATEWAY_ADDRESS, &gateway);
 					printf("Gateway : %s %x\n", addr, gateway);
 					_KePrint("Gateway : %s - %x \r\n", addr, gateway);
 				} else if (opt_type == 6) {
@@ -498,11 +738,21 @@ int main(int argc, char* argv[]) {
 				int n = _KeFileIoControl(sock_fd, SOCK_ROUTE_TABLE_GETNUMENTRY, 0);
 				_KePrint("[netmngr]: route table entries = %d\r\n", n);
 			}
-			free(rtentry->ifname);
-			free(rtentry);
-
+			ControlNetworkApplyDns(sock_fd);
+			leased = true;
 			break;
 		}
+	}
+	free(rtentry->ifname);
+	free(rtentry);
+	free(buf);
+
+	if (per_if) {
+		/* one shot: the Wi-Fi UI starts it again after the next connect */
+		_KePrint("[netmngr]: %s %s \r\n", ifname, leased ? "configured" : "not configured");
+		_KeCloseFile(sock_fd);
+		_KeCloseFile(nic);
+		return leased ? 0 : 1;
 	}
 
 	/*

@@ -12,12 +12,15 @@
 # skip when the guest has no non-loopback IPv4; pass --no-real on an offline
 # host.
 
+# target architecture: ARCH=arm64 (default) or ARCH=x86_64, see Libs/arch.mk
+include ../../Libs/arch.mk
+
 TOOLCHAIN ?= gcc
-TARGET = netsock.exe
+TARGET = $(XE_BINDIR)netsock.exe
 INCLUDES = -I../../Libs/XEClib/includes -I../../Libs/XEClib/includes/c++ -I../../BaseHdr \
            -I../../Ports/mbedtls/port -I../../Ports/mbedtls/include \
            -I../../Ports/zlib -I../../Ports/brotli/c/include
-OBJDIR = obj
+OBJDIR = obj$(XE_OBJSUFFIX)
 CPP_OBJS = $(OBJDIR)/main.o
 S_OBJS = $(OBJDIR)/crt0_arm64.o
 OBJS = $(CPP_OBJS) $(S_OBJS)
@@ -26,10 +29,10 @@ ifeq ($(TOOLCHAIN), llvm)
     CXX = clang++
     CC  = clang
     LD  = clang++
-    LLVM_TARGET = -target aarch64-unknown-windows
+    LLVM_TARGET = $(XE_LLVM_TARGET)
     CXXFLAGS = -Wall -Wextra -ffreestanding -fno-stack-protector -fno-stack-check -fno-strict-aliasing \
                -O2 -fno-exceptions -fno-rtti $(LLVM_TARGET) \
-               -DARCH_ARM64 -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS \
+               $(XE_ARCH_DEFINES) -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS \
                -DMBEDTLS_CONFIG_FILE=\"xeneva_mbedtls_config.h\" \
                -DMBEDTLS_PSA_CRYPTO_CONFIG_FILE=\"xeneva_psa_config.h\" \
                -U_WIN32 -U_WIN64 -U__WIN32__ -U_MSC_VER \
@@ -39,10 +42,10 @@ ifeq ($(TOOLCHAIN), llvm)
     LDFLAGS = $(LLVM_TARGET) -fuse-ld=lld -nostdlib -Wl,-entry:_aumain -Wl,-base:0x600000000 -Wl,-subsystem:native
 endif
 
-MBEDLIB = ../../Ports/mbedtls/libmbedtls.a
-ZLIB = ../../Ports/zlib/libz.a
-BROTLILIB = ../../Ports/brotli/libbrotlidec.a
-CRTLIB = ../../Ports/compiler-rt/libclang_rt.builtins-aarch64.a
+MBEDLIB = ../../Ports/mbedtls/$(XE_LIBDIR)libmbedtls.a
+ZLIB = ../../Ports/zlib/$(XE_LIBDIR)libz.a
+BROTLILIB = ../../Ports/brotli/$(XE_LIBDIR)libbrotlidec.a
+CRTLIB = ../../Ports/compiler-rt/$(XE_LIBDIR)libclang_rt.builtins-aarch64.a
 
 .PHONY: all clean llvm
 llvm:
@@ -65,7 +68,7 @@ $(CRTLIB):
 ifeq ($(TOOLCHAIN), llvm)
 $(TARGET): $(OBJS) $(MBEDLIB) $(ZLIB) $(BROTLILIB) $(CRTLIB)
 	$(LD) $(LDFLAGS) $(OBJS) $(MBEDLIB) $(ZLIB) $(BROTLILIB) \
-		../../Libs/XEClib/libXEClib.a $(CRTLIB) -o $@
+		../../Libs/XEClib/$(XE_LIBDIR)libXEClib.a $(CRTLIB) -o $@
 endif
 
 $(OBJDIR)/main.o: main.cpp

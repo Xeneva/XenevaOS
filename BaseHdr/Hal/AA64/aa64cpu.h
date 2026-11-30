@@ -105,6 +105,41 @@ static inline AA64FpFrame* AA64ExceptionFpFrame(AA64Registers* regs) {
 	return (AA64FpFrame*)((uint8_t*)regs - sizeof(AA64FpFrame));
 }
 
+/* the architecture neutral names the shared kernel code uses */
+typedef AA64Registers AuRegisters;
+typedef AA64FpFrame AuFpFrame;
+
+/*
+ * Xeneva AArch64 system call ABI: x16 = number, x0..x5 = arguments,
+ * result in x0 and x6 (the user stubs return x6).
+ */
+#define AU_REGS_SYSCALL_NUM(r) ((r)->x16)
+#define AU_REGS_ARG0(r)		   ((r)->x0)
+#define AU_REGS_ARG1(r)		   ((r)->x1)
+#define AU_REGS_ARG2(r)		   ((r)->x2)
+#define AU_REGS_ARG3(r)		   ((r)->x3)
+#define AU_REGS_ARG4(r)		   ((r)->x4)
+#define AU_REGS_ARG5(r)		   ((r)->x5)
+#define AU_REGS_SET_RETURN(r, v)                                                                   \
+	do {                                                                                           \
+		(r)->x0 = (int64_t)(v);                                                                    \
+		(r)->x6 = (int64_t)(v);                                                                    \
+	} while (0)
+
+/* Linux AArch64 ABI (PROCESS_TYPE_LINUX): x8 = number, x0..x5, result x0 */
+#define AU_REGS_LINUX_NUM(r)		   ((r)->x8)
+#define AU_REGS_LINUX_ARG0(r)		   ((r)->x0)
+#define AU_REGS_LINUX_ARG1(r)		   ((r)->x1)
+#define AU_REGS_LINUX_ARG2(r)		   ((r)->x2)
+#define AU_REGS_LINUX_ARG3(r)		   ((r)->x3)
+#define AU_REGS_LINUX_ARG4(r)		   ((r)->x4)
+#define AU_REGS_LINUX_ARG5(r)		   ((r)->x5)
+#define AU_REGS_LINUX_SET_RETURN(r, v) AU_REGS_SET_RETURN(r, v)
+
+/* the shared syscall dispatcher (Hal/systable.c) under its AArch64 names */
+#define AuAA64SyscallHandler AuSyscallHandler
+#define AuAA64SyscallFast	 AuSyscallFast
+
 /**
  * @brief AA64CpuInitialize -- initialize aa64 cpu
  */

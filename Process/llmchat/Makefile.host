@@ -1,0 +1,12 @@
+# Host (Linux) build of llmchat, for testing the engine on real GGUF files:
+#   make -f Makefile.host && ./llmchat-host ../../Build/models/stories15M-q4_0.gguf -i Once upon a time
+CC ?= cc
+CFLAGS ?= -O2 -g
+CFLAGS += -Wall -Wextra -std=gnu11 -fno-math-errno -fno-strict-aliasing
+SRCS = main.c gguf.c tok.c model.c quant.c sample.c xmath.c serve.c stage.c web.c plat_posix.c
+
+llmchat-host: $(SRCS) llm.h stage.h
+	$(CC) $(CFLAGS) $(SRCS) -o $@ -lpthread
+
+clean:
+	rm -f llmchat-host

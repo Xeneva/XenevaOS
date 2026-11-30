@@ -1,6 +1,9 @@
 # XenevaOS Calculator Makefile (GCC / LLVM Build)
 
 # Default toolchain is GCC
+# target architecture: ARCH=arm64 (default) or ARCH=x86_64, see Libs/arch.mk
+include ../../Libs/arch.mk
+
 TOOLCHAIN ?= gcc
 
 TARGET = calc.elf
@@ -11,7 +14,7 @@ INCLUDES = -I../../Libs/XEClib/includes -I../../Libs/XEClib/includes/c++ -I../..
 CPP_SRCS = main.cpp actions.cpp
 S_SRCS = crt_arm64.s
 
-OBJDIR = obj
+OBJDIR = obj$(XE_OBJSUFFIX)
 CPP_OBJS = $(patsubst %.cpp,$(OBJDIR)/%.o,$(CPP_SRCS))
 S_OBJS = $(patsubst %.s,$(OBJDIR)/%.o,$(S_SRCS))
 OBJS = $(CPP_OBJS) $(S_OBJS)
@@ -22,11 +25,11 @@ ifeq ($(TOOLCHAIN), llvm)
     CC  = clang
     LD  = clang++
 
-    LLVM_TARGET = -target aarch64-unknown-windows
+    LLVM_TARGET = $(XE_LLVM_TARGET)
 
     CXXFLAGS = -Wall -Wextra -ffreestanding -fno-stack-protector -fno-stack-check -fno-strict-aliasing \
                -O2 -fno-exceptions -fno-rtti $(LLVM_TARGET) \
-               -DARCH_ARM64 -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS -DTHEME_DEFAULT \
+               $(XE_ARCH_DEFINES) -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS -DTHEME_DEFAULT \
                -Wno-error=incompatible-pointer-types -Wno-error=int-conversion \
                -Wno-implicit-function-declaration -Wno-c++11-narrowing \
                $(INCLUDES)
@@ -42,7 +45,7 @@ else
 
     CXXFLAGS = -Wall -Wextra -ffreestanding -fno-stack-protector -fno-stack-check -fno-strict-aliasing \
                -O2 -fPIE -fno-exceptions -fno-rtti \
-               -DARCH_ARM64 -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS -DTHEME_DEFAULT \
+               $(XE_ARCH_DEFINES) -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS -DTHEME_DEFAULT \
                $(INCLUDES)
 endif
 
@@ -51,20 +54,28 @@ endif
 llvm:
 	@$(MAKE) TOOLCHAIN=llvm all
 
-all: calc.exe
+all: $(XE_BINDIR)calc.exe blocks/calceq.mbk
+
+# Maibra element block for the "=" button: a PE DLL with no imports
+BLOCK_CFLAGS = $(XE_LLVM_TARGET) -ffreestanding -fno-builtin -fno-stack-protector \
+               -fno-stack-check -O2 -Wall -Wextra
+blocks/calceq.mbk: blocks/calceq.c ../../Libs/Maibra/maibra_block.h
+	clang $(BLOCK_CFLAGS) -c blocks/calceq.c -o blocks/calceq.o
+	clang $(XE_LLVM_TARGET) -fuse-ld=lld -nostdlib -shared -Wl,-entry:MaibraCodePointer \
+	      -Wl,-base:0x180000000 -Wl,-noimplib blocks/calceq.o -o $@
 
 ifeq ($(TOOLCHAIN), llvm)
-calc.exe: $(OBJS)
+$(XE_BINDIR)calc.exe: $(OBJS)
 	@echo "Linking calc.exe (LLVM)..."
-	$(LD) $(LDFLAGS) $(OBJS) ../../Libs/Chitralekha/libChitralekha.a ../../Libs/XEClib/libXEClib.a -o $@
+	$(LD) $(LDFLAGS) $(OBJS) ../../Libs/Chitralekha/$(XE_LIBDIR)libChitralekha.a ../../Libs/XEClib/$(XE_LIBDIR)libXEClib.a -o $@
 else
-calc.exe: $(TARGET)
+$(XE_BINDIR)calc.exe: $(TARGET)
 	@echo "Converting ELF to PE32+ (calc.exe)..."
-	$(OBJCOPY) -O pei-aarch64-little $(TARGET) calc.exe
+	$(OBJCOPY) -O pei-aarch64-little $(TARGET) $(XE_BINDIR)calc.exe
 
 $(TARGET): $(OBJS)
 	@echo "Linking calc.elf..."
-	$(LD) -nostdlib -T linker.ld $(OBJS) ../../Libs/Chitralekha/libChitralekha.a ../../Libs/XEClib/libXEClib.a -o $@
+	$(LD) -nostdlib -T linker.ld $(OBJS) ../../Libs/Chitralekha/$(XE_LIBDIR)libChitralekha.a ../../Libs/XEClib/$(XE_LIBDIR)libXEClib.a -o $@
 endif
 
 $(OBJDIR)/%.o: %.cpp
@@ -76,4 +87,4 @@ $(OBJDIR)/%.o: %.s
 	$(CC) $(CXXFLAGS) -Wno-unused-command-line-argument -c $< -o $@
 
 clean:
-	rm -rf $(OBJDIR) calc.exe $(TARGET)
+	rm -rf $(OBJDIR) $(XE_BINDIR)calc.exe $(TARGET) blocks/calceq.o blocks/calceq.mbk

@@ -38,6 +38,7 @@
 #define WINDOW_DEFAULT_BACKGROUND	   0xFFD2D2D2
 
 #include "winstyle.h"
+#include "../maibra/chmaibra.h"
 
 extern void ChDefaultWinPaint(ChWindow* win);
 extern void ChWindowPaintCloseButton(ChWindow* win, ChWinGlobalControl* button);
@@ -146,13 +147,58 @@ void ChGlobalCloseAction(ChWindow* win, ChWinGlobalControl* ctl) {
 }
 
 void ChGlobalMaximAction(ChWindow* win, ChWinGlobalControl* ctl) {
-	if (win->info->zoomed == false)
-		win->info->zoomed = true;
-	else
-		win->info->zoomed = false;
+	ChWindowToggleMaximize(win);
+}
 
-	/* just give the compositor a space to do the things */
-	_KeProcessSleep(10);
+/**
+ * @brief ChWindowToggleMaximize -- ask the compositor to maximize the
+ * window to the work area, or to restore a maximized window to the size
+ * and place it had before. The compositor resizes the window through
+ * DEODHAI_REPLY_DESTROY_BUFFER and DEODHAI_REPLY_REINIT_BUFFER, handled by
+ * ChWindowHandleDestroyBuffer and ChWindowHandleReinitBuffer.
+ * @param win -- Pointer to window
+ */
+XE_EXTERN XE_EXPORT void ChWindowToggleMaximize(ChWindow* win) {
+	if (!win || !win->app)
+		return;
+	PostEvent e;
+	memset(&e, 0, sizeof(PostEvent));
+	e.type = DEODHAI_MESSAGE_WINDOW_MAXIMIZE;
+	e.dword = win->handle;
+	e.to_id = POSTBOX_ROOT_ID;
+	e.from_id = win->app->currentID;
+	_KeFileIoControl(win->app->postboxfd, POSTBOX_PUT_EVENT, &e);
+}
+
+/**
+ * @brief ChWindowIsMaximized -- whether the window fills the work area
+ * @param win -- Pointer to window
+ */
+XE_EXTERN XE_EXPORT bool ChWindowIsMaximized(ChWindow* win) {
+	return win && win->info && win->info->maximized;
+}
+
+/**
+ * @brief ChWindowRelayoutControls -- place the classic close, maximize
+ * and minimize buttons at the right edge for the current window width
+ * @param win -- Pointer to window
+ */
+void ChWindowRelayoutControls(ChWindow* win) {
+	win->controlsWidth = win->info->width;
+	/* styled chrome (knot) keeps its controls at the left edge */
+	if (ChWindowStyleOf(win))
+		return;
+	for (int i = 0; i < (int)win->GlobalControls->pointer; i++) {
+		ChWinGlobalControl* g = (ChWinGlobalControl*)list_get_at(win->GlobalControls, i);
+		if (!g)
+			continue;
+		if (g->type == WINDOW_GLOBAL_CONTROL_CLOSE)
+			g->x = win->info->width - 25;
+		else if (g->type == WINDOW_GLOBAL_CONTROL_MAXIMIZE)
+			g->x = win->info->width - 25 - 20;
+		else if (g->type == WINDOW_GLOBAL_CONTROL_MINIMIZE)
+			g->x = win->info->width - 25 - 20 * 2;
+	}
 }
 
 void ChGlobalMinimiseAction(ChWindow* win, ChWinGlobalControl* ctl) {
@@ -201,6 +247,8 @@ ChCreateWindow(ChitralekhaApp* app, uint16_t attrib, char* title, int x, int y, 
 	win->info->updateEntireWindow = 0;
 	win->info->hide = 0;
 	win->info->zoomed = 0;
+	win->info->maximized = 0;
+	win->controlsWidth = w;
 	win->focused = true;
 	win->color = WINDOW_DEFAULT_BACKGROUND;
 	win->GlobalControls = initialize_list();
@@ -587,6 +635,11 @@ XE_EXTERN XE_EXPORT void ChWindowHandleMouse(ChWindow* win, int x, int y, int bu
 			}
 		}
 	}
+
+	/* Maibra: dragging a widget out, and received widgets on top */
+	if (button != DEODHAI_MOUSE_MSG_SCROLL_UP && button != DEODHAI_MOUSE_MSG_SCROLL_DOWN &&
+		ChMaibraMouse(win, x, y, button))
+		return;
 
 	if (button == DEODHAI_MOUSE_MSG_SCROLL_UP || button == DEODHAI_MOUSE_MSG_SCROLL_DOWN) {
 		if (y > win->info->y + 26 && y < (win->info->y + win->info->height)) {
@@ -1030,10 +1083,6 @@ XE_EXTERN XE_EXPORT void ChWindowCloseWindow(ChWindow* win) {
 	/* if this window was the main window, simply exit the
 	 * application
 	 */
-#ifdef ARCH_X64
-	if (!subWindow && !(flags & WINDOW_FLAG_POPUP))
-		_KeProcessExit();
-#endif
 	_KePrint("about to exit \r\n");
 	_KeProcessExit();
 }
@@ -1210,22 +1259,31 @@ XE_EXTERN XE_EXPORT void ChWindowHandleDestroyBuffer(ChWindow* win) {
  * @param win -- Pointer to window
  * @param bufferKey -- shared memory key
  */
-void ChWindowHandleReinitBuffer(ChWindow* win, int bufferkey) {
+XE_EXTERN XE_EXPORT void ChWindowHandleReinitBuffer(ChWindow* win, int bufferkey) {
 	if (!win)
 		return;
 	int backbufkey = bufferkey;
 	int id = _KeCreateSharedMem(backbufkey, 0, 0);
 
 	void* buffer = _KeObtainSharedMem(id, 0, 0);
+	/* the canvas follows the size the compositor gave the new buffer */
+	bool sharedCanvas = (win->canv->buffer == win->buffer) && win->canv->bufferSz == 0;
 	win->app->backbufkey = backbufkey;
 	win->app->fb = buffer;
 	win->buffer = (uint32_t*)buffer;
+	win->app->buffer_width = win->info->width;
+	win->app->buffer_height = win->info->height;
 	win->info->windowReady = 1;
 
-	_KeProcessSleep(50);
-	ChDeAllocateBuffer(win->canv);
 	win->canv->canvasWidth = win->info->width;
 	win->canv->canvasHeight = win->info->height;
-	ChAllocateBuffer(win->canv);
+	if (sharedCanvas) {
+		win->canv->buffer = win->buffer;
+	} else {
+		ChDeAllocateBuffer(win->canv);
+		win->canv->bufferSz = 0;
+		ChAllocateBuffer(win->canv);
+	}
+	ChWindowRelayoutControls(win);
 	ChWindowPaint(win);
 }

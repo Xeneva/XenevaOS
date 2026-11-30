@@ -1,6 +1,9 @@
 # XenevaOS XELnch Makefile (GCC / LLVM Build)
 
 # Default toolchain is GCC
+# target architecture: ARCH=arm64 (default) or ARCH=x86_64, see Libs/arch.mk
+include ../../Libs/arch.mk
+
 TOOLCHAIN ?= gcc
 
 BLEED ?= 0
@@ -22,10 +25,10 @@ CROSS_COMPILE ?= aarch64-linux-gnu-
 INCLUDES = -I../../Libs/XEClib/includes -I../../Libs/XEClib/includes/c++ -I../../BaseHdr -I../../Libs/Chitralekha -I../../Ports/freetype2/include
 
 CPP_SRCS = anim.cpp applist.cpp bento.cpp cards.cpp gamusa.cpp lconfig.cpp livetile.cpp \
-           luitflow.cpp main.cpp text.cpp xlicon.cpp xlui.cpp
+           luitflow.cpp main.cpp text.cpp xlicon.cpp xlui.cpp wlanview.cpp
 S_SRCS = crt_arm64.s
 
-OBJDIR = obj
+OBJDIR = obj$(XE_OBJSUFFIX)
 CPP_OBJS = $(patsubst %.cpp,$(OBJDIR)/%.o,$(CPP_SRCS))
 S_OBJS = $(patsubst %.s,$(OBJDIR)/%.o,$(S_SRCS))
 OBJS = $(CPP_OBJS) $(S_OBJS)
@@ -36,11 +39,11 @@ ifeq ($(TOOLCHAIN), llvm)
     CC  = clang
     LD  = clang++
 
-    LLVM_TARGET = -target aarch64-unknown-windows
+    LLVM_TARGET = $(XE_LLVM_TARGET)
 
     CXXFLAGS = -Wall -Wextra -ffreestanding -fno-stack-protector -fno-stack-check -fno-strict-aliasing \
                -O2 -fno-exceptions -fno-rtti $(LLVM_TARGET) \
-               -DARCH_ARM64 -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS -DTHEME_DEFAULT -DCOLOR_RGBA $(BLEED_FLAGS) \
+               $(XE_ARCH_DEFINES) -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS -DTHEME_DEFAULT -DCOLOR_RGBA $(BLEED_FLAGS) \
                -Wno-error=incompatible-pointer-types -Wno-error=int-conversion \
                -Wno-implicit-function-declaration -Wno-c++11-narrowing \
                $(INCLUDES)
@@ -55,7 +58,7 @@ else
 
     CXXFLAGS = -Wall -Wextra -ffreestanding -fno-stack-protector -fno-stack-check -fno-strict-aliasing \
                -O2 -fPIE -fno-exceptions -fno-rtti \
-               -DARCH_ARM64 -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS -DTHEME_DEFAULT -DCOLOR_RGBA $(BLEED_FLAGS) \
+               $(XE_ARCH_DEFINES) -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS -DTHEME_DEFAULT -DCOLOR_RGBA $(BLEED_FLAGS) \
                $(INCLUDES)
 endif
 
@@ -64,20 +67,20 @@ endif
 llvm:
 	@$(MAKE) TOOLCHAIN=llvm all
 
-all: xelnch.exe
+all: $(XE_BINDIR)xelnch.exe
 
 ifeq ($(TOOLCHAIN), llvm)
-xelnch.exe: $(OBJS)
+$(XE_BINDIR)xelnch.exe: $(OBJS)
 	@echo "Linking xelnch.exe (LLVM)..."
-	$(LD) $(LDFLAGS) $(OBJS) ../../Libs/Chitralekha/libChitralekha.a ../../Libs/XEClib/libXEClib.a -o $@
+	$(LD) $(LDFLAGS) $(OBJS) ../../Libs/Chitralekha/$(XE_LIBDIR)libChitralekha.a ../../Libs/XEClib/$(XE_LIBDIR)libXEClib.a -o $@
 else
-xelnch.exe: $(TARGET)
+$(XE_BINDIR)xelnch.exe: $(TARGET)
 	@echo "Converting ELF to PE32+ (xelnch.exe)..."
-	$(OBJCOPY) -O pei-aarch64-little $(TARGET) xelnch.exe
+	$(OBJCOPY) -O pei-aarch64-little $(TARGET) $(XE_BINDIR)xelnch.exe
 
 $(TARGET): $(OBJS)
 	@echo "Linking xelnch.elf..."
-	$(LD) -nostdlib -T linker.ld $(OBJS) ../../Libs/Chitralekha/libChitralekha.a ../../Libs/XEClib/libXEClib.a -o $@
+	$(LD) -nostdlib -T linker.ld $(OBJS) ../../Libs/Chitralekha/$(XE_LIBDIR)libChitralekha.a ../../Libs/XEClib/$(XE_LIBDIR)libXEClib.a -o $@
 endif
 
 $(OBJDIR)/%.o: %.cpp
@@ -89,4 +92,4 @@ $(OBJDIR)/%.o: %.s
 	$(CC) $(CXXFLAGS) -Wno-unused-command-line-argument -c $< -o $@
 
 clean:
-	rm -rf $(OBJDIR) xelnch.exe $(TARGET)
+	rm -rf $(OBJDIR) $(XE_BINDIR)xelnch.exe $(TARGET)

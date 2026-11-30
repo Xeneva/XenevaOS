@@ -30,18 +30,23 @@
 **/
 
 #include <Ipc/auipc.h>
+#include <Ipc/maibra.h>
 #include <aurora.h>
 #include <clean.h>
+#include <loader.h>
 #include <Drivers/uart.h>
 #include <Mm/vmmngr.h>
 #include <Mm/pmmngr.h>
 #include <Mm/kmalloc.h>
 #include <Mm/tlsf.h>
 #include <Mm/shm.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/sched.h>
 #include <_null.h>
 
-static void AuCleanThread(AA64Thread* thr) {
+static void AuCleanThread(AuThread* thr) {
+	/* its stack is freed below */
+	AuThreadWaitOffCPU(thr);
+	AuLoaderThreadGone(thr);
 	AuThreadCleanTrash(thr);
 	if (thr->originalKSp) {
 		uint64_t location = (thr->originalKSp + 64) - KERNEL_STACK_SIZE;
@@ -78,11 +83,17 @@ void AuProcessClean(AuProcess* parent, AuProcess* killable) {
 	if (!AuProcessCanReap(killable))
 		return;
 	UARTDebugOut("[aurora-clean]: killing process : %s \r\n", killable->name);
+	/* a thread of killable may still be finishing its time slice on
+	 * another core, nothing below may run under it */
+	AuThreadWaitOffCPU(killable->main_thread);
+	for (int i = 0; i < killable->num_thread; ++i)
+		AuThreadWaitOffCPU(killable->threads[i]);
 	AuIpcProcessGone(killable);
+	AuMaibraProcessGone(killable);
 	AuSHMUnmapAll(killable);
-	AA64Thread* main_thr = killable->main_thread;
+	AuThread* main_thr = killable->main_thread;
 	for (int i = 0; i < killable->num_thread; ++i) {
-		AA64Thread* thr = killable->threads[i];
+		AuThread* thr = killable->threads[i];
 		killable->threads[i] = NULL;
 		if (!thr || thr == main_thr)
 			continue;
@@ -129,19 +140,20 @@ void AuProcessClean(AuProcess* parent, AuProcess* killable) {
  * @param proc -- pointer to the process
  * @param thread_id -- sub thread id
  */
-void AuExitSubThread(AuProcess* proc, AA64Thread* thread, int thread_id) {
+void AuExitSubThread(AuProcess* proc, AuThread* thread, int thread_id) {
 	for (int i = 0; i < proc->num_thread; i++) {
-		AA64Thread* thr = proc->threads[i];
+		AuThread* thr = proc->threads[i];
 		if (!thr)
 			continue;
 		if (thr->thread_id == thread_id && thr == thread) {
 			/* we cannot directly kill thread here, freeing up the running
-			   stack will immediately stall the kernel, so better mark it as
-			   killable and move it to trash from scheduler ready queue,
-			   process reaper will automatically cleanup all allocated 
-			   resources by the thread and reap it
+			   stack will immediately stall the kernel, so better let
+			   AuThreadMoveToTrash mark it killable and remove it from the
+			   scheduler queues. Setting THREAD_STATE_KILLABLE here first
+			   makes MoveToTrash take its early return and leaves the dead
+			   thread in the ready list, where a later pthread_join finds it
+			   and blocks forever.
 			*/
-			thr->state = THREAD_STATE_KILLABLE;
 			AuProcessFreeKeResource(thr);
 			AuThreadMoveToTrash(thr);
 			break;

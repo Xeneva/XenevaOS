@@ -1,0 +1,10 @@
+/* freestanding <cstddef> for the clang build of the x86_64 loader */
+#ifndef __XNLDR_CSTDDEF__
+#define __XNLDR_CSTDDEF__
+#include <stddef.h>
+namespace std {
+using ::size_t;
+using ::ptrdiff_t;
+typedef decltype(nullptr) nullptr_t;
+}
+#endif

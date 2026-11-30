@@ -44,7 +44,7 @@
 #include <string.h>
 #include <va_list.h>
 #include <stdio.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/sched.h>
 #include <process.h>
 #include <Fs/vfs.h>
 #include <Fs/tty.h>
@@ -53,8 +53,8 @@
 #include <Fs/Dev/devclip.h>
 #include <Fs/Dev/devgpu.h>
 #include <Drivers/uart.h>
-#include <Hal/AA64/aa64cpu.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/cpu.h>
+#include <Hal/lowlevel.h>
 #include <Ipc/postbox.h>
 
 /* temporary input-freeze diagnostics */
@@ -250,7 +250,7 @@ int AuConsoleIoControl(AuVFSNode* file, int code, void* arg) {
 	}
 	case SCREEN_GET_FB: {
 		/* here need to map the physical framebuffer for desired process */
-		AA64Thread* thr = AuGetCurrentThread();
+		AuThread* thr = AuGetCurrentThread();
 		if (!thr)
 			break;
 		AuProcess* proc = AuProcessFindThread(thr);
@@ -452,7 +452,7 @@ static size_t AuConsoleRead(AuVFSNode* node, AuVFSNode* file, uint64_t* buffer, 
 					(int)con_dbg_polls, (int)con_dbg_msgs);
 				AuVirtioKbdDebug();
 			}
-			AA64Thread* thr = AuGetCurrentThread();
+			AuThread* thr = AuGetCurrentThread();
 			if (thr) {
 				AuSleepThread(thr, 10);
 				AuScheduleNext();
@@ -696,6 +696,39 @@ void AuConsolePresentRect(int x, int y, int w, int h) {
 	present_hook(aucon->buffer, aucon->pitch, x, y, right - x, bottom - y);
 }
 
+/*
+ * aucon_scroll_one -- one text row up; the cursor follows
+ */
+static void aucon_scroll_one(uint32_t* lfb) {
+	size_t row = h_res * 16;
+	for (size_t i = 0; i < (v_res - 16) * h_res; i++)
+		lfb[i] = lfb[i + row];
+	for (size_t i = (v_res - 16) * h_res; i < v_res * h_res; i++)
+		lfb[i] = CONSOLE_BACKGROUND;
+	if (console_y)
+		console_y--;
+}
+
+/*
+ * aucon_fit -- keep the cursor on the screen before a glyph is drawn:
+ * wrap at the last whole column, scroll while it is below the last whole
+ * row. The printers used to check only once per string, so a string
+ * with several newlines near the bottom drew past the end of the buffer
+ * (Pi 5: a fault on the shadow surface). Returns true when it scrolled
+ */
+static bool aucon_fit(uint32_t* lfb) {
+	bool scrolled = false;
+	if (h_res >= 9 && console_x >= h_res / 9) {
+		console_x = 0;
+		console_y++;
+	}
+	while (v_res >= 16 && console_y >= v_res / 16) {
+		aucon_scroll_one(lfb);
+		scrolled = true;
+	}
+	return scrolled;
+}
+
 void AuPutC(char c) {
 	if (early_) {
 		if (is_uart_initialized())
@@ -714,10 +747,8 @@ void AuPutC(char c) {
 	int pc_top = (int)console_y;
 	bool pc_scrolled = false;
 
-	if (console_x > v_res / 9) {
-		console_x = 0;
-		console_y++;
-	}
+	uint32_t* lfb = aucon->buffer;
+	pc_scrolled |= aucon_fit(lfb);
 
 	for (size_t y = 0; y < 16; ++y) {
 		for (size_t x = 0; x < 8; ++x) {
@@ -732,20 +763,7 @@ void AuPutC(char c) {
 	}
 
 	console_x++;
-
-	uint32_t* lfb = aucon->buffer;
-	if (console_y + 1 > v_res / 16) {
-		for (int i = 0; i < (v_res - 16) * h_res; i++)
-			lfb[i] = lfb[i + h_res * 16];
-		for (int i = (v_res - 16) * h_res; i < v_res * h_res; i++)
-			lfb[i] = CONSOLE_BACKGROUND;
-		for (int i = 0; i < h_res * (v_res - 16); i++)
-			lfb[i] = lfb[i + h_res * 16];
-
-		memset(lfb + h_res * (v_res - 16), 0, h_res * 16 * sizeof(uint32_t));
-		console_y--;
-		pc_scrolled = true;
-	}
+	pc_scrolled |= aucon_fit(lfb);
 	if (pc_scrolled)
 		AuConsoleMarkDirty(1, 0); /* reversed => full screen */
 	else
@@ -794,6 +812,7 @@ void AuPutS(char* str) {
 							CONSOLE_BACKGROUND);
 			}
 		} else {
+			ps_scrolled |= aucon_fit(lfb);
 			const bx_fontcharbitmap_t entry = bx_vgafont[*str];
 			for (size_t y = 0; y < 16; ++y) {
 				for (size_t x = 0; x < 8; ++x) {
@@ -806,28 +825,13 @@ void AuPutS(char* str) {
 				AuPutPixel(8 + console_x * 9, y + console_y * 16, CONSOLE_BACKGROUND);
 			}
 			++console_x;
-			if (console_x > h_res / 9) {
-				console_x = 0;
-				++console_y;
-			}
 		}
 
 		++str;
 	}
 
-	/* Scroll */
-	if (console_y + 1 > v_res / 16) {
-		for (int i = 0; i < (v_res - 16) * h_res; i++)
-			lfb[i] = lfb[i + h_res * 16];
-		for (int i = (v_res - 16) * h_res; i < v_res * h_res; i++)
-			lfb[i] = CONSOLE_BACKGROUND;
-		for (int i = 0; i < h_res * (v_res - 16); i++)
-			lfb[i] = lfb[i + h_res * 16];
-
-		memset(lfb + h_res * (v_res - 16), 0, h_res * 16 * sizeof(uint32_t));
-		console_y--;
-		ps_scrolled = true;
-	}
+	/* Scroll: leave the cursor on a visible row */
+	ps_scrolled |= aucon_fit(lfb);
 	if (ps_scrolled)
 		AuConsoleMarkDirty(1, 0); /* reversed => full screen */
 	else
@@ -874,6 +878,7 @@ void AuPutS_Color(char* str, uint32_t color) {
 							CONSOLE_BACKGROUND);
 			}
 		} else {
+			pc2_scrolled |= aucon_fit(lfb);
 			const bx_fontcharbitmap_t entry = bx_vgafont[*str];
 			for (size_t y = 0; y < 16; ++y) {
 				for (size_t x = 0; x < 8; ++x) {
@@ -886,28 +891,13 @@ void AuPutS_Color(char* str, uint32_t color) {
 				AuPutPixel(8 + console_x * 9, y + console_y * 16, CONSOLE_BACKGROUND);
 			}
 			++console_x;
-			if (console_x > h_res / 9) {
-				console_x = 0;
-				++console_y;
-			}
 		}
 
 		++str;
 	}
 
-	/* Scroll */
-	if (console_y + 1 > v_res / 16) {
-		for (int i = 0; i < (v_res - 16) * h_res; i++)
-			lfb[i] = lfb[i + h_res * 16];
-		for (int i = (v_res - 16) * h_res; i < v_res * h_res; i++)
-			lfb[i] = CONSOLE_BACKGROUND;
-		for (int i = 0; i < h_res * (v_res - 16); i++)
-			lfb[i] = lfb[i + h_res * 16];
-
-		memset(lfb + h_res * (v_res - 16), 0, h_res * 16 * sizeof(uint32_t));
-		console_y--;
-		pc2_scrolled = true;
-	}
+	/* Scroll: leave the cursor on a visible row */
+	pc2_scrolled |= aucon_fit(lfb);
 	if (pc2_scrolled)
 		AuConsoleMarkDirty(1, 0); /* reversed => full screen */
 	else
@@ -928,7 +918,7 @@ void AuTextOut(const char* format, ...) {
 	if (bypass_autextout)
 		return;
 
-#ifdef __GNUC__
+#if defined(__GNUC__) || defined(ARCH_X64)
 	va_list args;
 	va_start(args, format);
 #else
@@ -1011,8 +1001,12 @@ void AuTextOut(const char* format, ...) {
  */
 void AuTextOutpro_Call(const char* format, void* reg_save_area, void* entry_sp) {
 #ifdef __GNUC__
+	/* x1..x7 sit in the save area; from the 8th argument on, AAPCS64 (and
+	 * Windows ARM64 variadics) pass them on the caller's stack at entry_sp */
 	uint64_t* arg_ptr = (uint64_t*)((uint8_t*)reg_save_area + 8);
-#define AU_VA_ARG(type) ((type)(*arg_ptr++))
+	uint64_t* arg_reg_end = (uint64_t*)((uint8_t*)reg_save_area + 64);
+#define AU_VA_ARG(type)                                                                            \
+	((arg_ptr == arg_reg_end ? (arg_ptr = (uint64_t*)entry_sp) : 0), (type)(*arg_ptr++))
 #else
 	va_list args = ((va_list)reg_save_area + 8);
 #define AU_VA_ARG(type) va_arg(args, type)
@@ -1030,7 +1024,8 @@ void AuTextOutpro_Call(const char* format, void* reg_save_area, void* entry_sp) 
 						width += format[i] - '0';
 					}
 				}
-				size_t i = AU_VA_ARG(size_t);
+				/* an int fills only the low half of its slot */
+				size_t i = (uint32_t)AU_VA_ARG(size_t);
 				char buffer[sizeof(size_t) * 8 + 1];
 				//	size_t len
 				if ((int)i < 0) {

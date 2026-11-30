@@ -1,10 +1,12 @@
 # XenevaOS Chitralekha Library Makefile (GCC / LLVM Build)
 
-DLLTARGET = chlkha.dll
+# target architecture: ARCH=arm64 (default) or ARCH=x86_64, see Libs/arch.mk
+include ../../Libs/arch.mk
+
+DLLTARGET = $(XE_BINDIR)chlkha.dll
 IMPLIB = libChitralekha.a
 DEFFILE = Chitralekha.def
-TARGET = libChitralekha.a
-
+TARGET = $(XE_LIBDIR)libChitralekha.a
 XECLIB_PATH = ../XEClib/libXEClib.a 
 XECRT_PATH = ../XECrt/xecrt.lib
 FREETYPE_PATH = ftype.lib
@@ -21,7 +23,14 @@ llvm:
 dll:
 	@$(MAKE) TOOLCHAIN=llvm dll-internal
 
-INCLUDES = -I./ -I../XEClib/includes -I../../BaseHdr -I../XEClib/includes/c++ -I../../Ports/freetype2/include
+INCLUDES = -I./ -I../XEClib/includes -I../../BaseHdr -I../XEClib/includes/c++ -I../../Ports/freetype2/include \
+           -I../../Ports/harfbuzz/harfbuzz-10.1.0/src
+
+# HarfBuzz (text shaping, font.cpp) goes into the archive itself, so apps
+# that link libChitralekha.a need no change
+HB_DIR = ../../Ports/harfbuzz
+HB_OBJS = $(HB_DIR)/obj$(XE_OBJSUFFIX)/harfbuzz.o $(HB_DIR)/obj$(XE_OBJSUFFIX)/hb-xeneva.o
+
 
 BLEED ?= 0
 ifeq ($(BLEED),1)
@@ -39,11 +48,11 @@ ifeq ($(TOOLCHAIN), llvm)
 	CC  = clang
 	AR  = llvm-ar
 
-	LLVM_TARGET = -target aarch64-unknown-windows
+	LLVM_TARGET = $(XE_LLVM_TARGET)
 
 	CXXFLAGS = -Wall -Wextra -ffreestanding -fno-stack-protector -fno-stack-check \
 	           -fno-strict-aliasing -O2 -fno-exceptions -fno-rtti $(LLVM_TARGET) \
-	           -DARCH_ARM64 -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS -DTHEME_DEFAULT -DCOLOR_RGBA $(BLEED_FLAGS) $(UNIKERNEL_FLAGS) \
+	           $(XE_ARCH_DEFINES) -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS -DTHEME_DEFAULT -DCOLOR_RGBA $(BLEED_FLAGS) $(UNIKERNEL_FLAGS) \
 	           -Wno-error=incompatible-pointer-types -Wno-error=int-conversion \
 	           -Wno-implicit-function-declaration -Wno-c++11-narrowing \
 	           $(INCLUDES)
@@ -59,14 +68,14 @@ else
 
 	CXXFLAGS = -Wall -Wextra -ffreestanding -fno-stack-protector -fno-stack-check -fno-strict-aliasing \
 	           -O2 -fPIE -fno-exceptions -fno-rtti \
-	           -DARCH_ARM64 -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS -DTHEME_DEFAULT -DCOLOR_RGBA $(BLEED_FLAGS) $(UNIKERNEL_FLAGS) \
+	           $(XE_ARCH_DEFINES) -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS -DTHEME_DEFAULT -DCOLOR_RGBA $(BLEED_FLAGS) $(UNIKERNEL_FLAGS) \
 	           $(INCLUDES)
 endif
 
-OBJDIR = obj
-
+OBJDIR = obj$(XE_OBJSUFFIX)
 # Source files for ARM64
 CPP_SRCS = audio/audio.cpp \
+           media/mjpeg.cpp \
            boxblur.cpp \
            chitralekha.cpp \
            color.cpp \
@@ -107,6 +116,7 @@ CPP_SRCS = audio/audio.cpp \
            widgets/window.cpp \
            widgets/winstyle.cpp \
            widgets/knotwindow.cpp \
+           maibra/capsule.cpp \
 		   widgets/layout/border_layout.cpp \
 		   widgets/layout/box_layout.cpp
 
@@ -126,15 +136,19 @@ $(DEFFILE): $(OBJS)
 		llvm-nm --defined-only -g $$obj | awk '{print $$3}'; \
 	done | sort -u >> $@
 
-$(DLLTARGET): $(OBJS) $(DEFFILE)
+$(DLLTARGET): $(OBJS) $(DEFFILE) $(HB_DIR)/libharfbuzz.a
 	@echo "Linking $(DLLTARGET)..."
-	$(CXX) $(CXXFLAGS) -fuse-ld=lld-link -nostdlib -shared -o $(DLLTARGET) $(OBJS) $(LIBS) \
+	$(CXX) $(CXXFLAGS) -fuse-ld=lld-link -nostdlib -shared -o $(DLLTARGET) $(OBJS) $(HB_DIR)/libharfbuzz.a $(LIBS) \
 	-Wl,/DEF:$(DEFFILE) -Wl,/IMPLIB:$(IMPLIB) -Wl,-noentry -Wl,-nodefaultlib -Wl,-filealign:0x1000 \
 	-Wl,-base:0x0000000400000000
 
-$(TARGET): $(OBJS)
+$(HB_OBJS) $(HB_DIR)/libharfbuzz.a:
+	$(MAKE) -C $(HB_DIR)
+
+$(TARGET): $(OBJS) $(HB_OBJS)
 	@echo "Archiving $(TARGET)..."
-	$(AR) rcs $@ $(OBJS)
+	@mkdir -p $(dir $@)
+	$(AR) rcs $@ $(OBJS) $(HB_OBJS)
 
 $(OBJDIR)/%.o: %.cpp
 	@mkdir -p $(dir $@)

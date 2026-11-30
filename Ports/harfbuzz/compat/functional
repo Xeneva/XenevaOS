@@ -1,0 +1,13 @@
+/* Xeneva freestanding C++ shim for HarfBuzz: std::hash for the scalar
+ * types it may fall back on */
+#pragma once
+#include <stddef.h>
+namespace std {
+template <class T> struct hash;
+#define XE_HASH_INT(T) template <> struct hash<T> { size_t operator()(T v) const noexcept { return (size_t)v; } };
+XE_HASH_INT(bool) XE_HASH_INT(char) XE_HASH_INT(signed char) XE_HASH_INT(unsigned char)
+XE_HASH_INT(short) XE_HASH_INT(unsigned short) XE_HASH_INT(int) XE_HASH_INT(unsigned int)
+XE_HASH_INT(long) XE_HASH_INT(unsigned long) XE_HASH_INT(long long) XE_HASH_INT(unsigned long long)
+#undef XE_HASH_INT
+template <class T> struct hash<T*> { size_t operator()(T* p) const noexcept { return (size_t)p; } };
+}

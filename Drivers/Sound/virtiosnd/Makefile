@@ -1,10 +1,13 @@
 # XenevaOS virtio-snd Driver Makefile (GCC / LLVM Build)
 
-TARGET = virtsnd.dll
+# target architecture: ARCH=arm64 (default) or ARCH=x86_64, see Libs/arch.mk
+include ../../../Libs/arch.mk
+
+TARGET = $(XE_BINDIR)virtsnd.dll
 CPP_SRCS = main.cpp
-OBJDIR = obj/$(TOOLCHAIN)
+OBJDIR = obj$(XE_OBJSUFFIX)/$(TOOLCHAIN)
 INCLUDES = -I../../../BaseHdr
-KERNEL_LIB = ../../../KernelAA64/KernelAA64.lib
+KERNEL_LIB = ../../../KernelAA64/$(XE_KERNEL_LIB_NAME)
 
 # Default toolchain is GCC. Bare `make` still hits the llvm: rule first,
 # matching BootAA64/KernelAA64/Process/* so clangd (`make llvm`) and
@@ -21,10 +24,10 @@ llvm:
 
 ifeq ($(TOOLCHAIN), llvm)
     CXX = clang++
-    LLVM_TARGET = -target aarch64-unknown-windows
+    LLVM_TARGET = $(XE_LLVM_TARGET)
 
     CXXFLAGS = -Wall -Wextra -O2 -ffreestanding -fno-builtin \
-               -fno-exceptions -fno-rtti -nostdinc -DARCH_ARM64 \
+               -fno-exceptions -fno-rtti -nostdinc $(XE_ARCH_DEFINES) \
                $(INCLUDES) $(LLVM_TARGET)
 
     LDFLAGS = -shared -fuse-ld=lld -nostdlib $(LLVM_TARGET) \
@@ -39,7 +42,7 @@ else
     CXX = $(CROSS_COMPILE)g++
 
     CXXFLAGS = -Wall -Wextra -O2 -ffreestanding -fno-builtin \
-               -fno-exceptions -fno-rtti -nostdinc -DARCH_ARM64 \
+               -fno-exceptions -fno-rtti -nostdinc $(XE_ARCH_DEFINES) \
                -fpermissive -Wno-changes-meaning \
                $(INCLUDES)
 
@@ -53,4 +56,4 @@ $(OBJDIR)/%.o: %.cpp
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 clean:
-	rm -rf obj $(TARGET)
+	rm -rf obj$(XE_OBJSUFFIX) $(TARGET)

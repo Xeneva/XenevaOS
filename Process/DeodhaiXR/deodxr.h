@@ -34,6 +34,17 @@
 
 #define AU_INPUT_MOUSE	  1
 #define AU_INPUT_KEYBOARD 2
+/* absolute touch screen contact (Raspberry Pi 3 XPT2046): button_state
+ * LEFT while touching, 0 on release */
+#define AU_INPUT_TOUCH	  3
+
+/* AuInputMessage.button_state bits (kernel Fs/Dev/devinput.h) */
+#define DEODHAI_BUTTON_LEFT	 0x01
+#define DEODHAI_BUTTON_RIGHT 0x02
+/* wheel steps as applications see them (Chitralekha
+ * DEODHAI_MOUSE_MSG_SCROLL_UP / _DOWN) */
+#define DEODHAI_BUTTON_SCROLL_UP   0x05
+#define DEODHAI_BUTTON_SCROLL_DOWN 0x06
 
 #define DEODHAI_MESSAGE_CREATEWIN		   50
 #define DEODHAI_MESSAGE_WINDESTROY		   51
@@ -47,6 +58,10 @@
 #define DEODHAI_MESSAGE_MOUSE_DBLCLK	   59
 #define DEODHAI_MESSAGE_MOVE_WINDOW		   60
 #define DEODHAI_MESSAGE_BUFFER_DESTROYED   61
+/* desktop settings: charValue3 = wallpaper path / dword = 1 on, 0 off */
+#define DEODHAI_MESSAGE_SET_WALLPAPER	   62
+#define DEODHAI_MESSAGE_SET_SPACE3D		   63
+#define DEODHAI_MESSAGE_WINDOW_MAXIMIZE	   64
 
 #define DEODHAI_REPLY_WINCREATED	 150
 #define DEODHAI_REPLY_MOUSE_EVENT	 151

@@ -121,11 +121,9 @@ int _xeinput(const char* input, const char* format, va_list list) {
 			isLong = 0;
 
 		// We have some format characters.  Get the corresponding argument.
-#ifdef ARCH_X64
-		argument = (unsigned long long*)va_arg(list, unsigned);
-#elif ARCH_ARM64
+		/* every variadic slot is 64 bits wide on both architectures (AAPCS64,
+		 * Microsoft x64): read it whole, pointers included */
 		argument = (unsigned long long*)va_arg(list, uint64_t);
-#endif
 
 		// What is it?
 		switch (format[formatCount]) {

@@ -35,6 +35,8 @@
 #endif
 #endif
 #include <Drivers/uart.h>
+#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/AA64/aa64percpu.h>
 #include <Mm/vmmngr.h>
 #include <aucon.h>
 #include <va_list.h>
@@ -42,23 +44,32 @@
 #include <string.h>
 #include <stdio.h>
 #include <Board/imx8mp/imx8mp_uart.h>
+#include <bordoisila_io.h>
+#ifdef __TARGET_BUILD_RPI5__
+#include <Board/Rpi5/rpi5.h>
+#endif
 
 uint64_t* uartMMIO;
 bool _uart_mapped = false;
 
 static inline uint32_t uart_read_reg(uint32_t reg_offset) {
-	return *(volatile uint32_t*)((uint64_t)uartMMIO + reg_offset);
+	return bordoisila_rd32((volatile void*)uartMMIO, reg_offset);
 }
 
 static inline void uart_write_reg(uint32_t reg_offset, uint32_t value) {
-	*(volatile uint32_t*)((uint64_t)uartMMIO + reg_offset) = value;
+	bordoisila_wr32((volatile void*)uartMMIO, reg_offset, value);
 }
 
 /**
  * @brief UARTInitialize -- initialize uart serial output
  */
 void UARTInitialize() {
+#ifdef __TARGET_BOARD_RPI3__
+	/* console is the mini UART, already programmed by LittleBoot */
+	uartMMIO = (uint64_t*)AuMapMMIO(RPI_CONSOLE_UART, 1);
+#else
 	uartMMIO = (uint64_t*)AuMapMMIO(UART0_BASE, 1);
+#endif
 	AuTextOut("UART MMIO -> %x \n", uartMMIO);
 
 #ifdef __TARGET_BOARD_QEMU_VIRT__
@@ -92,6 +103,13 @@ bool is_uart_initialized() {
 void uartPutc(char c) {
 #if defined(__TARGET_BOARD_IMX8MP_VERDIN_DAHLIA__) || defined(__TARGET_BOARD_IMX8MP_SOC__)
 	au_imx8mp_uart_putc(c);
+#elif defined(__TARGET_BOARD_RPI3__)
+	/* mini UART: the PL011 belongs to the Bluetooth controller */
+	volatile uint32_t* aux =
+		(volatile uint32_t*)(_uart_mapped ? (uint64_t)uartMMIO : (uint64_t)RPI_CONSOLE_UART);
+	while (!(aux[RPI_AUX_MU_LSR / 4] & RPI_AUX_MU_LSR_TXE))
+		;
+	aux[RPI_AUX_MU_IO / 4] = (uint32_t)(uint8_t)c;
 #else
 
 	uint64_t* mmioBase = 0;
@@ -99,10 +117,17 @@ void uartPutc(char c) {
 		mmioBase = uartMMIO;
 	else
 		mmioBase = (uint64_t*)UART0_BASE;
-	volatile char* uart0 = (volatile char*)mmioBase;
-	while ((*(uart0 + 0x18) & (1 << 5)))
+	/* 32-bit accesses only: the BCM2837 peripheral bus does not support
+	 * byte reads of FR / byte writes of DR (QEMU does, real silicon hangs
+	 * polling a TXFF bit that never clears) */
+	volatile uint32_t* uart0 = (volatile uint32_t*)mmioBase;
+	while (uart0[0x18 / 4] & (1 << 5))
 		;
-	*uart0 = c;
+	uart0[0] = (uint32_t)(uint8_t)c;
+#ifdef __TARGET_BUILD_RPI5__
+	/* the 40 pin header UART as well, once RP1 is up (rpi5uart.c) */
+	AuRPI5Rp1UartPutc(c);
+#endif
 #endif
 }
 
@@ -121,10 +146,14 @@ extern void AuUartPutString(const char* s);
  * for early kernel using UART
  * @param text -- text to output
  */
-void UARTDebugOut_Call(const char* format, void* reg_save_area, void* entry_sp) {
+static void UARTDebugOut_CallUnlocked(const char* format, void* reg_save_area, void* entry_sp) {
 #ifdef __GNUC__
+	/* x1..x7 sit in the save area; from the 8th argument on, AAPCS64 (and
+	 * Windows ARM64 variadics) pass them on the caller's stack at entry_sp */
 	uint64_t* arg_ptr = (uint64_t*)((uint8_t*)reg_save_area + 8);
-#define AU_VA_ARG(type) ((type)(*arg_ptr++))
+	uint64_t* arg_reg_end = (uint64_t*)((uint8_t*)reg_save_area + 64);
+#define AU_VA_ARG(type)                                                                            \
+	((arg_ptr == arg_reg_end ? (arg_ptr = (uint64_t*)entry_sp) : 0), (type)(*arg_ptr++))
 #else
 	va_list args = ((va_list)reg_save_area + 8);
 #define AU_VA_ARG(type) va_arg(args, type)
@@ -140,7 +169,8 @@ void UARTDebugOut_Call(const char* format, void* reg_save_area, void* entry_sp) 
 						width += format[i] - '0';
 					}
 				}
-				size_t i = AU_VA_ARG(size_t);
+				/* an int fills only the low half of its slot */
+				size_t i = (uint32_t)AU_VA_ARG(size_t);
 				char buffer[sizeof(size_t) * 8 + 1];
 				//	size_t len
 				if ((int)i < 0) {
@@ -175,7 +205,7 @@ void UARTDebugOut_Call(const char* format, void* reg_save_area, void* entry_sp) 
 				double x = AU_VA_ARG(double);
 				uartPuts(ftoa(x, 2));
 			} else if (*format == '%') {
-				uartPuts(".");
+				uartPuts("%");
 			} else {
 				char buf[3];
 				buf[0] = '%';
@@ -195,3 +225,48 @@ void UARTDebugOut_Call(const char* format, void* reg_save_area, void* entry_sp) 
 	va_end(args);
 #endif
 }
+
+/* UART print lock: one message at a time across cores. Recursive on the
+ * owning core (a fault while printing still gets its report out) and IRQ
+ * safe (interrupt handlers print too) */
+extern void aa64_spinlock_acquire(uint32_t* lock);
+extern void aa64_spinlock_release(uint32_t* lock);
+static uint32_t s_uart_lock_word;
+static volatile uint32_t s_uart_owner;
+static uint32_t s_uart_depth;
+
+void UARTDebugOut_Call(const char* format, void* reg_save_area, void* entry_sp) {
+	uint64_t d = read_daif();
+	mask_irqs();
+	uint32_t me = AA64GetCPUNum() + 1;
+	if (s_uart_owner == me) {
+		s_uart_depth++;
+	} else {
+		aa64_spinlock_acquire(&s_uart_lock_word);
+		s_uart_owner = me;
+		s_uart_depth = 1;
+	}
+	UARTDebugOut_CallUnlocked(format, reg_save_area, entry_sp);
+	if (--s_uart_depth == 0) {
+		s_uart_owner = 0;
+		aa64_spinlock_release(&s_uart_lock_word);
+	}
+	restore_daif(d);
+}
+
+/**
+ * @brief UARTDebugOutUser -- SYS_TEXTOUT (_KePrint): print for a user
+ * process. The syscall carries the format and five arguments in x0..x5;
+ * nothing else of the caller's reaches the kernel, so a sixth conversion
+ * or later reads 0 (a %s of it prints nothing) instead of whatever the
+ * kernel stack or a stale register holds, which a %s would dereference.
+ */
+void UARTDebugOutUser(const char* format, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+					  uint64_t a5) {
+	static const uint64_t beyond[32];
+	uint64_t regs[8] = {(uint64_t)format, a1, a2, a3, a4, a5, 0, 0};
+	if (!format)
+		return;
+	UARTDebugOut_Call(format, regs, (void*)beyond);
+}
+

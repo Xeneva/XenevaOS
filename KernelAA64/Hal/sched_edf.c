@@ -18,15 +18,15 @@
 **/
 
 #include <stdint.h>
-#include <Hal/AA64/sched.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/sched.h>
+#include <Hal/lowlevel.h>
 #include <Drivers/uart.h>
 #include <timer.h>
 #include <_null.h>
 
-extern AA64Thread* thread_list_head;
-extern AA64Thread* blocked_thr_head;
-extern AA64Thread* _idle_thr;
+extern AuThread* thread_list_head;
+extern AuThread* blocked_thr_head;
+extern AuThread* _idle_thr;
 
 /* admitted utilization, Q16 (0x10000 == 100%) */
 static uint64_t edf_util_q16;
@@ -42,7 +42,7 @@ static uint64_t edf_job_util_q16(uint64_t period_us, uint64_t wcet_us) {
  * @param wcet_us -- worst-case execution time, 0 < wcet <= period
  * @return true if admitted (deadline armed at now + period)
  */
-bool AuEDFSetParams(AA64Thread* thread, uint64_t period_us, uint64_t wcet_us) {
+bool AuEDFSetParams(AuThread* thread, uint64_t period_us, uint64_t wcet_us) {
 	if (!thread || thread == _idle_thr)
 		return false;
 	if (period_us == 0 || wcet_us == 0 || wcet_us > period_us)
@@ -71,7 +71,7 @@ bool AuEDFSetParams(AA64Thread* thread, uint64_t period_us, uint64_t wcet_us) {
 /**
  * @brief AuEDFRemove -- drop a thread's EDF reservation
  */
-void AuEDFRemove(AA64Thread* thread) {
+void AuEDFRemove(AuThread* thread) {
 	if (!thread || !thread->edf_enabled)
 		return;
 	uint64_t d = AuSchedLock();
@@ -87,7 +87,7 @@ void AuEDFRemove(AA64Thread* thread) {
  * Counts a deadline miss when the job overran, catches up whole missed
  * periods, then blocks until the next release and yields the CPU.
  */
-void AuEDFWaitPeriod(AA64Thread* thread) {
+void AuEDFWaitPeriod(AuThread* thread) {
 	if (!thread || !thread->edf_enabled)
 		return;
 	uint64_t now = AuGetCurrentUS();
@@ -120,9 +120,9 @@ void AuEDFWaitPeriod(AA64Thread* thread) {
  * path in AuScheduleThread restores them correctly.
  */
 void AuEDFHandleReleases(uint64_t now_us) {
-	AA64Thread* thr = blocked_thr_head;
+	AuThread* thr = blocked_thr_head;
 	while (thr != NULL) {
-		AA64Thread* next = thr->next;
+		AuThread* next = thr->next;
 		if (thr->edf_enabled && thr->edf_waiting &&
 			(thr->state == THREAD_STATE_BLOCKED ||
 				thr->state == THREAD_STATE_LEFT_IN_KERNEL) &&
@@ -141,9 +141,9 @@ void AuEDFHandleReleases(uint64_t now_us) {
  * threads from their cooperative frame either way.
  * @return winner, or NULL when no EDF thread is runnable
  */
-AA64Thread* AuEDFPickNext(void) {
-	AA64Thread* best = NULL;
-	for (AA64Thread* t = thread_list_head; t != NULL; t = t->next) {
+AuThread* AuEDFPickNext(void) {
+	AuThread* best = NULL;
+	for (AuThread* t = thread_list_head; t != NULL; t = t->next) {
 		if (t == _idle_thr || !t->edf_enabled)
 			continue;
 		if (t->state != THREAD_STATE_READY &&
@@ -157,7 +157,7 @@ AA64Thread* AuEDFPickNext(void) {
 	return best;
 }
 
-uint64_t AuEDFGetMisses(AA64Thread* thread) {
+uint64_t AuEDFGetMisses(AuThread* thread) {
 	return thread ? thread->edf_misses : 0;
 }
 
@@ -170,7 +170,7 @@ static void AuEDFSelfTestEntry(uint64_t ctx) {
 	 * explicitly and so must we, or the timer tick can never preempt
 	 * the spin below and time freezes forever. */
 	enable_irqs();
-	AA64Thread* self = AuGetCurrentThread();
+	AuThread* self = AuGetCurrentThread();
 	if (!AuEDFSetParams(self, 200000ULL, 5000ULL)) {
 		UARTDebugOut("[edf-test]: admission FAILED\n");
 		AuBlockThread(self);
@@ -194,7 +194,7 @@ static void AuEDFSelfTestEntry(uint64_t ctx) {
 }
 
 void AuEDFSelfTestStart(void) {
-	AA64Thread* idle = AuGetIdleThread();
+	AuThread* idle = AuGetIdleThread();
 	if (!idle)
 		return;
 	AuCreateKthread(AuEDFSelfTestEntry, (uint64_t*)idle->pml, "edftest");

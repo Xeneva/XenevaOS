@@ -635,6 +635,27 @@ void XEShellClipCommand() {
 		printf("\n[xeshell]: clipboard empty\n");
 }
 
+/* must match InitRequestMsg in Process/Init */
+typedef struct _xesh_init_request_ {
+	char message[60];
+	uint16_t fromProcessId;
+	uint16_t toProcessId;
+} XEShellInitRequest;
+
+static void XEShellInitRequestSend(const char* request) {
+	int pipe = _KeOpenFile((char*)"/pipe/init", FILE_OPEN_READ_ONLY);
+	if (pipe < 0) {
+		printf("init is not reachable\n");
+		return;
+	}
+	XEShellInitRequest msg;
+	memset(&msg, 0, sizeof(msg));
+	strncpy(msg.message, request, sizeof(msg.message) - 1);
+	msg.fromProcessId = (uint16_t)_KeGetProcessID();
+	_KeWriteFile(pipe, &msg, sizeof(msg));
+	_KeCloseFile(pipe);
+}
+
 void XEShellPrintHelp() {
 	printf("\n");
 	printf("                    Xeneva Shell v1.1 Help                  \n");
@@ -653,6 +674,8 @@ void XEShellPrintHelp() {
 	printf(" rngtest     Read entropy from /dev/hwrng                   \n");
 	printf(" rngguess    Guess the number virtio-rng picked             \n");
 	printf(" clip [text] Copy text to clipboard, or show it             \n");
+	printf(" poweroff    Shut the system down (alias: shutdown)        \n");
+	printf(" reboot      Restart the system                             \n");
 	printf(" exit        Exit the shell                                 \n");
 	printf(" clear       Clear the terminal screen                      \n");
 	printf(" uname       Display system information                     \n");
@@ -1048,6 +1071,14 @@ static int XEShellRunInternal(int argc, char** argv) {
 		XEShellLS();
 		return 1;
 	}
+	if (!strcmp(c, "poweroff") || !strcmp(c, "shutdown")) {
+		XEShellInitRequestSend("init.request.powerdown");
+		return 1;
+	}
+	if (!strcmp(c, "reboot")) {
+		XEShellInitRequestSend("init.request.reboot");
+		return 1;
+	}
 	if (!strcmp(c, "clrscr")) {
 		printf("\033[2J\033[H");
 		return 1;
@@ -1238,12 +1269,18 @@ void XEShellProcessLine() {
 			printf("Kernel Version: v1.1 \n");
 #ifdef ARCH_X64
 			printf("Platform: x86_64\n");
-#elif ARCH_ARM64
+#else
 			printf("Platform: ARMv8-A \n");
 #endif
 			printf("Terminal: Xeneva Terminal v1.0\n");
 			printf("Window Manager: Deodhai Compositor\n");
 			printf("Xeneva is made in Assam with Love \n");
+			_spawnable_process = false;
+		} else if (strcmp(cmdBuf, "poweroff") == 0 || strcmp(cmdBuf, "shutdown") == 0) {
+			XEShellInitRequestSend("init.request.powerdown");
+			_spawnable_process = false;
+		} else if (strcmp(cmdBuf, "reboot") == 0) {
+			XEShellInitRequestSend("init.request.reboot");
 			_spawnable_process = false;
 		} else if (strcmp(cmdBuf, "neofetch") == 0) {
 			XEShellNeofetch();

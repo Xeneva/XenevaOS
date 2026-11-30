@@ -39,7 +39,7 @@
 #include <Mm/kmalloc.h>
 #include <Drivers/uart.h>
 #include <list.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/sched.h>
 
 list_t* nd_list;
 

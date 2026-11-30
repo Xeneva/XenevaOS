@@ -36,7 +36,7 @@
 #include <Mm/mmfile.h>
 #include <_null.h>
 #include <Drivers/uart.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 #include <string.h>
 
 static AuMMFileBack* fb_first;

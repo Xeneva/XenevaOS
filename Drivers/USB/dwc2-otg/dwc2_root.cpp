@@ -34,8 +34,8 @@
 #include <Mm/pmmngr.h>
 #include <Drivers/uart.h>
 #include <string.h>
-#include <Hal/AA64/aa64lowlevel.h>
-#include <Hal/AA64/aa64cpu.h>
+#include <Hal/lowlevel.h>
+#include <Hal/cpu.h>
 #include <_null.h>
 #include "dwc2_usbdev.h"
 

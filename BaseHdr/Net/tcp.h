@@ -134,7 +134,22 @@ typedef struct _tcp_pcb_ {
 	uint64_t syn_sec;
 	uint64_t syn_sub;
 	uint8_t syn_tries;
+	/* Retransmission (tcp.c TCPRtx*): a copy of the data sent but not yet
+	 * acknowledged, rtx[0] being sequence number snd_una. A segment lost on
+	 * the way (a full driver queue, the air) is sent again after rto_us
+	 * without an ACK (doubling each time) or after three duplicate ACKs. */
+	uint8_t* rtx;
+	uint32_t rtx_len;
+	uint32_t rto_us;
+	uint64_t rto_at;   /* AuGetCurrentUS() deadline; 0 = nothing in flight */
+	uint8_t dupacks;
 } TCPControlBlock;
+
+/* data in flight per connection: a few segments, so one burst never
+ * overflows a small driver queue (the Pi's Wi-Fi holds 8 frames) */
+#define TCP_RTX_SEGMENTS 6
+#define TCP_RTO_MIN_US	 200000
+#define TCP_RTO_MAX_US	 3000000
 
 /*
 * CreateTCPSocket -- creates a new TCP Socket

@@ -29,7 +29,7 @@
 
 #define MINIMP4_IMPLEMENTATION 1
 #include "minimp4.h"
-#include <arm_neon.h>
+#include <xe_neon.h>
 #include <chitralekha.h>
 #include <widgets/window.h>
 #include <widgets/base.h>

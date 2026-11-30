@@ -26,6 +26,9 @@
 #                      XenevaOS keeps SCTLR_EL1.UCI clear.  EL0 cannot run
 #                      DC CVAU/IC IVAU until a cache-flush syscall exists.
 
+# target architecture: ARCH=arm64 (default) or ARCH=x86_64, see Libs/arch.mk
+include ../../Libs/arch.mk
+
 TOOLCHAIN ?= llvm
 
 ifeq ($(TOOLCHAIN),llvm)
@@ -35,14 +38,13 @@ else
 $(error compiler-rt builtins require clang targeting aarch64-unknown-windows)
 endif
 
-TARGET = libclang_rt.builtins-aarch64.a
+TARGET = $(XE_LIBDIR)libclang_rt.builtins-aarch64.a
 ROOT = lib/builtins
-OBJDIR = obj
-
+OBJDIR = obj$(XE_OBJSUFFIX)
 # Keep the Windows target macros: int_lib.h needs _WIN32 to select its COFF
 # alias path.  -ffreestanding makes int_util.c use __builtin_trap() instead of
 # abort(), so the library still has no libc dependency.
-COMMON = -target aarch64-unknown-windows -ffreestanding -fno-builtin \
+COMMON = $(XE_LLVM_TARGET) -ffreestanding -fno-builtin \
          -fno-stack-protector -fno-stack-check -fno-strict-aliasing -O2 \
          -Iinclude -I$(ROOT) -I$(ROOT)/aarch64
 
@@ -111,6 +113,7 @@ $(OBJDIR)/oa/.stamp: $(ROOT)/aarch64/lse.S
 	@touch $@
 
 $(TARGET): $(OBJS) $(OBJDIR)/oa/.stamp
+	@mkdir -p $(dir $@)
 	$(AR) rcs $@ $(OBJS) $(OBJDIR)/oa/*.o
 
 clean:

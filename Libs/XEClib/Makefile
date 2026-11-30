@@ -1,10 +1,13 @@
 # XenevaOS XEClib Makefile (GCC / LLVM Build)
 
-DLLTARGET = XEClib.dll 
+XE_ARCH_KEEP_ASM = 1
+# target architecture: ARCH=arm64 (default) or ARCH=x86_64, see Libs/arch.mk
+include ../../Libs/arch.mk
+
+DLLTARGET = $(XE_BINDIR)XEClib.dll 
 IMPLIB = libXEClib.a 
 DEFFILE = XEClib.def 
-TARGET = libXEClib.a
-
+TARGET = $(XE_LIBDIR)libXEClib.a
 # Default toolchain is GCC
 TOOLCHAIN ?= gcc
 
@@ -24,11 +27,11 @@ ifeq ($(TOOLCHAIN), llvm)
 	CC  = clang
 	AR  = llvm-ar
 
-	LLVM_TARGET = -target aarch64-unknown-windows
+	LLVM_TARGET = $(XE_LLVM_TARGET)
 
 	CXXFLAGS = -Wall -Wextra -ffreestanding -fno-stack-protector -fno-stack-check \
 	           -fno-strict-aliasing -fno-rtti -fno-exceptions -O2 $(LLVM_TARGET) \
-	           -DARCH_ARM64 -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS \
+	           $(XE_ARCH_DEFINES) -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS \
 	           -Wno-error=incompatible-pointer-types -Wno-error=int-conversion \
 	           -Wno-implicit-function-declaration -Wno-c++11-narrowing \
 	           $(INCLUDES)
@@ -44,21 +47,26 @@ else
 
 	CXXFLAGS = -Wall -Wextra -ffreestanding -fno-stack-protector -fno-stack-check -fno-strict-aliasing \
 	           -O2 -fPIE \
-	           -DARCH_ARM64 -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS \
+	           $(XE_ARCH_DEFINES) -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS \
 	           $(INCLUDES)
 endif
 
-OBJDIR = obj
-
+OBJDIR = obj$(XE_OBJSUFFIX)
 # Source files for ARM64
 CPP_SRCS = acosf.cpp arpa/inet.cpp atan2f.cpp atanf.cpp c++/ios.cpp c++/iostream.cpp \
            c++/istream.cpp c++/memory.cpp c++/new.cpp c++/ostream.cpp c++/_string.cpp \
            ceilf.cpp ctype.cpp errno.cpp fenv.cpp fmodf.cpp math.cpp qsort.cpp roundf.cpp pthread.cpp \
-           stat.cpp stdio.cpp stdlib.cpp string.cpp sys/xenet.cpp sys/hosts.cpp \
+           stat.cpp stdio.cpp stdlib.cpp string.cpp sys/xenet.cpp sys/hosts.cpp sys/ctrlsettings.cpp \
            net/if.cpp sys/_heap.cpp sys/_procheap.cpp            sys/_xeneva.cpp sys/_xeprint.cpp time.cpp \
            _xeinput.cpp _xeprint.cpp cxx_abi.cpp
 
+ifeq ($(ARCH),x86_64)
+# x86_64: generated syscall stubs (gen_callbase_x86_64.py), setjmp, and the
+# entry/helpers user programs carry as AArch64 assembly (xe_x86_64_rt.S)
+S_SRCS = _callbase_x86_64.S setjmp_x86_64.S xe_x86_64_rt.S
+else
 S_SRCS = _callbase_arm64.S setjmp_arm64.s store_stack_arm64.s
+endif
 
 # Vendored musl double-precision math (C99).  Kept in C so designated
 # initialisers in the data tables compile without C++ extensions.
@@ -94,6 +102,7 @@ $(DLLTARGET): $(OBJS) $(DEFFILE)
 
 $(TARGET): $(OBJS)
 	@echo "Archiving $(TARGET)..."
+	@mkdir -p $(dir $@)
 	$(AR) rcs $@ $(OBJS)
 
 $(OBJDIR)/%.o: %.cpp

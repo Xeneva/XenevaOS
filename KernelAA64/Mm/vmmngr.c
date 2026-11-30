@@ -461,6 +461,212 @@ uint64_t* AuGetFreePage(bool user, void* ptr) {
  * @param free_physical -- free up physical frame
  * @param size_t s -- size of area to be freed
  */
+/* the leaf slot for va in root, creating missing tables; NULL on a block
+ * mapping, a corrupt descriptor or no memory */
+static uint64_t* vmm_leaf_create(uint64_t* root, uint64_t va) {
+	const size_t idx[3] = { pml4_index(va), pdpt_index(va), pd_index(va) };
+	uint64_t* t = root;
+	for (int level = 0; level < 3; level++) {
+		uint64_t d = t[idx[level]];
+		if (!(d & PTE_VALID)) {
+			uint64_t page = AuPmmngrAllocPage(AURORA_PAGE_NORMAL);
+			if (!vmm_prepare_table(page))
+				return NULL;
+			t[idx[level]] = (page & ~0xFFFULL) | PTE_VALID | PTE_TABLE;
+			aa64_data_cache_clean_range(&t[idx[level]], sizeof(uint64_t));
+			d = t[idx[level]];
+		}
+		if ((d & (PTE_VALID | PTE_TABLE)) != (PTE_VALID | PTE_TABLE) || (d & 0xFFFF000000000000ULL))
+			return NULL;
+		t = (uint64_t*)P2V(d & VMM_PHYS_MASK);
+	}
+	return &t[pt_index(va)];
+}
+
+/*
+ * AuVmmMapUserRO -- map `pages` physically contiguous pages read only,
+ * never executable, into the current user address space at va (for
+ * memory the kernel owns and lends out: the LLM weight cache). A slot
+ * already mapping the same page is left alone; one mapping something else
+ * fails the call. No TLB maintenance: invalid entries are never cached, so
+ * only a barrier is needed before the pages are used.
+ * @return 0, or -1 (nothing is undone: the caller unmaps the range)
+ */
+/* read only, never executable, ASID tagged: the user mapping of lent memory */
+#define VMM_USER_RO (PTE_VALID | PTE_AF | PTE_SH_INNER | (3ULL << 6) /* AP: RO, EL0 + EL1 */ | \
+	PTE_NORMAL_MEM | PTE_USER_NOT_EXECUTABLE | PTE_KERNEL_NOT_EXECUTABLE | PTE_NG)
+#define VMM_BLOCK_2M (2ULL << 20)
+#define VMM_CONT_PAGES 16   /* contiguous hint: 16 pages, one 64 KiB TLB entry */
+
+/* the level 2 slot for va, creating the upper tables when `create`; NULL
+ * on no memory, a missing table (lookup) or a corrupt descriptor */
+static uint64_t* vmm_pd_slot(uint64_t* root, uint64_t va, bool create) {
+	const size_t idx[2] = { pml4_index(va), pdpt_index(va) };
+	uint64_t* t = root;
+	for (int level = 0; level < 2; level++) {
+		uint64_t d = t[idx[level]];
+		if (!(d & PTE_VALID)) {
+			if (!create)
+				return NULL;
+			uint64_t page = AuPmmngrAllocPage(AURORA_PAGE_NORMAL);
+			if (!vmm_prepare_table(page))
+				return NULL;
+			t[idx[level]] = (page & ~0xFFFULL) | PTE_VALID | PTE_TABLE;
+			aa64_data_cache_clean_range(&t[idx[level]], sizeof(uint64_t));
+			d = t[idx[level]];
+		}
+		if ((d & (PTE_VALID | PTE_TABLE)) != (PTE_VALID | PTE_TABLE) || (d & 0xFFFF000000000000ULL))
+			return NULL;
+		t = (uint64_t*)P2V(d & VMM_PHYS_MASK);
+	}
+	return &t[pd_index(va)];
+}
+
+static inline bool vmm_is_block(uint64_t d) {
+	return (d & (PTE_VALID | PTE_TABLE)) == PTE_VALID;
+}
+
+int AuVmmMapUserRO(uint64_t va, uint64_t phys, size_t pages) {
+	if ((va | phys) & 0xFFF || va >> 47)
+		return -1;
+	uint64_t* root = vmm_current_root(va);
+	int rc = 0;
+	for (size_t i = 0; i < pages && !rc;) {
+		uint64_t* pd = vmm_pd_slot(root, va, true);
+		if (pd && vmm_is_block(*pd)) {
+			/* inside a 2 MiB block another mapping made: fine if it maps
+			 * these very pages */
+			if ((*pd & VMM_PHYS_MASK & ~(VMM_BLOCK_2M - 1)) + (va & (VMM_BLOCK_2M - 1)) != phys)
+				rc = -1;
+			i++, va += PAGE_SIZE, phys += PAGE_SIZE;
+			continue;
+		}
+		uint64_t* leaf = vmm_leaf_create(root, va);
+		if (!leaf) {
+			rc = -1;
+			break;
+		}
+		/* a whole 64 KiB group, aligned on both sides and empty: one TLB
+		 * entry covers it (a hint the core may ignore) */
+		if (!((va | phys) & (VMM_CONT_PAGES * PAGE_SIZE - 1)) && pages - i >= VMM_CONT_PAGES) {
+			bool empty = true;
+			for (int k = 0; k < VMM_CONT_PAGES; k++)
+				empty &= !(leaf[k] & PTE_VALID);
+			if (empty) {
+				for (int k = 0; k < VMM_CONT_PAGES; k++)
+					leaf[k] = (phys + (uint64_t)k * PAGE_SIZE) | VMM_USER_RO | PTE_TABLE | PTE_CONT;
+				aa64_data_cache_clean_range(leaf, VMM_CONT_PAGES * sizeof(*leaf));
+				i += VMM_CONT_PAGES, va += VMM_CONT_PAGES * PAGE_SIZE, phys += VMM_CONT_PAGES * PAGE_SIZE;
+				continue;
+			}
+		}
+		if (*leaf & PTE_VALID) {
+			if ((*leaf & VMM_PHYS_MASK) != phys)
+				rc = -1;
+		} else {
+			*leaf = phys | VMM_USER_RO | PTE_TABLE;
+			aa64_data_cache_clean_range(leaf, sizeof(*leaf));
+		}
+		i++, va += PAGE_SIZE, phys += PAGE_SIZE;
+	}
+	dsb_ish();
+	isb_flush();
+	return rc;
+}
+
+/*
+ * AuVmmMapUserBlock -- map 2 MiB at va (aligned) to phys (aligned) read
+ * only with one level 2 block entry: 512 pages behind one TLB entry and a
+ * two level walk. Current user address space.
+ * @return 0 mapped (or already mapped the same way), 1 the slot holds a
+ * page table (map pages instead), -1 no memory or bad arguments
+ */
+int AuVmmMapUserBlock(uint64_t va, uint64_t phys) {
+	if ((va | phys) & (VMM_BLOCK_2M - 1) || va >> 47)
+		return -1;
+	uint64_t* pd = vmm_pd_slot(vmm_current_root(va), va, true);
+	if (!pd)
+		return -1;
+	if (*pd & PTE_VALID)
+		return vmm_is_block(*pd) && (*pd & VMM_PHYS_MASK) == phys ? 0 : 1;
+	*pd = phys | VMM_USER_RO;
+	aa64_data_cache_clean_range(pd, sizeof(*pd));
+	dsb_ish();
+	isb_flush();
+	return 0;
+}
+
+/*
+ * AuVmmUnmapRange -- clear the leaf entries of [va, va + pages) in root
+ * without freeing anything. The caller invalidates the TLB once for the
+ * whole batch (AuVmmTlbFlushAll) before it lets the pages go.
+ */
+int AuVmmUnmapRange(uint64_t* root, uint64_t va, size_t pages) {
+	uint64_t start = va, end = va + (uint64_t)pages * PAGE_SIZE;
+	int rc = 0;
+	while (va < end) {
+		uint64_t* pd = vmm_pd_slot(root, va, false);
+		if (pd && vmm_is_block(*pd)) {
+			/* a block goes whole; tell the caller if it reached outside */
+			uint64_t base = va & ~(VMM_BLOCK_2M - 1);
+			if (base < start || base + VMM_BLOCK_2M > end)
+				rc |= VMM_UNMAP_PARTIAL_BLOCK;
+			*pd = 0;
+			aa64_data_cache_clean_range(pd, sizeof(*pd));
+			rc |= VMM_UNMAP_DONE;
+			va = base + VMM_BLOCK_2M;
+			continue;
+		}
+		uint64_t* leaf = vmm_get_leaf(root, va);
+		if (leaf && (*leaf & PTE_VALID)) {
+			if (*leaf & PTE_CONT) {
+				/* a contiguous group must never be left half valid */
+				uint64_t* g = leaf - ((va >> 12) & (VMM_CONT_PAGES - 1));
+				for (int k = 0; k < VMM_CONT_PAGES; k++)
+					g[k] = 0;
+				aa64_data_cache_clean_range(g, VMM_CONT_PAGES * sizeof(*g));
+			} else {
+				*leaf = 0;
+				aa64_data_cache_clean_range(leaf, sizeof(*leaf));
+			}
+			rc |= VMM_UNMAP_DONE;
+		}
+		va += PAGE_SIZE;
+	}
+	return rc;
+}
+
+/*
+ * AuVmmTlbFlushUser -- drop the TLB entries of one user address space on
+ * every core: by ASID, so other processes (and the isolated cores running
+ * them) keep theirs. An address space without an ASID gets the full flush
+ */
+void AuVmmTlbFlushUser(uint64_t* root) {
+	uint64_t asid = 0;
+	if (s_asid_count && root) {
+		uint64_t d = AuAcquireSpinlockIrqSave(&s_asid_lock);
+		VmmAsidEntry* e = vmmAsidFind(V2P((uint64_t)root) & VMM_PHYS_MASK);
+		if (e)
+			asid = e->asid;
+		AuReleaseSpinlockIrqRestore(&s_asid_lock, d);
+	}
+	dsb_ish();
+	if (asid)
+		__asm__ volatile("tlbi aside1is, %0" ::"r"(asid << 48) : "memory");
+	else
+		tlb_flush_vmalle1is();
+	dsb_ish();
+	isb_flush();
+}
+
+/* AuVmmTlbFlushAll -- invalidate every EL1&0 TLB entry on every core */
+void AuVmmTlbFlushAll(void) {
+	dsb_ish();
+	tlb_flush_vmalle1is();
+	dsb_ish();
+	isb_flush();
+}
+
 void AuFreePages(uint64_t virt_addr, bool free_physical, size_t s) {
 	AuFreePagesEx(vmm_current_root(virt_addr), virt_addr, free_physical, s);
 }
@@ -641,13 +847,15 @@ uint64_t* AuGetRootPageTable() {
  *  kernel address space
  */
 void AuVmmngrBootFree() {
-	uint64_t* cr3 = (uint64_t*)_RootPaging;
+	/* through the direct map: entry 0 is the identity map this would
+	 * otherwise be writing through while it removes it */
+	uint64_t* cr3 = (uint64_t*)P2V((uint64_t)_RootPaging);
 	dsb_ish();
 	isb_flush();
 
 	for (int i = 0; i < 256; i++)
 		cr3[i] = 0;
-	aa64_data_cache_clean_range((void*)P2V((uint64_t)cr3), 256 * sizeof(uint64_t));
+	aa64_data_cache_clean_range((void*)cr3, 256 * sizeof(uint64_t));
 	dsb_ish();
 
 	write_ttbr0_el1(_RootPaging);

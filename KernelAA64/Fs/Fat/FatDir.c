@@ -38,7 +38,7 @@
 #include <_null.h>
 #include <Hal/serial.h>
 #include <Drivers/uart.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 
 /**
  * @brief FatCreateDir -- create an empty directory

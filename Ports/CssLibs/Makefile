@@ -13,9 +13,12 @@
 #   libcss src/select/select_generator.py (host python3)
 # See README.md for versions.
 
+# target architecture: ARCH=arm64 (default) or ARCH=x86_64, see Libs/arch.mk
+include ../../Libs/arch.mk
+
 TOOLCHAIN ?= llvm
 
-TARGET = libcssport.a
+TARGET = $(XE_LIBDIR)libcssport.a
 CROSS_COMPILE ?= aarch64-linux-gnu-
 
 CSSLIB_ROOT = .
@@ -32,7 +35,7 @@ HUB_SRCS = $(shell find $(CSSLIB_ROOT)/libhubbub/src -name '*.c')
 BMP_SRCS = $(shell find $(CSSLIB_ROOT)/libnsbmp/src -name '*.c')
 GIF_SRCS = $(shell find $(CSSLIB_ROOT)/libnsgif/src -name '*.c')
 
-OBJDIR = obj
+OBJDIR = obj$(XE_OBJSUFFIX)
 PU_OBJS = $(patsubst %.c,$(OBJDIR)/%.o,$(PU_SRCS))
 WC_OBJS = $(patsubst %.c,$(OBJDIR)/%.o,$(WC_SRCS))
 CSS_OBJS = $(patsubst %.c,$(OBJDIR)/%.o,$(CSS_SRCS))
@@ -90,7 +93,7 @@ BASE_FLAGS = -Wall -ffreestanding -fno-stack-protector -fno-stack-check -fno-str
 ifeq ($(TOOLCHAIN), llvm)
     CC = clang
     AR = llvm-ar
-    LLVM_TARGET = -target aarch64-unknown-windows
+    LLVM_TARGET = $(XE_LLVM_TARGET)
     PU_CFLAGS = $(BASE_FLAGS) $(LLVM_TARGET) $(PU_INCLUDES)
     WC_CFLAGS = $(BASE_FLAGS) $(LLVM_TARGET) $(WC_INCLUDES)
     CSS_CFLAGS = $(BASE_FLAGS) $(LLVM_TARGET) $(CSS_INCLUDES)
@@ -147,6 +150,7 @@ $(GIF_OBJS): $(OBJDIR)/%.o: %.c
 
 $(TARGET): $(OBJS)
 	@echo "Archiving $(TARGET)..."
+	@mkdir -p $(dir $@)
 	$(AR) rcs $@ $(OBJS)
 
 clean:

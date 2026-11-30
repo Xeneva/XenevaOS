@@ -39,7 +39,7 @@
 #include <Mm/kmalloc.h>
 #include <Mm/shm.h>
 #include <stdio.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 
 #define FONTMGR_KEY 0x1234
 static FontSeg* firstSeg = NULL;

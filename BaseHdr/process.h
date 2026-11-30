@@ -42,14 +42,10 @@
 #include <Cap/capability.h>
 #include <Sync/spinlock.h>
 
-#ifdef ARCH_ARM64
-#include <Hal/AA64/sched.h>
+#if defined(ARCH_ARM64) || defined(ARCH_X64)
+#include <Hal/sched.h>
 #endif
 
-#ifdef ARCH_X64
-#include <Hal/x86_64_sched.h>
-#include <Sync/mutex.h>
-#endif
 #include <list.h>
 
 #define PROCESS_USER_STACK_SZ 512 * 1024
@@ -90,13 +86,8 @@
 #define PROCESS_TYPE_LINUX (1 << 4)
 
 #define PROCESS_BREAK_ADDRESS 0x0000003000000000
-#ifdef ARCH_X64
-#define PROCESS_MMAP_ADDRESS 0x00000000C0000000
-#define PROCESS_SHM_ADDRESS	 0x0000000080000000
-#elif ARCH_ARM64
 #define PROCESS_MMAP_ADDRESS 0x0000000C00000000
 #define PROCESS_SHM_ADDRESS	 0x0000000800000000
-#endif
 
 typedef void (*entry)(void*);
 
@@ -145,21 +136,12 @@ typedef struct _au_proc_ {
 	uint64_t prev_sample_runtime_us;
 	uint64_t prev_sample_time_us;
 	uint16_t waiting_threads;
-#ifdef ARCH_X64
-	/* threading section */
 	AuThread* main_thread;
-#elif ARCH_ARM64
-	AA64Thread* main_thread;
-#endif // Maybe RISC-V?
 
 	uint16_t num_thread;
 	entry entry_point;
 
-#ifdef ARCH_X64
 	AuThread* threads[MAX_THREADS_PER_PROCESS];
-#elif ARCH_ARM64
-	AA64Thread* threads[MAX_THREADS_PER_PROCESS];
-#endif // Maybe RISC-V?
 
 	/* file descriptors */
 	AuVFSNode* fds[FILE_DESC_PER_PROCESS];
@@ -226,7 +208,6 @@ extern void KernelStackFree(AuProcess* proc, void* ptr, uint64_t* cr3);
 */
 extern AuProcess* AuProcessFindPID(int pid);
 
-#ifdef ARCH_X64
 /*
 * AuProcessFindThread -- finds a process by its
 * main thread
@@ -241,23 +222,7 @@ extern AuProcess* AuProcessFindThread(AuThread* thread);
 * @param thread -- Pointer to sub thread
 */
 extern AuProcess* AuProcessFindSubThread(AuThread* thread);
-#elif ARCH_ARM64
-/*
-* AuProcessFindThread -- finds a process by its
-* main thread
-* @param thread -- pointer to  main thread
-*/
-extern AuProcess* AuProcessFindThread(AA64Thread* thread);
 
-/*
-* AuProcessFindSubThread -- find a process from its
-* sub threads which contain a pointer to its process
-* slot
-* @param thread -- Pointer to sub thread
-*/
-extern AuProcess* AuProcessFindSubThread(AA64Thread* thread);
-
-#endif
 
 /*
 * CreateUserStack -- creates new user stack
@@ -296,7 +261,7 @@ extern AuProcess* AuProcessFork(AuProcess* parent);
 */
 extern void AuProcessExit(AuProcess* proc, bool schedulable);
 
-#ifdef ARCH_ARM64
+#if defined(ARCH_ARM64) || defined(ARCH_X64)
 /* Reaping requires an inactive address space and stopped threads. */
 extern bool AuProcessCanReap(AuProcess* proc);
 extern AuProcess* AuGetKillableProcess(void);
@@ -322,11 +287,8 @@ extern int AuProcessGetFileDesc(AuProcess* proc);
 */
 extern int AuProcessWaitForTermination(AuProcess* proc, int pid);
 
-#ifdef ARCH_X64
-extern AuMutex* AuProcessGetMutex();
-#endif
 
-#ifdef ARCH_ARM64
+#if defined(ARCH_ARM64) || defined(ARCH_X64)
 /**
  * @brief AuCreateSubKernelStack -- maps sub kernel stack and return the top
  * of the stack, it only maps 4KiB of stack
@@ -348,7 +310,7 @@ extern uint64_t* CreateSubUserStack(AuProcess* proc, uint64_t* cr3);
  * @param thr -- Pointer to thread which allocated
  * kernel resources
  */
-extern void AuProcessFreeKeResource(AA64Thread* thr);
+extern void AuProcessFreeKeResource(AuThread* thr);
 #endif
 /**
 *  Creates a user mode thread

@@ -1,7 +1,7 @@
 /** ARM64 region-aware buddy physical-memory manager. */
 #include <Mm/pmmngr.h>
 #include <Mm/vmmngr.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 #include <Sync/spinlock.h>
 #include <efi.h>
 #include <aucon.h>
@@ -101,12 +101,32 @@ static inline void unlock(void) { if (pmm_lock) AuReleaseSpinlock(pmm_lock); }
 static void fatal(const char* reason, uint64_t page, uint64_t detail) {
 	AuTextOut("[pmm]: FATAL %s page=%x detail=%x\r\n", reason,
 		page == PMM_NO_PAGE ? PMM_NO_PAGE : page << PAGE_SHIFT, detail);
+#ifdef ARCH_X64
+	for (;;) asm volatile("cli; hlt");
+#else
 	for (;;) asm volatile("wfe");
+#endif
 }
+
+static void normalize(PmmRange* ranges, uint32_t* count);
 
 static void add_reservation(uint64_t first, uint64_t last) {
 	if (first >= last) return;
-	if (reserved_count == PMM_MAX_RESERVATIONS) fatal("reservation table full", first, last);
+	/* boot loaders report their allocations page by page, usually
+	 * ascending or descending: grow the previous range when adjacent */
+	if (reserved_count) {
+		PmmRange* prev = &reserved[reserved_count - 1];
+		if (first <= prev->last && last >= prev->first) {
+			if (first < prev->first) prev->first = first;
+			if (last > prev->last) prev->last = last;
+			return;
+		}
+	}
+	if (reserved_count == PMM_MAX_RESERVATIONS) {
+		normalize(reserved, &reserved_count);
+		if (reserved_count == PMM_MAX_RESERVATIONS)
+			fatal("reservation table full", first, last);
+	}
 	reserved[reserved_count++] = (PmmRange){ first, last };
 }
 
@@ -262,7 +282,10 @@ static void collect_uefi(KERNEL_BOOT_INFO* info, uint64_t* highest) {
 	for (uint64_t i = 0; i < entries; ++i) {
 		EFI_MEMORY_DESCRIPTOR* m = (EFI_MEMORY_DESCRIPTOR*)((uint64_t)info->map + i * info->descriptor_size);
 		uint64_t end = m->phys_start + (m->num_pages << PAGE_SHIFT);
-		if (m->type <= 7 && end > *highest)
+		/* RAM only: loader, boot services, runtime and free memory (1..7).
+		 * EfiReservedMemoryType (0) can sit far above RAM (OVMF under TCG/-cpu
+		 * max), and sizing the page descriptors to it exhausts memory */
+		if (m->type >= 1 && m->type <= 7 && end > *highest)
 		   *highest = end;
 		if (m->type == 7 && m->num_pages) {
 			if (usable_count == PMM_MAX_REGIONS) 

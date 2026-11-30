@@ -32,12 +32,12 @@
 #include <aucon.h>
 #include <stdint.h>
 #include <pcie.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 #include <Mm/vmmngr.h>
 #include <audrv.h>
 #include <Drivers/virtio.h>
 #include <Mm/pmmngr.h>
-#include <Hal/AA64/gic.h>
+#include <Hal/irqctl.h>
 #include <string.h>
 #include <_null.h>
 #include <Sound/sound.h>

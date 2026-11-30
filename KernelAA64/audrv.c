@@ -39,8 +39,10 @@
 #include <Net/netproxy.h>
 #include <austatic.h>
 #include <Ipc/auipc.h>
+#include <Ipc/maibra.h>
 #include <Fs/srvfs.h>
-#include <Hal/AA64/gic.h>
+#include <Hal/irqctl.h>
+#include <Hal/lowlevel.h>
 #include <Mm/pmmngr.h>
 #include <Mm/vmmngr.h>
 #include <string.h>
@@ -466,6 +468,8 @@ void AuDriverLoad(char* filename, AuDriver* driver) {
 	uint64_t diff = new_addr - original_base;
 
 	AuKernelRelocatePE(relocatebuff, nt, diff);
+	/* copied and relocated through the D-cache: make it fetchable */
+	AA64SyncICacheRange((void*)virtual_base, nt->OptionalHeader.SizeOfImage);
 	void* entry_addr = AuGetProcAddress((void*)load_base, "AuDriverMain");
 	void* unload_addr = AuGetProcAddress((void*)load_base, "AuDriverUnload");
 	uint32_t* flags_addr = (uint32_t*)AuGetProcAddress((void*)load_base, "AuDriverFlags");
@@ -604,8 +608,10 @@ void AuDrvMngrInitialize(KERNEL_BOOT_INFO* info) {
 		proceed = 1;
 	}
 
-#if !defined(__TARGET_BOARD_QEMU_VIRT__)
-	/*if PCIe fails then */
+	/* board drivers that no PCI class names: the SoC peripherals on the
+	 * Pis, and on QEMU virt class drivers on top of in-kernel buses (the
+	 * UVC camera driver on the xHCI). virt images only carry a board.cnf
+	 * when one of those is packed. */
 	if (board) {
 		/** using font manager's function because both board config
 		 * data and font manager config data shares same style
@@ -615,7 +621,6 @@ void AuDrvMngrInitialize(KERNEL_BOOT_INFO* info) {
 		AuBoardIterateModule(boardcnf, num_module_entry);
 		proceed = 1;
 	}
-#endif
 
 	if (proceed) {
 		/* Serially call each startup entries of each driver */
@@ -655,10 +660,13 @@ void AuDrvMngrInitialize(KERNEL_BOOT_INFO* info) {
 	AuSndProxyInitialize();
 	AuNetProxyInitialize();
 	AuIpcInitialize();
+	AuMaibraInitialize();
 	AuSrvfsInitialize();
-#ifndef __XENEVA_BYPASS_VIRTIO_INPUT__
+#if !defined(__XENEVA_BYPASS_VIRTIO_INPUT__) || defined(__TARGET_BUILD_RPI5__)
 	/* The vendored input path writes /dev/kybrd and /dev/mice directly;
-	 * a user-space input server would compete for the same functions. */
+	 * a user-space input server would compete for the same functions.
+	 * The Pi 5 has no virtio input to compete over, and handctl (hand
+	 * gestures) hands its pointer events in here. */
 	AuInputSrvInitialize();
 #endif
 #ifdef __XENEVA_DRV_SELFTEST__

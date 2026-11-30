@@ -45,6 +45,7 @@ XE_EXTERN {
 		char version[_UTSNAME_LENGTH];
 		char machine[_UTSNAME_LENGTH];
 		char domainname[_UTSNAME_LENGTH];
+		char osrelease[_UTSNAME_LENGTH];
 	};
 
 	/**

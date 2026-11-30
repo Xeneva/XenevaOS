@@ -51,13 +51,22 @@ uint32_t* find_subnode(uint32_t* node, char* strings, const char* name, uint32_t
 int (*cmp)(const char* a, const char* b));
 
 /*
- * LBDTBGetMemorySize -- gets memory size from
- * device tree blob
- * @param memaddr -- address where to put the physical
- * start address
- * @param physSize -- total size of the physical memory
+ * LBDTBGetMemoryRanges -- SDRAM ranges from the device tree /memory
+ * node
+ * @param ranges -- where to put the ranges
+ * @param max -- capacity of ranges
+ * @return number of ranges found
  */
-void LBDTBGetMemorySize(uint64_t *memaddr, size_t *physSize);
+extern int LBDTBGetMemoryRanges(memory_region_t* ranges, int max);
+
+/*
+ * LBDTBGetReservedRanges -- /memreserve/ entries and /reserved-memory
+ * children with a reg property
+ * @param ranges -- where to put the ranges
+ * @param max -- capacity of ranges
+ * @return number of ranges found
+ */
+extern int LBDTBGetReservedRanges(memory_region_t* ranges, int max);
 
 /*
  * LBDeviceTreeInitialize -- initialize device tree
@@ -72,4 +81,22 @@ extern void LBDeviceTreeInitialize(uint64_t dtb);
  */
 extern uint32_t LBDTBGetTotalSize();
 
-#endif
+/*
+ * LBDTBPropLength -- byte length of a property returned by
+ * dtb_node_find_property (which points at the property's len field:
+ * prop[0] = len, prop[1] = nameoff, prop[2...] = big-endian value cells)
+ */
+extern uint32_t LBDTBPropLength(uint32_t* prop);
+
+/*
+ * LBDTBPropReadCells -- read a value made of 'ncells' 32-bit big-endian
+ * cells starting at cell 'index' of a property's value
+ */
+extern uint64_t LBDTBPropReadCells(uint32_t* prop, int index, int ncells);
+
+/*
+ * LBDTBGetRootCells -- root node #address-cells / #size-cells
+ */
+extern void LBDTBGetRootCells(int* address_cells, int* size_cells);
+
+#endif

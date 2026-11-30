@@ -13,9 +13,49 @@
 #include "notes_ui.h"
 #include "notes_fs.h"
 #include "notes_editor.h"
+#include <maibra/chmaibra.h>
 
 ChitralekhaApp* app;
 ChWindow* mainWin;
+
+/* ---- Maibra: the note is the document a received widget works on ---- */
+
+extern ChNotesEditor* notesEditor;
+
+/* the line the cursor is on */
+static int NotesMaibraLine(char* buf, uint32_t cap) {
+	ChNotesEditor* ed = notesEditor;
+	if (!ed || !cap)
+		return -1;
+	int s = ed->cursorIndex;
+	while (s > 0 && ed->textBuffer[s - 1].c != '\n')
+		s--;
+	int e = ed->cursorIndex;
+	while (e < ed->textLength && ed->textBuffer[e].c != '\n')
+		e++;
+	uint32_t n = 0;
+	for (int i = s; i < e && n + 1 < cap; i++)
+		buf[n++] = ed->textBuffer[i].c;
+	buf[n] = 0;
+	return (int)n;
+}
+
+/* text goes at the end of the cursor's line, as if typed there */
+static int NotesMaibraInsert(const char* text) {
+	ChNotesEditor* ed = notesEditor;
+	if (!ed)
+		return -1;
+	while (ed->cursorIndex < ed->textLength && ed->textBuffer[ed->cursorIndex].c != '\n')
+		ed->cursorIndex++;
+	ed->selectionStart = -1;
+	ed->selectionEnd = -1;
+	bool focused = ed->focused;
+	ed->focused = true;
+	for (const char* p = text; *p; p++)
+		ChNotesEditorHandleKey(ed, *p);
+	ed->focused = focused;
+	return 0;
+}
 
 void NotesClose(ChWindow* win, ChWinGlobalControl* ctl) {
 	OnSaveNoteClicked(NULL, win);
@@ -37,6 +77,11 @@ void NotesHandleKey(int ascii_code) {
 }
 
 void WindowHandleMessage(PostEvent* e) {
+	/* Maibra: widgets dropped on the window */
+	if (ChMaibraHandleEvent(mainWin, e)) {
+		memset(e, 0, sizeof(PostEvent));
+		return;
+	}
 	switch (e->type) {
 	case DEODHAI_REPLY_MOUSE_EVENT: {
 		int handle = e->dword4;
@@ -47,6 +92,7 @@ void WindowHandleMessage(PostEvent* e) {
 			ChWindow* pw = ChGetPopupWindowByHandle(mainWin, handle);
 			ChPopupWindowHandleMouse(pw, e->dword, e->dword2, e->dword3);
 		}
+		ChMaibraPaintWidgets(mainWin);      /* the editor may have painted over them */
 		memset(e, 0, sizeof(PostEvent));
 		break;
 	}
@@ -55,6 +101,7 @@ void WindowHandleMessage(PostEvent* e) {
 		ChitralekhaProcessKey(code);
 		char c = ChitralekhaKeyToASCII(code);
 		NotesHandleKey(c);
+		ChMaibraPaintWidgets(mainWin);
 		memset(e, 0, sizeof(PostEvent));
 		break;
 	}
@@ -92,6 +139,12 @@ int main(int argc, char* argv[]) {
 	NotesInitializeUI(mainWin);
 
 	ChWindowPaint(mainWin);
+
+	/* take widgets other apps drag in, and let them work on the note */
+	ChMaibraSetTextHost(NotesMaibraLine, NotesMaibraInsert);
+	ChMaibraAcceptDrops(mainWin);
+	_KePrint("[xenotes] window at (%d,%d) %dx%d\r\n", mainWin->info->x, mainWin->info->y, mainWin->info->width,
+			 mainWin->info->height);
 
 	PostEvent e;
 	memset(&e, 0, sizeof(PostEvent));

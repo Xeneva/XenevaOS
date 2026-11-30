@@ -35,7 +35,7 @@
 #include <_null.h>
 #include <string.h>
 #include <list.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/sched.h>
 #include <process.h>
 #include <Drivers/uart.h>
 #include <aucon.h>
@@ -303,7 +303,7 @@ int AuPipeClose(AuVFSNode* fs, AuVFSNode* file) {
  * @param sz -- Size of the pipe
  */
 int AuCreatePipe(char* name, size_t sz) {
-	AA64Thread* currentThr = AuGetCurrentThread();
+	AuThread* currentThr = AuGetCurrentThread();
 	if (!currentThr) {
 		return -1;
 	}

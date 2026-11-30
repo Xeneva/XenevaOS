@@ -89,4 +89,8 @@ extern bool is_uart_initialized();
  * @param text -- text to output
  */
 AU_EXTERN AU_EXPORT void UARTDebugOut(const char* format, ...);
+
+/* SYS_TEXTOUT: format and five register arguments from a user process */
+extern void UARTDebugOutUser(const char* format, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+							 uint64_t a5);
 #endif

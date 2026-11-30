@@ -290,9 +290,11 @@ ChWindowHandleDestroyBuffer
 ChWindowHandleFocus
 ChWindowHandleMouse
 ChWindowHandleReinitBuffer
+ChWindowIsMaximized
 ChWindowHandleTouch
 ChWindowHide
 ChWindowMove
+ChWindowToggleMaximize
 ChWindowPaint
 ChWindowRegisterJump
 ChWindowSetFlags
@@ -355,3 +357,6 @@ list_get_at
 list_remove
 make_col
 make_col_a
+ChJpegInfo
+ChJpegDecode
+ChYUYVToXRGB

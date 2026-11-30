@@ -4,6 +4,7 @@
 #include <Mm/vmmngr.h>
 #include <string.h>
 #include <Drivers/uart.h>
+#include <Hal/lowlevel.h>
 
 /* ELF64 types */
 typedef uint64_t Elf64_Addr;
@@ -472,6 +473,14 @@ int mod_load(const void* data, size_t size, struct mod_handle* handle) {
 		UARTDebugOut("[mod]: not a relocatable object\r\n");
 		return -1;
 	}
+#ifdef ARCH_X64
+	/* the relocation engine below implements the AArch64 ELF relocations
+	 * only: an x86_64 .ko (EM_X86_64) needs R_X86_64_* support first, and an
+	 * AArch64 one must never run here */
+	UARTDebugOut("[mod]: ELF modules are not supported on x86_64 yet (e_machine %x)\r\n",
+				 (unsigned)ehdr->e_machine);
+	return -1;
+#endif
 	if (ehdr->e_machine != 0xB7) {
 		UARTDebugOut("[mod]: not AArch64\r\n");
 		return -1;
@@ -599,6 +608,10 @@ int mod_load(const void* data, size_t size, struct mod_handle* handle) {
 		AuPmmngrReleasePages(phys);
 		return -1;
 	}
+
+	/* sections were copied and relocated through the D-cache: make the
+	 * module's code visible to instruction fetch before init runs */
+	AA64SyncICacheRange((void*)virt, alloc_size);
 
 	for (Elf64_Xword i = 0; i < num_syms; i++) {
 		if (syms[i].st_name == 0)

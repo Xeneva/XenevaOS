@@ -32,6 +32,7 @@
 
 
 void fault_el1_handler(){
+    LBDiagFail();
     LBUartPutString("Sync Exception \n");
     uint64_t esr;
     asm volatile ("mrs %0, esr_el1" : "=r"(esr));
@@ -71,11 +72,13 @@ void fault_el1_handler(){
 }
 
 void irq_el1_handler(){
+    LBDiagFail();
     LBUartPutString("IRQ Exception occured \n");
     while(1);
 }
 
 void sync_el1_handler(){
+    LBDiagFail();
     LBUartPutString("Sync exception 2 \n");
     while(1);
 }

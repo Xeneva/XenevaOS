@@ -5,10 +5,10 @@
 #define __LINUX_KERNEL_H__
 
 #include <stdint.h>
-#include <Hal/AA64/aa64cpu.h>
+#include <Hal/cpu.h>
 #include <Mm/kmalloc.h>
 #include <_null.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 #include <linux/build_bug.h>
 
 typedef uint8_t u8;

@@ -48,6 +48,42 @@ uint64_t __search_fixup_table(uint64_t fault_pc) {
 	return 0;
 }
 
+#ifdef ARCH_X64
+/*
+ * x86_64: a plain byte/quad access to the user address. There is no
+ * unprivileged load/store like ldtrb/sttr; the range check below keeps the
+ * address in the user half and CR0.WP makes a store to a read only user
+ * page fault (and land on the fixup) exactly as sttrb would.
+ */
+#define USER_LD(dstreg, uptr, faillabel)                                                           \
+	__asm__ volatile goto("1: movzbl (%1), %k0\n"                                                  \
+						  " .pushsection .rdata$exM,\"a\"\n"                                       \
+						  ".balign 8\n"                                                            \
+						  ".quad 1b, %l[" #faillabel "]\n"                                         \
+						  " .popsection\n"                                                         \
+						  : "=&r"(dstreg)                                                          \
+						  : "r"(uptr)                                                              \
+						  : "memory"                                                               \
+						  : faillabel)
+#define USER_ST(srcreg, uptr, faillabel)                                                           \
+	__asm__ volatile goto("1: movb %b0, (%1)\n"                                                    \
+						  ".pushsection .rdata$exM,\"a\"\n"                                        \
+						  ".balign 8\n"                                                            \
+						  ".quad 1b, %l[" #faillabel "]\n"                                         \
+						  ".popsection\n" ::"q"(srcreg),                                           \
+						  "r"(uptr)                                                                \
+						  : "memory"                                                               \
+						  : faillabel)
+#define USER_ST64(srcreg, uptr, faillabel)                                                         \
+	__asm__ volatile goto("1: movq %0, (%1)\n"                                                     \
+						  ".pushsection .rdata$exM,\"a\"\n"                                        \
+						  ".balign 8\n"                                                            \
+						  ".quad 1b, %l[" #faillabel "]\n"                                         \
+						  ".popsection\n" ::"r"(srcreg),                                           \
+						  "r"(uptr)                                                                \
+						  : "memory"                                                               \
+						  : faillabel)
+#else
 #define USER_LD(dstreg, uptr, faillabel)                                                           \
 	__asm__ volatile goto("1: ldtrb %w0, [%1]\n"                                                   \
 						  " .pushsection .rdata$exM,\"a\"\n"                                       \
@@ -68,6 +104,19 @@ uint64_t __search_fixup_table(uint64_t fault_pc) {
 						  "r"(uptr)                                                                \
 						  : "memory"                                                               \
 						  : faillabel)
+
+/* 64 bit unprivileged store: same fixup contract as USER_ST */
+#define USER_ST64(srcreg, uptr, faillabel)                                                         \
+	__asm__ volatile goto("1: sttr %x0, [%1]\n"                                                    \
+						  ".pushsection .rdata$exM,\"a\"\n"                                        \
+						  ".align 3\n"                                                             \
+						  ".quad 1b, %l[" #faillabel "]\n"                                         \
+						  ".popsection\n" ::"r"(srcreg),                                           \
+						  "r"(uptr)                                                                \
+						  : "memory"                                                               \
+						  : faillabel)
+
+#endif
 
 #define USER_MAX 0x0001000000000000
 
@@ -118,6 +167,49 @@ long __bordoisila_copy_to_user(void* udst, const void* src, size_t n) {
 	return 0;
 
 ctu_fail:
+	return (long)remaining;
+}
+
+/*
+ * Bulk variant of __bordoisila_copy_to_user for large transfers (LLM
+ * weights into a user buffer): byte stores up to an 8 byte boundary, then
+ * 8 byte unprivileged stores, then the tail. Still EL0-permission checked
+ * (sttr/sttrb) and fault safe; returns 0, -1 for a bad range, or the bytes
+ * not copied (rounded up to the 8 byte store that faulted).
+ */
+long __bordoisila_copy_to_user_wide(void* udst, const void* src, size_t n) {
+	if (!_validate_upointer_range(udst, n))
+		return -1;
+
+	uint8_t* d = udst;
+	const uint8_t* s = src;
+	size_t remaining = n;
+
+	while (remaining && ((uintptr_t)d & 7)) {
+		uint32_t b = *s;
+		USER_ST(b, d, ctw_fail);
+		d++;
+		s++;
+		remaining--;
+	}
+	while (remaining >= 8) {
+		uint64_t w;
+		__builtin_memcpy(&w, s, 8);
+		USER_ST64(w, d, ctw_fail);
+		d += 8;
+		s += 8;
+		remaining -= 8;
+	}
+	while (remaining) {
+		uint32_t b = *s;
+		USER_ST(b, d, ctw_fail);
+		d++;
+		s++;
+		remaining--;
+	}
+	return 0;
+
+ctw_fail:
 	return (long)remaining;
 }
 

@@ -35,7 +35,7 @@
 #include <Mm/pmmngr.h>
 #include <string.h>
 #include <_null.h>
-#include <Hal/AA64/aa64cpu.h>
+#include <Hal/cpu.h>
 #include <Mm/dma.h>
 #include "dwc2.h"
 

@@ -58,9 +58,6 @@
 	((uint32_t)(d) << 24 | (uint32_t)(c) << 16 | (uint32_t)(b) << 8 | (uint32_t)(a))
 #endif
 
-#ifdef ARCH_X64
-#pragma pack(push,1)
-#endif
 typedef struct _netdev_{
 	uint8_t mac[6];
 	int linkStatus;
@@ -76,9 +73,6 @@ typedef struct _netdev_{
 	uint8_t ipv6prefixLen;
 	ip6_addr dns_ipv6_1;
 }AuNetworkDevice;
-#ifdef ARCH_X64
-#pragma pack(pop)
-#endif
 
 
 #define htonl(l)  ((((l) & 0xFF) << 24) | (((l) & 0xFF00) << 8) | (((l) & 0xFF0000) >> 8) | (((l) & 0xFF000000) >> 24))

@@ -45,6 +45,7 @@
 #include <sys/iocodes.h>
 #include <sys/_kecred.h>
 #include <sys/_ketime.h>
+#include <sys/ctrlsettings.h>
 
 /** Let's hardcode,credentials
  * untill we get proper login manager
@@ -66,6 +67,8 @@ int _sound;
 /** Init Request msgs **/
 #define INIT_REQUEST_PW_DOWN   "init.request.powerdown"
 #define INIT_REQUEST_PW_REBOOT "init.request.reboot"
+/* "init.request.netmngr IFNAME": run netmngr for one interface (Control) */
+#define INIT_REQUEST_NETMNGR   "init.request.netmngr"
 
 typedef struct _init_request_msg_ {
 	char message[60];
@@ -219,6 +222,52 @@ void init_basic_gid_to_dev() {
 	}
 	if (_sound != -1)
 		_KeCredChangeID(_sound, 0, _KeGetGlobalGroupID(AURORA_GID_MISC_WORLD));
+
+	fd = _KeOpenFile("/dev/video0", FILE_OPEN_READ_ONLY);
+	if (fd != -1) {
+		_KeCredChangeID(fd, 0, _KeGetGlobalGroupID(AURORA_GID_MISC_WORLD));
+	}
+
+	fd = _KeOpenFile("/dev/midi", FILE_OPEN_READ_ONLY);
+	if (fd != -1) {
+		_KeCredChangeID(fd, 0, _KeGetGlobalGroupID(AURORA_GID_MISC_WORLD));
+	}
+
+	fd = _KeOpenFile("/dev/net/wlan0", FILE_OPEN_READ_ONLY);
+	if (fd != -1) {
+		_KeCredChangeID(fd, 0, _KeGetGlobalGroupID(AURORA_GID_MISC_WORLD));
+	}
+}
+
+/**
+ * @brief ControlInitApplySettings -- apply the settings saved by Control
+ * before the rest of the system starts. The disk copies of control.cnf and
+ * wifi.cnf replace the copies built into the root file system, the saved
+ * volume and mute go to the sound driver.
+ */
+static void ControlInitApplySettings() {
+	char root[8];
+	if (ControlSettingsStorageRoot(root, sizeof(root)) == 0) {
+		ControlSettingsSyncRoot(CONTROL_SETTINGS_FILE);
+		ControlSettingsSyncRoot("wifi.cnf");
+		_KePrint("[init]: settings volume %s\r\n", root);
+	}
+	ControlSettingsLoad();
+	/* joining at boot switched off in Control wins over a wifi.cnf built into the image */
+	if (ControlSettingsGetInt(CONTROL_KEY_WIFI_AUTO, 1) == 0)
+		_KeRemoveFile((char*)"/wifi.cnf");
+
+	if (_sound == -1)
+		return;
+	XEFileIOControl ioctl;
+	memset(&ioctl, 0, sizeof(XEFileIOControl));
+	ioctl.syscall_magic = AURORA_SYSCALL_MAGIC;
+	ioctl.uint_1 = (uint32_t)ControlSettingsGetInt(CONTROL_KEY_SOUND_VOLUME, 100);
+	_KeFileIoControl(_sound, SOUND_SET_VOLUME, &ioctl);
+	memset(&ioctl, 0, sizeof(XEFileIOControl));
+	ioctl.syscall_magic = AURORA_SYSCALL_MAGIC;
+	bool mute = ControlSettingsGetInt(CONTROL_KEY_SOUND_MUTE, 0) != 0;
+	_KeFileIoControl(_sound, mute ? SOUND_MUTE_ENABLE : SOUND_MUTE_DISABLE, &ioctl);
 }
 
 /**
@@ -295,6 +344,37 @@ void _play_startup_sound() {
 }
 
 /**
+ * @brief ControlInitStartNetManager -- run netmngr for one interface with
+ * the network group, on request of Control (static address or DHCP after a
+ * Wi-Fi join)
+ * @param ifname -- interface name, letters, digits and '-' only
+ */
+static void ControlInitStartNetManager(const char* ifname) {
+	static char arg[16];
+	size_t n = 0;
+	while (ifname[n] && n < sizeof(arg) - 1) {
+		char c = ifname[n];
+		if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'))
+			return;
+		arg[n] = c;
+		n++;
+	}
+	if (!n || ifname[n])
+		return;
+	arg[n] = 0;
+	char* argv[1] = { arg };
+	int proc = _KeCreateProcess(0, "netmngr");
+	if (proc < 0)
+		return;
+	_KeSetUID(proc, UAC_DEAMONS);
+	_KeSetGID(proc, UAC_DEAMONS);
+	_KeCredAddSGroup(proc, _KeGetGlobalGroupID(AURORA_GID_MISC_WORLD));
+	_KeCredAddSGroup(proc, GROUP_NETWORK);
+	if (_KeProcessLoadExec(proc, "/netmngr.exe", 1, argv) == -1)
+		_KePrint("[init]: netmngr %s not started\r\n", arg);
+}
+
+/**
  * @brief _init_handle_request -- handle request
  * msgs
  */
@@ -318,6 +398,10 @@ void _init_handle_request(InitRequestMsg* msg) {
 		_KePowerReset();
 		// no return
 	}
+
+	size_t nl = strlen(INIT_REQUEST_NETMNGR);
+	if (strncmp(msg->message, INIT_REQUEST_NETMNGR, nl) == 0 && msg->message[nl] == ' ')
+		ControlInitStartNetManager(msg->message + nl + 1);
 }
 
 /*
@@ -384,8 +468,136 @@ static void init_watch_svcmgr() {
 	g_svcmgr_pid = launch_svcmgr();
 }
 
+/**
+ * @brief init_apply_core_reservation -- read /cores.cnf and reserve cores.
+ * "isolate=none" (or no file) keeps every core general; "isolate=2-3" or
+ * "isolate=1,3" reserves those cores for threads that bind themselves
+ * with _KeThreadSetAffinity (LLM workers, HFT loops, ...)
+ */
+/* llmchat --serve: the model's chat page for phones on the same network
+ * (/aipool.cnf, written by --serve on the Pi build scripts: "name N",
+ * "port P"). Started once the desktop runs (or, console only, once the
+ * network is up): llmchat counts core 0 in only when no desktop exists,
+ * and loading a model is heavy work that must not hold up the boot. An
+ * ordinary networked application. Returns true when it was started. */
+static bool init_start_llmchat(int ggid_misc_world) {
+	int acnf = _KeOpenFile("/aipool.cnf", FILE_OPEN_READ_ONLY);
+	if (acnf == -1)
+		return false;
+	static char ai_port[8] = "8080";
+	static char ai_name[32] = "xeneva";
+	static char ai_run[8] = "";
+	static char ai_peer[24] = "";
+	bool worker = false;
+	char cnf[256];
+	memset(cnf, 0, sizeof(cnf));
+	_KeReadFile(acnf, cnf, sizeof(cnf) - 1);
+	_KeCloseFile(acnf);
+	for (char* line = cnf; line && *line;) {
+		char* next = strchr(line, '\n');
+		if (next)
+			*next++ = 0;
+		char* cr = strchr(line, '\r');
+		if (cr)
+			*cr = 0;
+		if (!strncmp(line, "name ", 5) && line[5])
+			strncpy(ai_name, line + 5, sizeof(ai_name) - 1);
+		else if (!strncmp(line, "port ", 5) && line[5])
+			strncpy(ai_port, line + 5, sizeof(ai_port) - 1);
+		else if (!strncmp(line, "run ", 4) && line[4])
+			strncpy(ai_run, line + 4, sizeof(ai_run) - 1);
+		else if (!strncmp(line, "peer ", 5) && line[5])
+			strncpy(ai_peer, line + 5, sizeof(ai_peer) - 1);
+		else if (!strcmp(line, "role worker"))
+			worker = true;
+		line = next;
+	}
+	int llm = _KeOpenFile("/llmchat.exe", FILE_OPEN_READ_ONLY);
+	if (llm == -1) {
+		_KePrint("[init]: /aipool.cnf without /llmchat.exe (build with --model=FILE.gguf)\r\n");
+		return false;
+	}
+	_KeCloseFile(llm);
+	/* a worker holds layers for the --serve device (no page, no QR); a
+	 * head may be told how to run and where a worker is */
+	static char a_serve[] = "--serve";
+	static char a_worker[] = "--worker";
+	static char a_worker_port[] = "47900";
+	static char a_name[] = "--name";
+	static char a_serial[] = "--serial";
+	static char a_run[] = "--run";
+	static char a_peer[] = "--peer";
+	static char* argv_llm[10];
+	int argc_llm = 0;
+	if (worker) {
+		argv_llm[argc_llm++] = a_worker;
+		argv_llm[argc_llm++] = a_worker_port;
+	} else {
+		argv_llm[argc_llm++] = a_serve;
+		argv_llm[argc_llm++] = ai_port;
+		if (ai_run[0]) {
+			argv_llm[argc_llm++] = a_run;
+			argv_llm[argc_llm++] = ai_run;
+		}
+		if (ai_peer[0]) {
+			argv_llm[argc_llm++] = a_peer;
+			argv_llm[argc_llm++] = ai_peer;
+		}
+	}
+	argv_llm[argc_llm++] = a_name;
+	argv_llm[argc_llm++] = ai_name;
+	argv_llm[argc_llm++] = a_serial;
+	int proc = _KeCreateProcess(0, "llmchat");
+	_KeSetUID(proc, UAC_NORMAL_USER);
+	_KeSetGID(proc, UAC_NORMAL_USER);
+	_KeCredAddSGroup(proc, ggid_misc_world);
+	_KeCredAddSGroup(proc, GROUP_NETWORK);
+	_KeProcessLoadExec(proc, "/llmchat.exe", argc_llm, argv_llm);
+	if (worker)
+		_KePrint("[init]: llmchat --worker 47900 as '%s'\r\n", ai_name);
+	else
+		_KePrint("[init]: llmchat --serve %s as '%s'\r\n", ai_port, ai_name);
+	/* the window: a QR code of the page, or a worker's address to add */
+	return true;
+}
+
+static void init_apply_core_reservation() {
+	char cfg[64] = {0};
+	int fd = _KeOpenFile("/cores.cnf", FILE_OPEN_READ_ONLY);
+	if (fd == -1)
+		return;
+	_KeReadFile(fd, cfg, sizeof(cfg) - 1);
+	_KeCloseFile(fd);
+	const char* p = strstr(cfg, "isolate=");
+	if (!p)
+		return;
+	p += 8;
+	uint32_t mask = 0;
+	if (strncmp(p, "none", 4) != 0) {
+		while (*p >= '0' && *p <= '9') {
+			int lo = 0, hi;
+			while (*p >= '0' && *p <= '9')
+				lo = lo * 10 + (*p++ - '0');
+			hi = lo;
+			if (*p == '-') {
+				p++;
+				hi = 0;
+				while (*p >= '0' && *p <= '9')
+					hi = hi * 10 + (*p++ - '0');
+			}
+			for (int c = lo; c <= hi && c < 32; c++)
+				mask |= (1u << c);
+			if (*p == ',')
+				p++;
+		}
+	}
+	int r = _KeCpuSetIsolated(mask);
+	_KePrint("[init]: core reservation mask %x -> %d \r\n", mask, r);
+}
+
 extern "C" void main(int argc, char* argv[]) {
 	int pid = _KeGetProcessID();
+	init_apply_core_reservation();
 
 	_KePrint("Init Process running ii %d\n", pid);
 	int threadID = _KeGetThreadID();
@@ -393,8 +605,8 @@ extern "C" void main(int argc, char* argv[]) {
 
 	if (strcmp(argv[0], "-about") == 0) {
 #ifdef ARCH_X64
-		_KePrint("Xeneva v1.0 x86_64 !! Copyright (C) Manas Kamal Choudhury 2020-2023 \r\n");
-#elif ARCH_ARM64
+		_KePrint("Xeneva v1.0 x86_64 !! Copyright (C) Manas Kamal Choudhury 2020-2026 \r\n");
+#else
 		_KePrint("Xeneva v1.0 ARM64 !! Copyright (C) Manas Kamal Choudhury 2020-2025 \r\n");
 #endif
 	}
@@ -404,6 +616,7 @@ extern "C" void main(int argc, char* argv[]) {
 #endif
 	_sound = -1;
 	init_basic_gid_to_dev();
+	ControlInitApplySettings();
 
 	/** play the startup sound, for better experience */
 #if !defined(__XENEVA_TERM__)
@@ -489,6 +702,22 @@ extern "C" void main(int argc, char* argv[]) {
 		_KeProcessLoadExec(proc, "/hwtest.exe", 0, NULL);
 	}
 
+	/* handctl: hand gestures in front of the camera drive the pointer. Only
+	 * in images built with it (build_rpi5.sh --hand). It hands pointer
+	 * events to the kernel through /dev/inputsrv, which takes the daemons
+	 * group; the world group opens /dev/video0. It waits for a camera. */
+	int hctl = _KeOpenFile("/handctl.exe", FILE_OPEN_READ_ONLY);
+	if (hctl != -1) {
+		_KeCloseFile(hctl);
+		int ggid_daemons = _KeGetGlobalGroupID(AURORA_GID_MISC_DAEMONS);
+		proc = _KeCreateProcess(0, "handctl");
+		_KeSetUID(proc, UAC_NORMAL_USER);
+		_KeSetGID(proc, UAC_NORMAL_USER);
+		_KeCredAddSGroup(proc, ggid_daemons);
+		_KeCredAddSGroup(proc, ggid_misc_world);
+		_KeProcessLoadExec(proc, "/handctl.exe", 0, NULL);
+	}
+
 	/* sndsrv: user-space virtio-sound driver, and sndplay: a client that plays a
 	 * tone through it. Both absent unless the image was built with SNDSRV=1.
 	 * sndsrv is the daemons-group process; sndplay is an ordinary application. */
@@ -545,6 +774,62 @@ extern "C" void main(int argc, char* argv[]) {
 		_KeSetGID(proc, UAC_NORMAL_USER);
 		_KeCredAddSGroup(proc, ggid_misc_world);
 		_KeProcessLoadExec(proc, "/ipctest.exe", 0, NULL);
+	}
+
+	/* maibrad: the Maibra network transport (Docs/Development/Maibra.md). A
+	 * daemons-group process (it registers the transport role on /dev/maibra)
+	 * that also needs the network group for its TCP port and the world group
+	 * the /dev/maibra node requires. Present only in images built with MAIBRA=1. */
+	int mbrd = _KeOpenFile("/maibrad.exe", FILE_OPEN_READ_ONLY);
+	if (mbrd != -1) {
+		_KeCloseFile(mbrd);
+		int ggid_daemons = _KeGetGlobalGroupID(AURORA_GID_MISC_DAEMONS);
+		proc = _KeCreateProcess(0, "maibrad");
+		_KeSetUID(proc, UAC_NORMAL_USER);
+		_KeSetGID(proc, UAC_NORMAL_USER);
+		_KeCredAddSGroup(proc, ggid_daemons);
+		_KeCredAddSGroup(proc, ggid_misc_world);
+		_KeCredAddSGroup(proc, GROUP_NETWORK);
+		_KeProcessLoadExec(proc, "/maibrad.exe", 0, NULL);
+	}
+	/* mbrtest: the headless Maibra test (MAIBRATEST=1). It plays the compositor,
+	 * which needs the daemons group when no video group is given. */
+	int mtest = _KeOpenFile("/mbrtest.exe", FILE_OPEN_READ_ONLY);
+	if (mtest != -1) {
+		_KeCloseFile(mtest);
+		int ggid_daemons = _KeGetGlobalGroupID(AURORA_GID_MISC_DAEMONS);
+		proc = _KeCreateProcess(0, "mbrtest");
+		_KeSetUID(proc, UAC_NORMAL_USER);
+		_KeSetGID(proc, UAC_NORMAL_USER);
+		_KeCredAddSGroup(proc, ggid_daemons);
+		_KeCredAddSGroup(proc, ggid_misc_world);
+		_KeProcessLoadExec(proc, "/mbrtest.exe", 0, NULL);
+	}
+	/* mbrrecv: the ordinary-application receiver mbrtest drops transfers on */
+	int mrecv = _KeOpenFile("/mbrrecv.exe", FILE_OPEN_READ_ONLY);
+	if (mrecv != -1) {
+		_KeCloseFile(mrecv);
+		proc = _KeCreateProcess(0, "mbrrecv");
+		_KeSetUID(proc, UAC_NORMAL_USER);
+		_KeSetGID(proc, UAC_NORMAL_USER);
+		_KeCredAddSGroup(proc, ggid_misc_world);
+		_KeProcessLoadExec(proc, "/mbrrecv.exe", 0, NULL);
+	}
+
+	/* wifictl auto: join the Wi-Fi network /wifi.cnf names at boot and keep
+	 * the link up (build_rpi5.sh / build_rpi3.sh --wifi=SSID[:PASS]). Same
+	 * credentials as netmngr: it starts "netmngr wlan0" itself for DHCP. */
+	int wcnf = _KeOpenFile("/wifi.cnf", FILE_OPEN_READ_ONLY);
+	if (wcnf != -1) {
+		_KeCloseFile(wcnf);
+		static char arg_auto[] = "auto";
+		static char* argv_auto[] = {arg_auto};
+		proc = _KeCreateProcess(0, "wifictl");
+		_KeSetUID(proc, UAC_DEAMONS);
+		_KeSetGID(proc, UAC_DEAMONS);
+		_KeCredAddSGroup(proc, ggid_misc_world);
+		_KeCredAddSGroup(proc, GROUP_NETWORK);
+		_KeProcessLoadExec(proc, "/wifictl.exe", 1, argv_auto);
 	}
 
 	/* fssrv + srvtest: a user-space file system on /srv. fssrv is a daemons-group
@@ -611,7 +896,7 @@ extern "C" void main(int argc, char* argv[]) {
 		_KePrint("[init]: clipd.exe absent, no clipboard bridge\r\n");
 	}
 
-#ifdef ARCH_ARM64
+#if defined(ARCH_ARM64) || defined(ARCH_X64)
 #ifdef __XENEVA_TERM__
 	_KePrint("[init]: tty, skipping compositor \r\n");
 	proc = _KeCreateProcess(0, "netmngr");
@@ -624,7 +909,9 @@ extern "C" void main(int argc, char* argv[]) {
 		_KeProcessSleep(500);
 	/* --no-network drops ntpd.exe from the image, so check it exists before
 	 * creating the process, otherwise I leave a half-created ntpd behind --axiss */
-	int ntpd = _KeOpenFile("/ntpd.exe", FILE_OPEN_READ_ONLY);
+	int ntpd = -1;
+	if (ControlSettingsGetInt(CONTROL_KEY_TIME_NTP, 1) != 0)
+		ntpd = _KeOpenFile("/ntpd.exe", FILE_OPEN_READ_ONLY);
 	if (ntpd != -1) {
 		_KeCloseFile(ntpd);
 		proc = _KeCreateProcess(0, "ntpd");
@@ -645,6 +932,8 @@ extern "C" void main(int argc, char* argv[]) {
 		 * so without this the shell would be alive but invisible. --axiss */
 		_KeFileIoControl(con, SCREEN_RESTORE_BOOT_FB, NULL);
 	}
+	/* console only: the chat server once the network is up */
+	init_start_llmchat(ggid_misc_world);
 	init_run_term_command(ggid_misc_world, con);
 #else
 	proc = _KeCreateProcess(0, "netmngr");
@@ -657,7 +946,9 @@ extern "C" void main(int argc, char* argv[]) {
 		_KeProcessSleep(500);
 	/* --no-network drops ntpd.exe from the image, so check it exists before
 	 * creating the process, otherwise I leave a half-created ntpd behind --axiss */
-	int ntpd = _KeOpenFile("/ntpd.exe", FILE_OPEN_READ_ONLY);
+	int ntpd = -1;
+	if (ControlSettingsGetInt(CONTROL_KEY_TIME_NTP, 1) != 0)
+		ntpd = _KeOpenFile("/ntpd.exe", FILE_OPEN_READ_ONLY);
 	if (ntpd != -1) {
 		_KeCloseFile(ntpd);
 		proc = _KeCreateProcess(0, "ntpd");
@@ -705,11 +996,92 @@ extern "C" void main(int argc, char* argv[]) {
 	} else {
 		_KePrint("[init]: deoaud.exe absent, skipping audio\r\n");
 	}
+
+	/* llmchat --serve, now that the desktop runs, and the "scan to chat"
+	 * window: QR code of its page, Wi-Fi and model state */
+	bool aipool = init_start_llmchat(ggid_misc_world);
+	int aiq = aipool ? _KeOpenFile("/aipool.exe", FILE_OPEN_READ_ONLY) : -1;
+	if (aiq != -1) {
+		_KeCloseFile(aiq);
+		proc = _KeCreateProcess(0, "aipool");
+		_KeSetUID(proc, UAC_NORMAL_USER);
+		_KeSetGID(proc, UAC_NORMAL_USER);
+		_KeCredAddSGroup(proc, ggid_misc_world);
+		_KeCredAddSGroup(proc, ggid_misc_postbox);
+		_KeCredAddSGroup(proc, GROUP_NETWORK);
+		_KeProcessLoadExec(proc, "/aipool.exe", 0, NULL);
+	}
+
+	/* Maibra demo (MAIBRADEMO writes /mbrdemo.cnf): "apps <name> <name> ..."
+	 * opens /<name>.exe one after another, each in front of the last (e.g.
+	 * "apps phulbari calc xenotes" on the sending Pi, "apps xenotes" on the
+	 * receiving one). An older file without "apps": "phulbari" in it opens
+	 * Phulbari then XENotes, anything else XENotes then Calculator. Same
+	 * credentials the launcher's children get. */
+	int mdemo = _KeOpenFile("/mbrdemo.cnf", FILE_OPEN_READ_ONLY);
+	if (mdemo != -1) {
+		char which[160];
+		memset(which, 0, sizeof(which));
+		_KeReadFile(mdemo, which, sizeof(which) - 1);
+		_KeCloseFile(mdemo);
+		char* hash = strchr(which, '#');
+		char* list = strstr(which, "apps ");
+		if (list && (!hash || list < hash)) {
+			if (hash)
+				*hash = 0;
+			list += 5;
+		} else {
+			list = (char*)(strstr(which, "phulbari") ? "phulbari xenotes" : "xenotes calc");
+		}
+		char names[160];
+		memset(names, 0, sizeof(names));
+		strncpy(names, list, sizeof(names) - 1);
+		char* p = names;
+		bool prev_film = false;
+		for (int n = 0; n < 6 && *p; n++) {
+			while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+				p++;
+			if (!*p)
+				break;
+			char* name = p;
+			while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n')
+				p++;
+			if (*p)
+				*p++ = 0;
+			/* "name:arg" passes one argument, as argv[0] (the launcher's
+			 * [Param] convention), e.g. "monitor:--gui" */
+			char* arg = strchr(name, ':');
+			if (arg)
+				*arg++ = 0;
+			if (strlen(name) > 16)
+				continue;
+			bool film = !strcmp(name, "phulbari");
+			char path[32];
+			strcpy(path, "/");
+			strcat(path, film ? "phlbari" : name);
+			strcat(path, ".exe");
+			/* Phulbari takes a while to open its window: what comes after it
+			 * must wait, to open in front */
+			_KeProcessSleep(n == 0 ? 4000 : (prev_film ? 8000 : 2500));
+			prev_film = film;
+			int probe = _KeOpenFile(path, FILE_OPEN_READ_ONLY);
+			if (probe == -1) {
+				_KePrint("[init]: maibra demo: %s is not in the image\r\n", path);
+				continue;
+			}
+			_KeCloseFile(probe);
+			_KePrint("[init]: maibra demo opens %s\r\n", path);
+			proc = _KeCreateProcess(0, name);
+			_KeSetUID(proc, UAC_NORMAL_USER);
+			_KeSetGID(proc, UAC_NORMAL_USER);
+			_KeCredAddSGroup(proc, ggid_misc_world);
+			_KeCredAddSGroup(proc, ggid_misc_postbox);
+			char* av[1] = { arg };
+			_KeProcessLoadExec(proc, path, arg ? 1 : 0, arg ? av : NULL);
+		}
+	}
 #endif /* non-TERM: TERM builds run console-only, no window manager --axiss */
 
-#elif ARCH_X64
-	proc = _KeCreateProcess(0, "deodhai");
-	_KeProcessLoadExec(proc, "/deodhai.exe", 0, NULL);
 #endif
 
 	/*_KeProcessSleep(1000);

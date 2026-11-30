@@ -32,9 +32,6 @@
 
 #include <stdint.h>
 #include <Fs/vdisk.h>
-#ifdef ARCH_X64
-#include <Sync/mutex.h>
-#endif
 #include <Fs/vfs.h>
 
 #define FAT_ATTRIBUTE_MASK		0x3F
@@ -55,9 +52,6 @@
  * test -- otherwise they step off the end of the chain and loop forever. */
 #define FAT_IS_EOC(clust) ((((uint32_t)(clust)) & 0x0FFFFFFF) >= (FAT_EOC_MARK & 0x0FFFFFFF))
 
-#ifdef ARCH_X64
-#pragma pack(push, 1)
-#endif
 /* FAT BPB */
 typedef struct _FAT_BPB_ {
 	uint8_t jmp[3];
@@ -101,9 +95,6 @@ typedef struct _FAT_BPB_ {
 		} FAT32;
 	} info;
 } FatBPB;
-#ifdef ARCH_X64
-#pragma pack(pop)
-#endif
 
 /** _fat32_dir_ -- 32 byte fat directory structure */
 #pragma pack(push, 1)
@@ -161,11 +152,6 @@ typedef struct _FatFS_ {
 	uint16_t __BytesPerSector;
 	size_t cluster_sz_in_bytes;
 	void* _scratchBuffer;
-#ifdef ARCH_X64
-	AuMutex* fat_mutex;
-	AuMutex* fat_write_mutex;
-	AuMutex* fat_read_mutex;
-#endif
 	/* one-sector caches, each a page allocated once at mount. Every
 	 * FAT write goes through the FAT cache (write-through) and every
 	 * directory sector write invalidates the directory cache, so
@@ -177,6 +163,11 @@ typedef struct _FatFS_ {
 	uint8_t* __DirCache;
 	uint64_t __DirCacheLBA;
 	bool __DirCacheValid;
+	/* FSInfo sector (BPB 0x30): its free count and next-free hint are set
+	 * to "unknown" once this volume allocates a cluster, as the spec
+	 * allows, instead of drifting (fsck: "free cluster summary wrong") */
+	uint16_t __FsInfoSector;
+	bool __FsInfoInvalidated;
 } FatFS;
 
 /*

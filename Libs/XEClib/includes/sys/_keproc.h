@@ -78,7 +78,7 @@ XE_EXTERN {
 	 * @brief _KeGetThreadID -- get currently running
 	 * thread id
 	 */
-	XE_LIB uint16_t _KeGetThreadID();
+	XE_LIB uint64_t _KeGetThreadID();
 
 	/**
 	 * @brief _KeGetProcessID -- get currently running
@@ -156,6 +156,24 @@ XE_EXTERN {
 	XE_LIB int _KeCreateThread(void (*entry)(), char* name);
 
 	/**
+	 * @brief _KeCreateThreadArg -- creates a new thread with one
+	 * argument delivered in x0 of the entry point
+	 */
+	XE_LIB int _KeCreateThreadArg(void (*entry)(), char* name, void* arg);
+
+	/**
+	 * @brief _KeFutex -- native futex wait/wake/requeue
+	 * @param uaddr -- user address of the 32-bit futex word
+	 * @param op -- futex command, optionally ORed with PRIVATE_FLAG
+	 * @param val -- expected value for wait, count for wake
+	 * @param timeout -- relative timespec for wait operations, or NULL
+	 * @param uaddr2 -- destination address for requeue
+	 * @param val3 -- bitset or compare value
+	 */
+	XE_LIB int _KeFutex(uint32_t* uaddr, int op, uint32_t val, const void* timeout,
+						uint32_t* uaddr2, uint32_t val3);
+
+	/**
 	* @brief _KeSetFileToProcess -- copies a file from one process
 	* to other
 	* @param fileno -- file number of the current process
@@ -216,6 +234,84 @@ XE_EXTERN {
 	XE_LIB int _KeGetNumProcessCount();
 
 	XE_LIB int _KeProcessFetch(XEProcessList * list, int num_proc_count);
+
+	/**
+	 * _sys_cpu_stats -- usage counters of one cpu core. Times are in
+	 * generic timer counter ticks (counter_freq per second) since the
+	 * core started scheduling; diff two samples for a usage figure.
+	 * Mirrors AA64CPUStats in BaseHdr/Hal/AA64/aa64smp.h (64 bytes)
+	 */
+	typedef struct _sys_cpu_stats_ {
+		uint32_t cpu;
+		uint32_t online;
+		uint64_t mpidr;
+		uint64_t busy_ticks;
+		uint64_t idle_ticks;
+		uint64_t context_switches;
+		uint64_t timer_irqs;
+		uint64_t counter_freq;
+		char current[8];
+	} XECpuStats;
+
+	/**
+	 * @brief _KeGetCPUStats -- fetch per core usage counters
+	 * @param stats -- array to fill
+	 * @param max_cpus -- capacity of stats
+	 * @return number of cores written, -1 on error
+	 */
+	XE_LIB int _KeGetCPUStats(XECpuStats * stats, int max_cpus);
+
+	/* _KeGetMemStats: system memory, the kernel LLM weight cache, per process memory */
+	typedef struct _xe_mem_stats_ {
+		uint64_t total_bytes, used_bytes, free_bytes;
+		uint64_t wcache_bytes;          /* LLM weight cache reserved at boot (part of used) */
+		uint64_t wcache_resident_bytes; /* frames holding weights */
+		uint64_t wcache_pinned_bytes;   /* frames pinned or mapped by a model */
+		uint32_t nproc;                 /* processes in the system */
+		uint32_t reserved;
+	} XEMemStats;
+
+	typedef struct _xe_proc_mem_ {
+		char name[16];
+		int32_t pid;
+		uint32_t reserved;
+		uint64_t heap_bytes;   /* approximate: heap trims are not subtracted */
+		uint64_t mmap_bytes;
+		uint64_t image_bytes;
+		uint64_t shm_bytes;    /* not tracked yet: 0 */
+	} XEProcMem;
+
+	/**
+	 * @brief _KeGetMemStats -- memory statistics
+	 * @param stats -- filled with the system totals
+	 * @param procs -- per process entries (may be NULL)
+	 * @param max_procs -- capacity of procs
+	 * @return entries written to procs, -1 on error
+	 */
+	XE_LIB int _KeGetMemStats(XEMemStats * stats, XEProcMem * procs, int max_procs);
+
+	/* XECpuStats::online flags */
+#define XE_CPU_ONLINE	(1u << 0) /* core schedules threads */
+#define XE_CPU_ISOLATED (1u << 1) /* reserved for bound threads */
+#define XE_CPU_NOTICK	(1u << 2) /* scheduler timer stopped */
+
+	/**
+	 * @brief _KeCpuSetIsolated -- reserve cores for bound threads (root)
+	 * @param mask -- bit n isolates core n, 0 = use all cores normally.
+	 * Core 0 can not be isolated
+	 * @return 0, -1 core 0 in mask, -2 offline core, -3 not permitted
+	 */
+	XE_LIB int _KeCpuSetIsolated(uint32_t mask);
+
+	/** @brief _KeCpuGetIsolated -- mask of isolated cores */
+	XE_LIB uint32_t _KeCpuGetIsolated();
+
+	/**
+	 * @brief _KeThreadSetAffinity -- bind the calling thread to a core
+	 * (isolated or not), -1 unbinds. Returns once running there
+	 * @return 0, -1 bad/offline core
+	 */
+	XE_LIB int _KeThreadSetAffinity(int cpu);
 
 	XE_LIB int _KeExitSubThread(int thread_id);
 

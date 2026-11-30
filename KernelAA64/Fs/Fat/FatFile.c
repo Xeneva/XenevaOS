@@ -89,8 +89,11 @@ AuVFSNode* FatFileGetParent(AuVFSNode* fsys, const char* filename) {
 		p++;
 	bool is_root = true;
 
-	if (fsys != __RootFS && p)
-		p += 2;
+	/* skip the mount name of a non-root volume, "b/" or "data/" */
+	if (fsys != __RootFS && p) {
+		char* mount_end = strchr(p, '/');
+		p = mount_end ? mount_end + 1 : NULL;
+	}
 
 	AuVFSNode* parent = NULL;
 	while (p && *p) {
@@ -261,7 +264,8 @@ create_failed:
 }
 
 /*
- * FatFileUpdateSize -- updates the current file size
+ * FatFileUpdateSize -- sets the file's size in its directory entry (bytes,
+ * absolute: a write over existing bytes must not grow it)
  * @param fsys -- Pointer to file system
  * @param file -- Pointer to file
  * @param size -- size in bytes
@@ -298,7 +302,7 @@ void FatFileUpdateSize(AuVFSNode* fsys, AuVFSNode* file, size_t size) {
 				 * terminator; strcmp past the end reads stack garbage
 				 * and matches only by luck --axiss */
 				if (memcmp(fname, name, 11) == 0) {
-					dirent->file_size += size;
+					dirent->file_size = (uint32_t)size;
 					FatWriteDirSector(_fs, FatClusterToSector32(_fs, dir_cluster) + j, buff);
 					AuPmmngrReleasePage((uint64_t)V2P((size_t)buff));
 					return;
@@ -461,7 +465,92 @@ void FatFileWriteDone(AuVFSNode* file) {
  * @param buffer -- buffer to write
  * @param length -- bytes needed to write
  */
+/* the cluster holding byte offset index * cluster size of the file; with
+ * grow, the chain is extended (zeroed clusters) up to it. 0 on failure */
+static uint32_t FatClusterAt(AuVFSNode* fsys, AuVFSNode* file, uint64_t index, bool grow) {
+	FatFS* _fs = (FatFS*)fsys->device;
+	uint32_t cluster = file->first_block;
+	if (cluster < 2 || FAT_IS_EOC(cluster))
+		return 0;
+	for (uint64_t i = 0; i < index; i++) {
+		uint32_t next = FatReadFAT(fsys, cluster);
+		if (FAT_IS_EOC(next) || next < 2) {
+			if (!grow)
+				return 0;
+			next = FatFindFreeCluster(fsys);
+			if (!next)
+				return 0;   /* volume full */
+			/* terminate the new cluster before linking it: a crash in
+			 * between leaves an orphan, never a chain into garbage */
+			FatAllocCluster(fsys, next, FAT_EOC_MARK);
+			FatClearCluster(fsys, next);
+			FatAllocCluster(fsys, cluster, next);
+		}
+		if (_fs->__TotalClusters && next >= _fs->__TotalClusters)
+			return 0;   /* a damaged chain: stop instead of writing anywhere */
+		cluster = next;
+	}
+	return cluster;
+}
+
+/*
+ * FatWrite -- write length bytes at the file's byte offset (file->pos, set
+ * by FileSetOffset or left after the previous write), growing the cluster
+ * chain as needed. A cluster only partly covered is read first and merged
+ * (read-modify-write), so appends never pad with zeros or overwrite the
+ * start of a cluster. The size in the directory entry becomes
+ * max(old size, end of this write).
+ */
 size_t FatWrite(AuVFSNode* fsys, AuVFSNode* file, uint64_t* buffer, uint32_t length) {
+	if (!fsys || !file || !length)
+		return 0;
+	FatFS* _fs = (FatFS*)fsys->device;
+	size_t cs = _fs->cluster_sz_in_bytes;
+	if (!cs || cs > PAGE_SIZE)
+		return 0;   /* the scratch buffer is one page */
+	uint8_t* src = (uint8_t*)buffer;
+	uint8_t* scratch = (uint8_t*)_fs->_scratchBuffer;
+	uint64_t off = file->pos;
+	uint64_t old_size = file->size;
+	size_t written = 0;
+	uint32_t cluster = FatClusterAt(fsys, file, off / cs, true);
+	while (cluster && written < length) {
+		size_t in = (size_t)(off % cs);
+		size_t n = cs - in;
+		if (n > length - written)
+			n = length - written;
+		uint64_t lba = FatClusterToSector32(_fs, cluster);
+		/* bytes of this cluster outside [in, in + n) that already hold file
+		 * data must survive: read the cluster first */
+		uint64_t cl_start = off - in;
+		if (n < cs && cl_start < old_size)
+			AuVDiskRead(_fs->vdisk, lba, _fs->__SectorPerCluster, (uint64_t*)scratch);
+		else
+			memset(scratch, 0, cs);
+		memcpy(scratch + in, src + written, n);
+		aa64_data_cache_clean_range(scratch, PAGE_SIZE);
+		AuVDiskWrite(_fs->vdisk, lba, _fs->__SectorPerCluster, (uint64_t*)scratch);
+		written += n;
+		off += n;
+		if (written < length)
+			cluster = FatClusterAt(fsys, file, off / cs, true);
+	}
+	file->pos = off;
+	/* the read path's cluster cursor: start over from the first cluster */
+	file->current = file->first_block;
+	file->eof = 0;
+	file->last_resolved_cluster = 0;
+	file->last_resolved_index = 0;
+	if (off > old_size) {
+		file->size = off;
+		FatFileUpdateSize(fsys, file, (size_t)off);
+	}
+	return written;
+}
+
+/* the old cluster-at-a-time writer (always started a write at the start of
+ * a cluster and padded it with zeros; kept for reference, unused) */
+size_t FatWriteLegacy(AuVFSNode* fsys, AuVFSNode* file, uint64_t* buffer, uint32_t length) {
 	if (!fsys)
 		return 0;
 	FatFS* _fs = (FatFS*)fsys->device;

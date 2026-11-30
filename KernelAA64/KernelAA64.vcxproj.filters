@@ -13,6 +13,18 @@
     <ClCompile Include="Mm\pmmngr.c">
       <Filter>Mm</Filter>
     </ClCompile>
+    <ClCompile Include="Mm\weight_cache.c">
+      <Filter>Mm</Filter>
+    </ClCompile>
+    <ClCompile Include="Mm\weight_loader.c">
+      <Filter>Mm</Filter>
+    </ClCompile>
+    <ClCompile Include="Mm\weight_store.c">
+      <Filter>Mm</Filter>
+    </ClCompile>
+    <ClCompile Include="Mm\lz4.c">
+      <Filter>Mm</Filter>
+    </ClCompile>
     <ClCompile Include="string.c" />
     <ClCompile Include="Mm\vmmngr.c">
       <Filter>Mm</Filter>
@@ -35,6 +47,12 @@
       <Filter>Hal</Filter>
     </ClCompile>
     <ClCompile Include="Drivers\uart.c">
+      <Filter>Drivers</Filter>
+    </ClCompile>
+    <ClCompile Include="Drivers\sdhci.c">
+      <Filter>Drivers</Filter>
+    </ClCompile>
+    <ClCompile Include="Drivers\sdio.c">
       <Filter>Drivers</Filter>
     </ClCompile>
     <ClCompile Include="Drivers\rtcmmio.c">
@@ -133,6 +151,9 @@
       <Filter>Board\Rpi3bp</Filter>
     </ClCompile>
     <ClCompile Include="Board\Rpi3bp\rpi3bpGPIO.c">
+      <Filter>Board\Rpi3bp</Filter>
+    </ClCompile>
+    <ClCompile Include="Board\Rpi3bp\rpi3sdhci.c">
       <Filter>Board\Rpi3bp</Filter>
     </ClCompile>
     <ClCompile Include="Board\Rpi3bp\rpi3bpSPI.c">
@@ -396,6 +417,12 @@
       <Filter>Include</Filter>
     </ClInclude>
     <ClInclude Include="..\BaseHdr\Drivers\uart.h">
+      <Filter>Include\Drivers</Filter>
+    </ClInclude>
+    <ClInclude Include="..\BaseHdr\Drivers\sdhci.h">
+      <Filter>Include\Drivers</Filter>
+    </ClInclude>
+    <ClInclude Include="..\BaseHdr\Drivers\sdio.h">
       <Filter>Include\Drivers</Filter>
     </ClInclude>
     <ClInclude Include="..\BaseHdr\Drivers\rtcmmio.h">

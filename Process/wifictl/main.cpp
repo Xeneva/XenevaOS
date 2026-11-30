@@ -89,6 +89,7 @@ static void usage(void) {
 	out("       wifictl uplink on|off\n");
 	out("       wifictl check\n");
 	out("       wifictl air\n");
+	out("       wifictl auto       (join the network in /wifi.cnf, and again whenever it drops)\n");
 }
 
 /* Host AX200 scan, via Scripts/Linux/wifi_proxy.py on 10.0.2.2:9753.
@@ -205,6 +206,27 @@ static int open_wlan(void) {
 	return fd;
 }
 
+static const char* sec_name(uint8_t sec) {
+	switch (sec) {
+	case WIFI_SEC_OPEN:
+		return "open";
+	case WIFI_SEC_WEP:
+		return "wep";
+	case WIFI_SEC_WPA:
+		return "wpa";
+	case WIFI_SEC_WPA2:
+		return "wpa2";
+	case WIFI_SEC_WPA2_WPA3:
+		return "wpa2/wpa3";
+	case WIFI_SEC_WPA3:
+		return "wpa3";
+	case WIFI_SEC_WPA2_EAP:
+		return "wpa2-eap";
+	default:
+		return "?";
+	}
+}
+
 static int cmd_scan(int fd) {
 	WifiScanResult scan;
 	uint32_t i;
@@ -212,8 +234,14 @@ static int cmd_scan(int fd) {
 	memset(&scan, 0, sizeof(scan));
 	if (_KeFileIoControl(fd, WIFI_SCAN, 0))
 		return 1;
-	if (_KeFileIoControl(fd, WIFI_GET_SCAN, &scan))
-		return 1;
+	/* real hardware scans on the driver thread: wait for it (~4 s) */
+	for (i = 0; i < 200; i++) {
+		if (_KeFileIoControl(fd, WIFI_GET_SCAN, &scan))
+			return 1;
+		if (!scan.scanning)
+			break;
+		_KeProcessSleep(100);
+	}
 	for (i = 0; i < scan.count && i < WIFI_MAX_BSS; i++) {
 		char ssid[33];
 		uint8_t n = scan.bss[i].ssid_len;
@@ -225,11 +253,32 @@ static int cmd_scan(int fd) {
 			ssid,
 			(unsigned)scan.bss[i].channel,
 			(int)scan.bss[i].rssi,
-			scan.bss[i].rsn ? "wpa2" : "open",
+			sec_name(scan.bss[i].security),
 			scan.bss[i].bssid[0], scan.bss[i].bssid[1], scan.bss[i].bssid[2],
 			scan.bss[i].bssid[3], scan.bss[i].bssid[4], scan.bss[i].bssid[5]);
 	}
 	return 0;
+}
+
+/* DHCP for wlan0: netmngr in its one shot, per interface mode */
+static void run_dhcp(void) {
+	char name[] = "netmngr";
+	char path[] = "/netmngr.exe";
+	char arg[] = "wlan0";
+	char* argv[1];
+	int proc;
+
+	argv[0] = arg;
+	proc = _KeCreateProcess(0, name);
+	if (proc < 0) {
+		out("wifictl: cannot start netmngr\n");
+		return;
+	}
+	if (_KeProcessLoadExec(proc, path, 1, argv) != 0) {
+		out("wifictl: netmngr failed to load\n");
+		return;
+	}
+	_KeProcessWaitForTermination(proc);
 }
 
 static int cmd_connect(int fd, const char* ssid, const char* pass) {
@@ -237,6 +286,7 @@ static int cmd_connect(int fd, const char* ssid, const char* pass) {
 	WifiStatus st;
 	uint32_t addr = MAKE_IP(192, 168, 50, 2);
 	uint32_t mask = MAKE_IP(255, 255, 255, 0);
+	int i;
 
 	memset(&req, 0, sizeof(req));
 	snprintf(req.ssid, sizeof(req.ssid), "%s", ssid);
@@ -246,15 +296,40 @@ static int cmd_connect(int fd, const char* ssid, const char* pass) {
 		out("wifictl: connect failed\n");
 		return 1;
 	}
-	if (_KeFileIoControl(fd, NET_SET_IPV4_ADDRESS, &addr) ||
-		_KeFileIoControl(fd, NET_SET_SUBNET_MASK, &mask)) {
-		out("wifictl: address setup failed\n");
+	memset(&req, 0, sizeof(req));
+	/* the simulation connects inside the ioctl ("run"); real hardware
+	 * joins on its driver thread: wait for connected or failed */
+	memset(&st, 0, sizeof(st));
+	for (i = 0; i < 300; i++) {
+		if (_KeFileIoControl(fd, WIFI_GET_STATUS, &st))
+			return 1;
+		if (!strcmp(st.state, "run") || !strcmp(st.state, "connected") || !strcmp(st.state, "failed"))
+			break;
+		_KeProcessSleep(100);
+	}
+	if (!strcmp(st.state, "failed") || (strcmp(st.state, "run") && strcmp(st.state, "connected"))) {
+		out("wifictl: connect failed: %s\n", st.detail[0] ? st.detail : st.state);
 		return 1;
 	}
-	memset(&st, 0, sizeof(st));
-	if (_KeFileIoControl(fd, WIFI_GET_STATUS, &st))
+	if (!strcmp(st.state, "run")) {
+		/* QEMU simulation: its access point is 192.168.50.1 */
+		if (_KeFileIoControl(fd, NET_SET_IPV4_ADDRESS, &addr) ||
+			_KeFileIoControl(fd, NET_SET_SUBNET_MASK, &mask)) {
+			out("wifictl: address setup failed\n");
+			return 1;
+		}
+		out("associated %s  %s\n", st.ssid, st.rsn ? "wpa2" : "open");
+		return 0;
+	}
+	out("connected to %s, asking for an address...\n", st.ssid);
+	run_dhcp();
+	addr = 0;
+	_KeFileIoControl(fd, NET_GET_IPV4_ADDRESS, &addr);
+	if (!addr) {
+		out("wifictl: no address from DHCP\n");
 		return 1;
-	out("associated %s  %s\n", st.ssid, st.rsn ? "wpa2" : "open");
+	}
+	out("address %u.%u.%u.%u\n", addr & 0xFF, (addr >> 8) & 0xFF, (addr >> 16) & 0xFF, addr >> 24);
 	return 0;
 }
 
@@ -263,11 +338,12 @@ static int cmd_status(int fd) {
 	memset(&st, 0, sizeof(st));
 	if (_KeFileIoControl(fd, WIFI_GET_STATUS, &st))
 		return 1;
-	out("%s  %s  link %d  %02x:%02x:%02x:%02x:%02x:%02x\n",
+	out("%s  %s  link %d  %02x:%02x:%02x:%02x:%02x:%02x  %d dBm  %s\n",
 		st.state[0] ? st.state : "idle",
 		st.ssid,
 		(int)st.link,
-		st.bssid[0], st.bssid[1], st.bssid[2], st.bssid[3], st.bssid[4], st.bssid[5]);
+		st.bssid[0], st.bssid[1], st.bssid[2], st.bssid[3], st.bssid[4], st.bssid[5],
+		(int)st.rssi, st.detail);
 	return 0;
 }
 
@@ -367,6 +443,78 @@ static int cmd_check(int fd) {
 	return fails ? 1 : 0;
 }
 
+/* the rest of the line after "key " in a config file, into out */
+static int cnf_value(const char* cnf, const char* key, char* out, size_t cap) {
+	size_t kl = strlen(key);
+	for (const char* p = cnf; p && *p;) {
+		if (!strncmp(p, key, kl) && p[kl] == ' ') {
+			p += kl + 1;
+			size_t i = 0;
+			while (*p && *p != '\r' && *p != '\n' && i + 1 < cap)
+				out[i++] = *p++;
+			out[i] = 0;
+			return 1;
+		}
+		p = strchr(p, '\n');
+		if (p)
+			p++;
+	}
+	return 0;
+}
+
+static int link_up(int fd) {
+	WifiStatus st;
+	memset(&st, 0, sizeof(st));
+	if (_KeFileIoControl(fd, WIFI_GET_STATUS, &st))
+		return 0;
+	return !strcmp(st.state, "connected") || !strcmp(st.state, "run");
+}
+
+/* auto: Init starts this at boot when /wifi.cnf exists ("ssid NAME" and
+ * "pass PASSPHRASE" lines; no pass line for an open network). It waits for
+ * the adapter (the driver brings wlan0 up seconds after boot), joins, gets an
+ * address, and stays to join again whenever the link drops. */
+static int cmd_auto(void) {
+	static char cnf[256];
+	static char ssid[40], pass[72];
+	memset(cnf, 0, sizeof(cnf));
+	int cf = _KeOpenFile((char*)"/wifi.cnf", FILE_OPEN_READ_ONLY);
+	if (cf < 0) {
+		out("wifictl: no /wifi.cnf\n");
+		return 1;
+	}
+	_KeReadFile(cf, cnf, sizeof(cnf) - 1);
+	_KeCloseFile(cf);
+	if (!cnf_value(cnf, "ssid", ssid, sizeof(ssid)) || !ssid[0]) {
+		out("wifictl: /wifi.cnf has no ssid line\n");
+		return 1;
+	}
+	if (!cnf_value(cnf, "pass", pass, sizeof(pass)))
+		pass[0] = 0;
+	memset(cnf, 0, sizeof(cnf));
+
+	int fd = -1;
+	for (int waited = 0; fd < 0; waited++) {
+		fd = _KeOpenFile((char*)"/dev/net/wlan0", FILE_OPEN_READ_ONLY);
+		if (fd >= 0)
+			break;
+		if (waited == 0)
+			out("wifictl: waiting for wlan0...\n");
+		_KeProcessSleep(1000);
+	}
+	out("wifictl: joining %s\n", ssid);
+	for (;;) {
+		if (link_up(fd) || cmd_connect(fd, ssid, pass[0] ? pass : 0) == 0) {
+			while (link_up(fd))
+				_KeProcessSleep(5000);
+			out("wifictl: link to %s lost, joining again\n", ssid);
+		} else {
+			_KeProcessSleep(10000);
+		}
+	}
+	return 0;
+}
+
 int main(int argc, char* argv[]) {
 	const char* tok[8];
 	int ntok = 0;
@@ -385,6 +533,8 @@ int main(int argc, char* argv[]) {
 	}
 	if (strcasecmp(tok[0], "air") == 0)
 		return cmd_air();
+	if (strcasecmp(tok[0], "auto") == 0)
+		return cmd_auto();
 	fd = open_wlan();
 	if (fd < 0)
 		return 1;

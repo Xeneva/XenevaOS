@@ -39,7 +39,7 @@
 #include <string.h>
 #include <_null.h>
 #include <Drivers/uart.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/sched.h>
 #include <Sync/poll.h>
 
 AuSocket* current_icmpv6_sock;

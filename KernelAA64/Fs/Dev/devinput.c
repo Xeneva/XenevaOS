@@ -38,6 +38,7 @@
 #include <Sync/poll.h>
 #include <Drivers/uart.h>
 #include <Sync/waitq.h>
+#include <Sync/spinlock.h>
 #include <string.h>
 
 AuVFSNode* mice_;
@@ -49,6 +50,9 @@ static AuInputRing keyboard_ring;
 static uint8_t ring_read_preference;
 static AuWaitQueue* kybrdWaitQueue;
 static bool _key_test = 0;
+/* the mouse ring has several producers that run without the BKL (USB HID
+ * and touch threads, preemptible on core 0, plus IRQ paths): serialize them */
+static Spinlock s_mice_lock;
 
 static void AuDevInputRingPublish(AuInputRing* ring, AuInputMessage* msg) {
 	if (!msg)
@@ -92,8 +96,10 @@ void AuDevReadMice(AuInputMessage* inputmsg) {
 void AuDevWriteMice(AuInputMessage* outmsg) {
 	if (!mice_)
 		return;
+	uint64_t d = AuAcquireSpinlockIrqSave(&s_mice_lock);
 	memcpy(mice_->device, outmsg, sizeof(AuInputMessage));
 	AuDevInputRingPublish(&mouse_ring, outmsg);
+	AuReleaseSpinlockIrqRestore(&s_mice_lock, d);
 }
 
 /*
@@ -284,9 +290,7 @@ int AuDevMouseIoControl(AuVFSNode* file, int code, void* arg) {
 
 	switch (code) {
 	case MOUSE_IOCODE_SETPOS:
-#ifdef ARCH_X64
-		AuPS2MouseSetPos(ioctl->uint_1, ioctl->uint_2);
-#endif
+		/* no PS/2 mouse driver on either architecture yet */
 		break;
 	default:
 		break;

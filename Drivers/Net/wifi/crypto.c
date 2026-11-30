@@ -433,10 +433,11 @@ static void xor_t(uint8_t a[8], uint64_t t) {
 
 int wifi_aes_wrap(const uint8_t kek[16], const uint8_t* plain, int plain_len, uint8_t* out) {
 	uint8_t a[8];
-	uint8_t r[8][8];
+	uint8_t r[WIFI_WRAP_MAX_BLOCKS][8];
 	int n, j, i;
 
-	if (!kek || !plain || !out || plain_len < 16 || (plain_len % 8) != 0 || plain_len > 64)
+	if (!kek || !plain || !out || plain_len < 16 || (plain_len % 8) != 0 ||
+		plain_len > WIFI_WRAP_MAX_BLOCKS * 8)
 		return -1;
 	n = plain_len / 8;
 	memset(a, 0xa6, 8);
@@ -462,10 +463,13 @@ int wifi_aes_wrap(const uint8_t kek[16], const uint8_t* plain, int plain_len, ui
 
 int wifi_aes_unwrap(const uint8_t kek[16], const uint8_t* cipher, int cipher_len, uint8_t* out) {
 	uint8_t a[8];
-	uint8_t r[8][8];
+	/* up to 256 bytes of key data: a real AP's message 3 carries its RSN
+	 * IE, the GTK KDE (40 bytes for TKIP), maybe an IGTK KDE and padding */
+	uint8_t r[WIFI_WRAP_MAX_BLOCKS][8];
 	int n, j, i;
 
-	if (!kek || !cipher || !out || cipher_len < 24 || (cipher_len % 8) != 0 || cipher_len > 72)
+	if (!kek || !cipher || !out || cipher_len < 24 || (cipher_len % 8) != 0 ||
+		cipher_len > (WIFI_WRAP_MAX_BLOCKS + 1) * 8)
 		return -1;
 	n = (cipher_len / 8) - 1;
 	memcpy(a, cipher, 8);

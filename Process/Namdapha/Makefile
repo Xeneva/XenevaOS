@@ -1,6 +1,9 @@
 # XenevaOS Namdapha Makefile (GCC / LLVM Build)
 
 # Default toolchain is GCC
+# target architecture: ARCH=arm64 (default) or ARCH=x86_64, see Libs/arch.mk
+include ../../Libs/arch.mk
+
 TOOLCHAIN ?= gcc
 
 BLEED ?= 0
@@ -24,7 +27,7 @@ INCLUDES = -I../../Libs/XEClib/includes -I../../Libs/XEClib/includes/c++ -I../..
 CPP_SRCS = NamdaphaButton.cpp _gettime.cpp gomenu.cpp namdapha.cpp nmGoButton.cpp nmgamusa.cpp section.cpp
 S_SRCS = crt_arm64.s
 
-OBJDIR = obj
+OBJDIR = obj$(XE_OBJSUFFIX)
 CPP_OBJS = $(patsubst %.cpp,$(OBJDIR)/%.o,$(CPP_SRCS))
 S_OBJS = $(patsubst %.s,$(OBJDIR)/%.o,$(S_SRCS))
 OBJS = $(CPP_OBJS) $(S_OBJS)
@@ -35,11 +38,11 @@ ifeq ($(TOOLCHAIN), llvm)
     CC  = clang
     LD  = clang++
 
-    LLVM_TARGET = -target aarch64-unknown-windows
+    LLVM_TARGET = $(XE_LLVM_TARGET)
 
     CXXFLAGS = -Wall -Wextra -ffreestanding -fno-stack-protector -fno-stack-check -fno-strict-aliasing \
                -O2 -fno-exceptions -fno-rtti $(LLVM_TARGET) \
-               -DARCH_ARM64 -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS -DTHEME_DEFAULT -DCOLOR_RGBA -DNAMDAPHA_HORIZONTAL $(BLEED_FLAGS) \
+               $(XE_ARCH_DEFINES) -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS -DTHEME_DEFAULT -DCOLOR_RGBA -DNAMDAPHA_HORIZONTAL $(BLEED_FLAGS) \
                -Wno-error=incompatible-pointer-types -Wno-error=int-conversion \
                -Wno-implicit-function-declaration -Wno-c++11-narrowing \
                $(INCLUDES)
@@ -54,7 +57,7 @@ else
 
     CXXFLAGS = -Wall -Wextra -ffreestanding -fno-stack-protector -fno-stack-check -fno-strict-aliasing \
                -O2 -fPIE -fno-exceptions -fno-rtti \
-               -DARCH_ARM64 -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS -DTHEME_DEFAULT -DCOLOR_RGBA -DNAMDAPHA_HORIZONTAL $(BLEED_FLAGS) \
+               $(XE_ARCH_DEFINES) -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS -DTHEME_DEFAULT -DCOLOR_RGBA -DNAMDAPHA_HORIZONTAL $(BLEED_FLAGS) \
                $(INCLUDES)
 endif
 
@@ -63,20 +66,20 @@ endif
 llvm:
 	@$(MAKE) TOOLCHAIN=llvm all
 
-all: nmdapha.exe
+all: $(XE_BINDIR)nmdapha.exe
 
 ifeq ($(TOOLCHAIN), llvm)
-nmdapha.exe: $(OBJS)
+$(XE_BINDIR)nmdapha.exe: $(OBJS)
 	@echo "Linking nmdapha.exe (LLVM)..."
-	$(LD) $(LDFLAGS) $(OBJS) ../../Libs/Chitralekha/libChitralekha.a ../../Libs/XEClib/libXEClib.a -o $@
+	$(LD) $(LDFLAGS) $(OBJS) ../../Libs/Chitralekha/$(XE_LIBDIR)libChitralekha.a ../../Libs/XEClib/$(XE_LIBDIR)libXEClib.a -o $@
 else
-nmdapha.exe: $(TARGET)
+$(XE_BINDIR)nmdapha.exe: $(TARGET)
 	@echo "Converting ELF to PE32+ (nmdapha.exe)..."
-	$(OBJCOPY) -O pei-aarch64-little $(TARGET) nmdapha.exe
+	$(OBJCOPY) -O pei-aarch64-little $(TARGET) $(XE_BINDIR)nmdapha.exe
 
 $(TARGET): $(OBJS)
 	@echo "Linking nmdapha.elf..."
-	$(LD) -nostdlib -T linker.ld $(OBJS) ../../Libs/Chitralekha/libChitralekha.a ../../Libs/XEClib/libXEClib.a -o $@
+	$(LD) -nostdlib -T linker.ld $(OBJS) ../../Libs/Chitralekha/$(XE_LIBDIR)libChitralekha.a ../../Libs/XEClib/$(XE_LIBDIR)libXEClib.a -o $@
 endif
 
 $(OBJDIR)/%.o: %.cpp
@@ -88,4 +91,4 @@ $(OBJDIR)/%.o: %.s
 	$(CC) $(CXXFLAGS) -Wno-unused-command-line-argument -c $< -o $@
 
 clean:
-	rm -rf $(OBJDIR) nmdapha.exe $(TARGET)
+	rm -rf $(OBJDIR) $(XE_BINDIR)nmdapha.exe $(TARGET)

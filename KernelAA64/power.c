@@ -30,13 +30,13 @@
 **/
 
 #include <Board/board.h>
-#include <Hal/AA64/aa64cpu.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/cpu.h>
+#include <Hal/lowlevel.h>
 #include <Cred/cred.h>
 #include <process.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/sched.h>
 #include <audrv.h>
-#include <Hal/AA64/gic.h>
+#include <Hal/irqctl.h>
 #include <Drivers/uart.h>
 #include <Drivers/virtio.h>
 #include <Fs/vdisk.h>
@@ -45,7 +45,7 @@
  * @brief AuPowerDown -- power down system call
  */
 int AuPowerDown() {
-	AA64Thread* thr = AuGetCurrentThread();
+	AuThread* thr = AuGetCurrentThread();
 	AuProcess* proc = AuProcessFindThread(thr);
 	if (!proc) {
 		proc = AuProcessFindSubThread(thr);
@@ -104,7 +104,7 @@ int AuPowerDown() {
  * @brief AuPowerReset -- reset system call
  */
 void AuPowerReset() {
-	AA64Thread* thr = AuGetCurrentThread();
+	AuThread* thr = AuGetCurrentThread();
 	AuProcess* proc = AuProcessFindThread(thr);
 	if (!proc) {
 		proc = AuProcessFindSubThread(thr);

@@ -1,4 +1,4 @@
- (7)
+ (14)
 [Roboto-Light]/RoLight.ttf |
 [Roboto-Light-Italic]/RoLiIta.ttf |
 [Roboto-Thin]/RoThin.ttf |
@@ -6,3 +6,10 @@
 [Calibri]/calibri.ttf |
 [Forte]/forte.ttf |
 [Consolas]/CONSOLA.TTF |
+[Noto-Bengali]/NotoBeng.ttf |
+[Noto-Devanagari]/NotoDeva.ttf |
+[Noto-Tamil]/NotoTaml.ttf |
+[Noto-Telugu]/NotoTelu.ttf |
+[Noto-Malayalam]/NotoMlym.ttf |
+[Noto-MeeteiMayek]/NotoMtei.ttf |
+[Noto-Gurmukhi]/NotoGuru.ttf |

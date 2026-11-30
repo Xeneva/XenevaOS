@@ -1,7 +1,7 @@
 /**
 * BSD 2-Clause License
 *
-* Copyright (c) 2022-2023, Manas Kamal Choudhury
+* Copyright (c) 2022-2026, Manas Kamal Choudhury
 * All rights reserved.
 *
 * Redistribution and use in source and binary forms, with or without
@@ -27,249 +27,303 @@
 *
 **/
 
-#include "codec.h"
-#include "ihda.h"
-#include "widget.h"
-#include <stdio.h>
-#include "sigmatel.h"
-
-/**
-* HDACodecQuery -- one time function for sending command and reading response
-*/
-uint32_t HDACodecQuery(int codec, int nid, uint32_t payload) {
-	uint64_t response;// = (uint32_t)pmmngr_alloc();
-	uint32_t icount = 10000;
-	uint32_t verb = ((codec & 0xf) << 28) |
-		((nid & 0xff) << 20) |
-		(payload & 0xfffff);
-
-
-	CORBWrite(verb);
-	uint8_t rirb_status;
-	do {
-		rirb_status = _aud_inb_(RIRBSTS);
-	} while ((rirb_status & 1) == 0);
-
-	RIRBRead(&response);
-	return response & 0xffffffff;
-}
-
-
 /*
-* HDAGetPCMRates -- collects supported PCM Size / rates
-* @param codec -- destination codec
-* @param nid -- desired node id
-*/
-uint32_t HDAGetPCMRates(int codec, int nid) {
-	uint32_t pcm_rates = 0;
-	pcm_rates = HDACodecQuery(codec, nid, VERB_GET_PARAMETER | 0x0A);
-#ifdef _HDA_DEBUG_
-	if ((pcm_rates & (1 << 0)) != 0) {
-		SeTextOut("Supported 8.0 kHZ, Mult/Div-> 1/6 * 48 \r\n");
-	}
-	if ((pcm_rates & (1 << 1)) != 0) {
-		SeTextOut("Supported 11.025 kHZ, Mult/Div -> 1/4 * 44.1 \r\n");
-	}
-	if ((pcm_rates & (1 << 2)) != 0) {
-		SeTextOut("Suported 16.0 kHZ, Mult/Div -> 1/3 * 48 \r\n");
-	}
-	if ((pcm_rates & (1 << 3)) != 0) {
-		SeTextOut("Supported 22.05 kHZ, Mult/Div -> 1/2*44.1 \r\n");
-	}
-	if ((pcm_rates & (1 << 4)) != 0) {
-		SeTextOut("Supported 32.0 kHZ, Mult/Div -> 2/3*48 \r\n");
-	}
-	if ((pcm_rates & (1 << 5)) != 0) {
-		SeTextOut("Supported 44.1 kHZ, Mult/Div -> 0 \r\n");
-	}
-	if ((pcm_rates & (1 << 6)) != 0) {
-		SeTextOut("Supported 48.0 kHZ, Mult/Div -> 0 \r\n");
-	}
-	if ((pcm_rates & (1 << 7)) != 0) {
-		SeTextOut("Supported 88.2 kHZ, Mult/Div -> 2/1*44.1 \r\n");
-	}
-	if ((pcm_rates & (1 << 8)) != 0) {
-		SeTextOut("Supported 96.0 kHZ, Mult/Div -> 2/1*48 \r\n");
-	}
-	if ((pcm_rates & (1 << 9)) != 0) {
-		SeTextOut("Supported 176.4 kHZ, Mult/Div -> 4/1 * 44.1 \r\n");
-	}
-	if ((pcm_rates & (1 << 10)) != 0) {
-		SeTextOut("Supported 192.0 kHZ, Mult/Div -> 4/1 * 48 \r\n");
-	}
-	else if ((pcm_rates & (1 << 11)) != 0) {
-		SeTextOut("Supported 384 kHZ, Mult/Div -> 8/1 * 48 \r\n");
-	}
-
-	if ((pcm_rates & (1 << 16)) != 0) {
-		SeTextOut("8 bit audio formats are supported \r\n");
-	}
-	if ((pcm_rates & (1 << 17)) != 0) {
-		SeTextOut("16 bit audio formats are supported \r\n");
-	}
-	if ((pcm_rates & (1 << 18)) != 0) {
-		SeTextOut("20 bit audio formats are supported \r\n");
-	}
-	if ((pcm_rates & (1 << 19)) != 0) {
-		SeTextOut("24 bit audio formats are supported \r\n");
-	}
-	if ((pcm_rates & (1 << 20)) != 0) {
-		SeTextOut("32 bit audio formats are supported \r\n");
-	}
-#endif
-	return pcm_rates;
-}
-
-/*
-* hda_get_supported_stream_format -- returns the supported
-* stream format
-* @param codec -- codec id
-* @param nid -- node id
-*/
-uint32_t HDAGetSupportedStreamFormat(int codec, int nid) {
-	uint32_t format = 0;
-	format = HDACodecQuery(codec, nid, VERB_GET_PARAMETER | 0x0B);
-#ifdef _HDA_DEBUG_
-	if ((format & (1 << 0)) != 0) {
-		SeTextOut("PCM is supported \r\n");
-	}
-
-	if ((format & (1 << 1)) != 0) {
-		SeTextOut("Float32 audio is supported \r\n");
-	}
-
-	if ((format & (1 << 2)) != 0) {
-		SeTextOut("Dolby AC-3 audio is supported \r\n");
-	}
-#endif
-	return format;
-}
-
-/*
-* hda_enable_unsol -- enables unsolicited response for
-* nodes, unsolicited response are responses send by
-* widgets to controller and finally reach the
-* hda_interrupt_handler
-* @param codec -- codec id
-* @param nid -- node id
-*/
-void HDAEnableUnsol(int codec, int nid) {
-	/* enable unsol for this codec */
-	HDACodecQuery(codec, nid, 0x70800 | (1 << 7) | nid);
-}
-
-/*
-* hda_get_unsol_node -- returns the node id of
-* given unsolicited response
-* @return node_id
-*/
-int HDAGetUnsolNode(uint32_t resp) {
-	return (resp & 0xf);
-}
-
-
-/*
-* HDACodecEnumerateWidgets -- enumerate every widgets
-*/
-int HDACodecEnumerateWidgets(int codec) {
-
-	uint32_t param;
-	int num_fg, num_widgets;
-	int fg_start, widgets_start;
-	int i, j;
-
-
-	param = HDACodecQuery(codec, 0, VERB_GET_PARAMETER | PARAM_NODE_COUNT);
-
-	num_fg = param & 0x000000ff;
-	fg_start = (param >> 16) & 0xff;
-	param = 0;
-
-	SeTextOut("[driver]: hdaudio num function group -> %d, fg_start -> %d \r\n", num_fg, fg_start);
-
-	uint32_t vendor_id = HDACodecQuery(codec, 0, VERB_GET_PARAMETER | PARAM_VENDOR_ID);
-	uint32_t devid = vendor_id & 0xffff;
-	uint32_t vendid = vendor_id >> 16;
-
-	/*register function pointers */
-	if (devid == 0x7680 && vendid == 0x8384) {
-		/* Sigmatel Codec */
-		HDASetCodecInitFunc(SigmatelInit);
-		HDASetVolumeFunc(SigmatelSetVolume);
-		SeTextOut("[hda]: sigmatel codec registered \r\n");
-	}
-
-	SeTextOut("[driver]: hdaudio widget device id -> 0x%x, vendor id -> 0x%x \r\n", devid, vendid);
-
-	uint32_t rev_id = HDACodecQuery(codec, 0, VERB_GET_PARAMETER | PARAM_REV_ID);
-	SeTextOut("[driver]: widget version -> %d.%d, r0%d \r\n", rev_id >> 20, rev_id >> 16, rev_id >> 8);
-
-
-	for (i = 0; i < num_fg; i++) {
-
-		param = HDACodecQuery(codec, fg_start + i,
-			VERB_GET_PARAMETER | PARAM_NODE_COUNT);
-
-		num_widgets = param & 0xff;
-		widgets_start = (param >> 16) & 0xff;
-		SeTextOut("Widget start -> %d, num widgets -> %d \r\n", widgets_start, num_widgets);
-
-		param = HDACodecQuery(codec, fg_start + i, VERB_GET_PARAMETER | PARAM_FN_GROUP_TYPE);
-		param &= 0x000000ff;
-		if (param != FN_GROUP_AUDIO) {
-			SeTextOut("FG not audio group \r\n");
-			continue;
-		}
-
-		HDACodecQuery(codec, fg_start + i, 0x7FF00);
-		for (int i = 0; i < 100000; i++)
-			;
-		HDACodecQuery(codec, fg_start + i, 0x7FF00);
-		for (int i = 0; i < 100000; i++)
-			;
-
-		HDACodecQuery(codec, fg_start + i, VERB_SET_POWER_STATE | 0x00000);
-
-		uint32_t amp_param = 0;
-		amp_param = HDACodecQuery(codec, fg_start + i, VERB_GET_PARAMETER | 0x12000);
-		SeTextOut("Step Size -----> %d NumStep -> %d \r\n", ((amp_param >> 31) & 0xff), ((amp_param >> 8) & 0xff));
-
-
-		//HDAGetPCMRates (codec, fg_start + i);
-		//HDAGetSupportedStreamFormat(codec, fg_start + i);
-
-		for (int j = 0; j < num_widgets; j++) {
-			HDAWidgetInit(codec, widgets_start + j);
-		}
-	}
-
-
-	return 1; //_ihd_audio.output->nid ? 0 : -1;
-}
-
-/*
- * HDACodecInitOutputConv -- initialise output converter
- * @param codec -- codec id
- * @param nid -- node id
- * @param deinit -- if true, initialise or else stop the
- * converter
+ * Codec side of the HDA driver: a generic output path parser (no per codec
+ * tables). The audio function group's widgets form a graph through their
+ * connection lists; every analog output pin that the BIOS marked as
+ * connected (line out, speaker, headphone) is walked back to a DAC through
+ * mixers and selectors. Each widget on the way is powered (D0), routed
+ * (connection select / mixer input unmuted) and its amplifiers set to
+ * 0 dB; pins get output enable (+ headphone amp) and EAPD. All DACs listen
+ * to the one playback stream, so every output plays the same audio.
  */
-void HDACodecInitOutputConv(int codec, int nid, bool deinit) {
-	uint16_t format = 0;
-	if (!deinit) {
-		//codec_query(codec, nid, VERB_SET_EAPD_BTL |(1<<2) | (1<<1) | (1<<0));
-		HDACodecQuery(codec, nid, VERB_SET_POWER_STATE | 0x00000);
-		/* first output channel is 0x10 */
-		HDACodecQuery(codec, nid, VERB_SET_STREAM_CHANNEL | 0x10);
-		format = SR_48_KHZ | BITS_16 | 1;
-		HDACodecQuery(codec, nid, VERB_SET_CONV_CHANNEL_COUNT | 0);
-		HDACodecQuery(codec, nid, VERB_SET_AMP_GAIN_MUTE | 0xb000 | 127);
-		HDACodecQuery(codec, nid, VERB_SET_FORMAT | format);
+
+#include "ihda.h"
+#include "codec.h"
+#include <Drivers/uart.h>
+#include <aucon.h>
+#include <string.h>
+
+#define HDA_MAX_NODES	 128
+#define HDA_MAX_CONN	 32
+#define HDA_MAX_DEPTH	 6
+#define HDA_MAX_OUTPUTS	 4
+
+typedef struct _hda_node_ {
+	uint32_t caps;
+	uint32_t pincaps;
+	uint32_t config;
+	uint32_t outamp; /* output amplifier capabilities */
+	uint32_t inamp;
+	uint8_t type;
+	uint8_t nconn;
+	uint8_t conn[HDA_MAX_CONN];
+} HDANode;
+
+typedef struct _hda_path_ {
+	int len;
+	uint8_t nid[HDA_MAX_DEPTH + 1];	 /* nid[0] pin ... nid[len - 1] DAC */
+	uint8_t sel[HDA_MAX_DEPTH + 1];	 /* connection index towards nid[i + 1] */
+	uint8_t device;
+} HDAPath;
+
+static HDANode nodes[HDA_MAX_NODES];
+static HDAPath paths[HDA_MAX_OUTPUTS];
+static int num_paths;
+static int codec_cad;
+static int node_first, node_count;
+
+static uint32_t cmd(int nid, uint32_t verb) {
+	return HDACodecCommand(codec_cad, nid, verb);
+}
+
+static uint32_t param(int nid, int p) {
+	return cmd(nid, HDA_VERB_GET_PARAM | p);
+}
+
+static bool valid_nid(int nid) {
+	return nid >= node_first && nid < node_first + node_count && nid < HDA_MAX_NODES;
+}
+
+/* connection list, short (8 bit) or long (16 bit) entries, ranges
+ * expanded (spec 7.3.3.3) */
+static void read_connections(int nid, HDANode* n) {
+	uint32_t len = param(nid, HDA_PARAM_CONN_LEN);
+	bool longform = (len >> 7) & 1;
+	int count = len & 0x7F;
+	int per = longform ? 2 : 4;
+	int bits = longform ? 16 : 8;
+	uint32_t mask = longform ? 0x7FFF : 0x7F;
+	uint32_t range = longform ? 0x8000 : 0x80;
+	int prev = 0;
+	n->nconn = 0;
+	for (int i = 0; i < count; i += per) {
+		uint32_t r = cmd(nid, HDA_VERB_GET_CONN_LIST | i);
+		for (int k = 0; k < per && i + k < count; k++) {
+			uint32_t e = (r >> (k * bits)) & ((1u << bits) - 1);
+			int id = (int)(e & mask);
+			if ((e & range) && prev) {
+				for (int x = prev + 1; x <= id && n->nconn < HDA_MAX_CONN; x++)
+					n->conn[n->nconn++] = (uint8_t)x;
+			} else if (n->nconn < HDA_MAX_CONN) {
+				n->conn[n->nconn++] = (uint8_t)id;
+			}
+			prev = id;
+		}
 	}
-	else if (deinit){
-		HDACodecQuery(codec, nid, VERB_SET_POWER_STATE | 0x00000);
-		HDACodecQuery(codec, nid, VERB_SET_STREAM_CHANNEL | 0);
-		format = 0;
-		HDACodecQuery(codec, nid, VERB_SET_FORMAT | 0);
+}
+
+/* depth first from a pin to an analog DAC through mixers / selectors */
+static bool find_dac(int nid, int depth, HDAPath* p) {
+	HDANode* n = &nodes[nid];
+	p->nid[depth] = (uint8_t)nid;
+	if (n->type == HDA_WIDGET_DAC) {
+		if (n->caps & HDA_WCAP_DIGITAL)
+			return false;
+		p->len = depth + 1;
+		return true;
+	}
+	if (depth >= HDA_MAX_DEPTH)
+		return false;
+	if (depth > 0 && n->type != HDA_WIDGET_MIXER && n->type != HDA_WIDGET_SELECTOR)
+		return false;
+	for (int i = 0; i < n->nconn; i++) {
+		int c = n->conn[i];
+		if (!valid_nid(c))
+			continue;
+		bool seen = false;
+		for (int d = 0; d <= depth; d++)
+			if (p->nid[d] == c)
+				seen = true;
+		if (seen)
+			continue;
+		p->sel[depth] = (uint8_t)i;
+		if (find_dac(c, depth + 1, p))
+			return true;
+	}
+	return false;
+}
+
+static uint32_t out_amp_caps(HDANode* n) {
+	return n->outamp;
+}
+
+/* 0 dB is the "offset" step of the amplifier */
+static void set_out_amp(int nid, HDANode* n, uint32_t gain, bool mute) {
+	if (!(n->caps & HDA_WCAP_OUT_AMP))
+		return;
+	uint32_t steps = HDA_AMPCAP_STEPS(out_amp_caps(n));
+	if (gain > steps)
+		gain = steps;
+	cmd(nid,
+		HDA_VERB_SET_AMP_GAIN | HDA_AMP_SET_OUT | HDA_AMP_SET_LEFT | HDA_AMP_SET_RIGHT |
+			(mute ? HDA_AMP_MUTE : 0) | gain);
+}
+
+static void set_in_amp(int nid, HDANode* n, int index) {
+	if (!(n->caps & HDA_WCAP_IN_AMP))
+		return;
+	cmd(nid,
+		HDA_VERB_SET_AMP_GAIN | HDA_AMP_SET_IN | HDA_AMP_SET_LEFT | HDA_AMP_SET_RIGHT |
+			((uint32_t)index << 8) | HDA_AMPCAP_OFFSET(n->inamp));
+}
+
+static void setup_path(HDAPath* p) {
+	for (int i = 0; i < p->len; i++) {
+		int nid = p->nid[i];
+		HDANode* n = &nodes[nid];
+		cmd(nid, HDA_VERB_SET_POWER_STATE | 0); /* D0 */
+		if (i + 1 < p->len) {
+			if (n->type == HDA_WIDGET_MIXER)
+				set_in_amp(nid, n, p->sel[i]);
+			else if (n->nconn > 1)
+				cmd(nid, HDA_VERB_SET_CONN_SELECT | p->sel[i]);
+		}
+		set_out_amp(nid, n, HDA_AMPCAP_OFFSET(out_amp_caps(n)), false);
+	}
+
+	/* the pin: output (+ headphone amplifier), external amplifier on */
+	int pin = p->nid[0];
+	HDANode* pn = &nodes[pin];
+	uint32_t ctl = HDA_PINCTL_OUT;
+	if (p->device == HDA_DEV_HP_OUT && (pn->pincaps & HDA_PINCAP_HP))
+		ctl |= HDA_PINCTL_HP;
+	cmd(pin, HDA_VERB_SET_PIN_CTL | ctl);
+	if (pn->pincaps & HDA_PINCAP_EAPD)
+		cmd(pin, HDA_VERB_SET_EAPD_BTL | 0x02);
+
+	/* the DAC: playback stream, channel 0 (left/right pair), format */
+	int dac = p->nid[p->len - 1];
+	cmd(dac, HDA_VERB_SET_STREAM_CHAN | (HDA_STREAM_TAG << 4) | 0);
+	cmd(dac, HDA_VERB_SET_CONV_CHANS | 1);
+	cmd(dac, HDA_VERB_SET_FORMAT | HDA_FMT_48K_S16_STEREO);
+}
+
+static const char* dev_name(uint8_t d) {
+	switch (d) {
+	case HDA_DEV_LINE_OUT:
+		return "line out";
+	case HDA_DEV_SPEAKER:
+		return "speaker";
+	case HDA_DEV_HP_OUT:
+		return "headphone";
+	default:
+		return "output";
+	}
+}
+
+/* speakers first, then headphones, then line outs */
+static int pin_rank(uint8_t device) {
+	switch (device) {
+	case HDA_DEV_SPEAKER:
+		return 0;
+	case HDA_DEV_HP_OUT:
+		return 1;
+	case HDA_DEV_LINE_OUT:
+		return 2;
+	default:
+		return 3;
+	}
+}
+
+static void add_paths(bool any_pin) {
+	for (int rank = 0; rank < 4 && num_paths < HDA_MAX_OUTPUTS; rank++) {
+		for (int nid = node_first; nid < node_first + node_count && nid < HDA_MAX_NODES; nid++) {
+			HDANode* n = &nodes[nid];
+			if (num_paths >= HDA_MAX_OUTPUTS)
+				break;
+			if (n->type != HDA_WIDGET_PIN || !(n->pincaps & HDA_PINCAP_OUT) ||
+				(n->caps & HDA_WCAP_DIGITAL))
+				continue;
+			uint8_t device = (uint8_t)HDA_CFG_DEVICE(n->config);
+			if (!any_pin) {
+				if (HDA_CFG_CONNECTIVITY(n->config) == 1)
+					continue; /* nothing attached */
+				if (device > HDA_DEV_HP_OUT)
+					continue;
+			}
+			if (pin_rank(device) != rank)
+				continue;
+			HDAPath* p = &paths[num_paths];
+			memset(p, 0, sizeof(*p));
+			p->device = device;
+			if (!find_dac(nid, 0, p))
+				continue;
+			UARTDebugOut("[ihda]: %s pin %d -> DAC %d (%d widgets)\r\n",
+						 dev_name(device),
+						 nid,
+						 p->nid[p->len - 1],
+						 p->len);
+			num_paths++;
+		}
+	}
+}
+
+int HDACodecInitialise(int cad) {
+	codec_cad = cad;
+	num_paths = 0;
+	memset(nodes, 0, sizeof(nodes));
+
+	uint32_t vendor = param(0, HDA_PARAM_VENDOR_ID);
+	if (vendor == 0xFFFFFFFF) {
+		UARTDebugOut("[ihda]: codec %d does not answer\r\n", cad);
+		return 0;
+	}
+	uint32_t rc = param(0, HDA_PARAM_NODE_COUNT);
+	if (rc == 0xFFFFFFFF)
+		return 0;
+	int fg_first = (rc >> 16) & 0xFF, fg_count = rc & 0xFF;
+	int afg = -1;
+	for (int i = 0; i < fg_count; i++) {
+		if ((param(fg_first + i, HDA_PARAM_FG_TYPE) & 0xFF) == 1) {
+			afg = fg_first + i;
+			break;
+		}
+	}
+	AuTextOut("[ihda]: codec %d vendor %x, audio function group %d\r\n", cad, vendor, afg);
+	if (afg < 0)
+		return 0;
+
+	cmd(afg, HDA_VERB_SET_POWER_STATE | 0); /* D0 */
+	uint32_t afg_out = param(afg, HDA_PARAM_OUT_AMP_CAPS);
+	uint32_t afg_in = param(afg, HDA_PARAM_IN_AMP_CAPS);
+
+	uint32_t wc = param(afg, HDA_PARAM_NODE_COUNT);
+	if (wc == 0xFFFFFFFF)
+		return 0;
+	node_first = (wc >> 16) & 0xFF;
+	node_count = wc & 0xFF;
+	for (int nid = node_first; nid < node_first + node_count && nid < HDA_MAX_NODES; nid++) {
+		HDANode* n = &nodes[nid];
+		n->caps = param(nid, HDA_PARAM_WIDGET_CAPS);
+		n->type = (uint8_t)HDA_WCAP_TYPE(n->caps);
+		bool override = n->caps & HDA_WCAP_AMP_OVERRIDE;
+		n->outamp = override ? param(nid, HDA_PARAM_OUT_AMP_CAPS) : afg_out;
+		n->inamp = override ? param(nid, HDA_PARAM_IN_AMP_CAPS) : afg_in;
+		if (n->type == HDA_WIDGET_PIN) {
+			n->pincaps = param(nid, HDA_PARAM_PIN_CAPS);
+			n->config = cmd(nid, HDA_VERB_GET_CONFIG_DEF);
+		}
+		if (n->caps & HDA_WCAP_CONN_LIST)
+			read_connections(nid, n);
+	}
+
+	add_paths(false);
+	if (num_paths == 0)
+		add_paths(true); /* no pin marked connected: take any output pin */
+	for (int i = 0; i < num_paths; i++)
+		setup_path(&paths[i]);
+	return num_paths;
+}
+
+void HDACodecSetVolume(uint8_t percent) {
+	if (percent > 100)
+		percent = 100;
+	for (int i = 0; i < num_paths; i++) {
+		HDAPath* p = &paths[i];
+		int dac = p->nid[p->len - 1];
+		HDANode* n = &nodes[dac];
+		uint32_t steps = HDA_AMPCAP_STEPS(n->outamp);
+		set_out_amp(dac, n, steps * percent / 100, percent == 0);
 	}
 }

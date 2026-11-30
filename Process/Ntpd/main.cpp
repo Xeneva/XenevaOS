@@ -38,6 +38,7 @@
 #include <stdio.h>
 #include <sys/_keproc.h>
 #include <sys/_kefile.h>
+#include <sys/iocodes.h>
 #include <sys/socket.h>
 #include <sys/netdb.h>
 #include <arpa/inet.h>
@@ -85,7 +86,15 @@ typedef struct {
  * sooner but never busy-loop --axiss */
 #define NTP_SYNC_INTERVAL_SEC 1800
 #define NTP_RETRY_BACKOFF_SEC 30
+/* while the clock was never set (no RTC battery, network not up yet at
+ * boot) TLS refuses every connection: retry quickly, so the clock is
+ * right a few seconds after the network comes up */
+#define NTP_RETRY_UNSET_SEC 5
+#define NTP_CLOCK_MIN 1577836800 /* 2020-01-01, as the TLS port checks */
 
+/* tried in order until one answers */
+static const char* NTP_SERVERS[] = { "pool.ntp.org", "time.google.com", "time.cloudflare.com" };
+#define NTP_SERVER_COUNT (sizeof(NTP_SERVERS) / sizeof(NTP_SERVERS[0]))
 static const char* NTP_SERVER = "pool.ntp.org";
 
 static uint32_t swap32(uint32_t v) {
@@ -115,10 +124,10 @@ static void ntp_ts_to_timespec(uint32_t sec_be, uint32_t frac_be, timespec* ts) 
  * than trusting a single recvfrom() call right after sendto() --axiss
  * @return true if the walltime was actually updated, false otherwise
  */
-static bool ntp_sync_once() {
-	hostent* he = gethostbyname(NTP_SERVER);
+static bool ntp_sync_server(const char* server) {
+	hostent* he = gethostbyname(server);
 	if (!he || !he->h_addr_list[0]) {
-		_KePrint("ntpd: failed to resolve %s \n", NTP_SERVER);
+		_KePrint("ntpd: failed to resolve %s \n", server);
 		return false;
 	}
 
@@ -161,15 +170,40 @@ static bool ntp_sync_once() {
 	_KeCloseFile(sock);
 
 	if (!got_reply) {
-		_KePrint("ntpd: no valid reply from %s \n", NTP_SERVER);
+		_KePrint("ntpd: no valid reply from %s \n", server);
 		return false;
 	}
 
 	timespec ts;
 	ntp_ts_to_timespec(resp.transmit_ts_sec, resp.transmit_ts_frac, &ts);
 	_KeSetWalltime(ts.tv_sec, ts.tv_nsec);
-	_KePrint("ntpd: synced walltime to %d sec (unix) \n", (int)ts.tv_sec);
+	_KePrint("ntpd: synced walltime to %d sec (unix) from %s \n", (int)ts.tv_sec, server);
 	return true;
+}
+
+#define NTP_NET_POLL_SEC 5
+
+/* the first interface with an IPv4 address, 0 while none has one */
+static uint32_t net_address() {
+	static const char* const ifs[] = { "/dev/net/wlan0", "/dev/net/eth0", "/dev/net/virtio-net" };
+	for (unsigned i = 0; i < sizeof(ifs) / sizeof(ifs[0]); i++) {
+		int fd = _KeOpenFile((char*)ifs[i], FILE_OPEN_READ_ONLY);
+		if (fd < 0)
+			continue;
+		uint32_t a = 0;
+		int r = _KeFileIoControl(fd, NET_GET_IPV4_ADDRESS, &a);
+		_KeCloseFile(fd);
+		if (r == 0 && a)
+			return a;
+	}
+	return 0;
+}
+
+static bool ntp_sync_once() {
+	for (unsigned i = 0; i < NTP_SERVER_COUNT; i++)
+		if (ntp_sync_server(NTP_SERVERS[i]))
+			return true;
+	return false;
 }
 
 /*
@@ -183,13 +217,33 @@ int main(int argc, char* argv[]) {
 
 	_KePrint("ntpd: starting, target=%s \n", NTP_SERVER);
 
+	/* sync whenever an interface gets a (new) address -- a Wi-Fi join from
+	 * the Wi-Fi view long after boot -- and periodically after that; no
+	 * attempt (and no DNS waits) while no interface has an address */
+	uint32_t last_addr = 0;
+	int wait_s = 0;
+	bool said_waiting = false;
 	while (1) {
-		bool ok = ntp_sync_once();
-		if (ok) {
-			sleep(NTP_SYNC_INTERVAL_SEC);
-		} else {
-			sleep(NTP_RETRY_BACKOFF_SEC);
+		uint32_t a = net_address();
+		bool changed = a && a != last_addr;
+		last_addr = a;
+		if (!a) {
+			if (!said_waiting)
+				_KePrint("ntpd: waiting for a network address \n");
+			said_waiting = true;
+		} else if (changed || wait_s <= 0) {
+			said_waiting = false;
+			if (changed)
+				_KePrint("ntpd: network up (%u.%u.%u.%u), syncing \n", a & 0xFF, (a >> 8) & 0xFF, (a >> 16) & 0xFF,
+						 a >> 24);
+			bool ok = ntp_sync_once();
+			if (!ok)
+				_KePrint("ntpd: no server answered, retrying \n");
+			wait_s = ok ? NTP_SYNC_INTERVAL_SEC
+						: (time(NULL) < NTP_CLOCK_MIN ? NTP_RETRY_UNSET_SEC : NTP_RETRY_BACKOFF_SEC);
 		}
+		sleep(NTP_NET_POLL_SEC);
+		wait_s -= NTP_NET_POLL_SEC;
 	}
 
 	return 0;

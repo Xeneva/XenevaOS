@@ -41,43 +41,7 @@ typedef struct _list_ list_t;
 
 #ifdef ARCH_ARM64
 
-#define THREAD_STATE_READY			1
-#define THREAD_STATE_BLOCKED		3
-#define THREAD_STATE_SLEEP			4
-#define THREAD_STATE_KILLABLE		5
-#define THREAD_STATE_LEFT_IN_KERNEL 6
-#define THREAD_STATE_PENDING_SIGNAL 7
-#define THREAD_STATE_RUNNING		8
-
-//! Thread levels =========================================================
-//! THREAD_LEVEL_KERNEL -- This bit is set when the thread given is kernel mode
-//! THREAD_LEVEL_USER -- This bit is set when the thread given is user mode
-
-#define THREAD_LEVEL_KERNEL		 (1 << 0)
-#define THREAD_LEVEL_USER		 (1 << 1)
-#define THREAD_LEVEL_SUBTHREAD	 (1 << 2)
-#define THREAD_LEVEL_MAIN_THREAD (1 << 3)
-
-//#pragma pack(push,1)
-/* AuUserEntry structure */
-typedef struct _uentry_ {
-	uint64_t entrypoint;
-	uint64_t rsp;
-	uint64_t cs;
-	uint64_t ss;
-	int num_args;
-	uint64_t argvaddr;	 /* user-space VA of argv[] page (for crt0 via stack) */
-	uint64_t argvkernel; /* kernel-space VA of argv[] page (for EL1 writes) */
-	char** argvs;
-	uint64_t stackBase;
-	/* PROCESS_TYPE_LINUX aux vector. Zero on a PE process. */
-	uint64_t linux_phdr;
-	uint16_t linux_phent;
-	uint16_t linux_phnum;
-} AuUserEntry;
-//#pragma pack(pop)
-
-#define MAX_SIGNAL_ENTRY 10
+#include <Hal/sched_types.h>
 
 typedef struct _gp_context_ {
 	uint64_t x[31];
@@ -159,151 +123,44 @@ typedef struct _aa64_task_ {
 	uint64_t futex_uaddr;
 	uint32_t futex_bitset;
 	uint8_t futex_waiting;
+	/* Result to place in x0/x6 when a futex waiter is resumed.  This is
+	 * needed because AuScheduleThread resumes at EL0 and never returns to
+	 * the kernel wait path.  futex_active means the SVC frame has not been
+	 * stored yet; futex_frame_valid means it has and may be patched. */
+	int futex_result;
+	uint8_t futex_active;
+	uint8_t futex_frame_valid;
 	/** absolute wake-up time (system us) of a sleeping thread; see AuSleepThread */
 	uint64_t sleep_until_us;
 	uint8_t blocked_on_poll;
+	/* SMP: 1 while some core executes on this thread's context or kernel
+	 * stack. A core claims it when it picks the thread and the switch
+	 * path in aa64switch.s drops it only once that core is off the stack,
+	 * so no two cores ever run on the same stack. Keep these two at the
+	 * end: aa64switch.s hard codes the offsets of the fields above. */
+	volatile uint32_t on_cpu;
+	/* BKL depth the thread held when it was switched out (Sync/bkl.h) */
+	uint32_t bkl_depth;
+	/* exception frame of the syscall this thread is executing, see
+	 * AA64GetCurrentRegCtx. Per thread: syscalls run on several cores */
+	AA64Registers* syscall_regs;
+	/* a wakeup arrived while the thread was not blocked; its next pause
+	 * returns at once instead of losing it (AuThreadPark) */
+	volatile uint32_t wake_pending;
+	/* scheduler list the thread is linked on (sched.c SCHED_LIST_*),
+	 * 0 when on none; guards against unlinking it from the wrong list */
+	uint32_t sched_list;
+	/* core the thread is bound to, + 1; 0 = may run on any general core.
+	 * Bound threads are the only ones an isolated core runs */
+	uint32_t cpu_bind;
 } AA64Thread;
 
-//#pragma pack(pop)
-extern void AuSchedulerInitialize();
-extern uint64_t AuCreateKernelStack(uint64_t* pml);
-AU_EXTERN AU_EXPORT AA64Thread* AuCreateKthread(void (*entry)(uint64_t), uint64_t* pml, char* name);
-/**
- * @brief AuCreateSubKthread -- create sub kernel thread of parent
- * kthread
- * @param entry -- Pointer to entry point
- * @param pml -- Pointer to Page directory
- * @param name -- Name of the thread
- * @return Pointer to newly created thread
- */
-AU_EXTERN AU_EXPORT AA64Thread*
-AuCreateSubKthread(void (*entry)(uint64_t), uint64_t stack, uint64_t* pml, char* name);
 
-extern void AuScheduleThread(AA64Registers* regs);
-extern void AuScheduleNext();
-/* Park the caller for about ms and run another thread. Returns 0, or
- * -1 when the scheduler is not running yet. */
-extern int AuSchedYieldMs(uint64_t ms);
-extern void AuSchedulerStart();
-extern AA64Thread* AuGetIdleThread();
-extern AA64Thread* AuGetCurrentThread();
-
-/**
- * @brief AuBlockThread -- blocks a running thread
- * @param thread -- Pointer to AA64 Thread
- */
-AU_EXTERN AU_EXPORT void AuBlockThread(AA64Thread* thread);
-
-/**
-* @brief AuUnblockThread -- unblocks a thread and insert it to
-* ready list
-* @param t -- pointer to thread
-*/
-AU_EXTERN AU_EXPORT void AuUnblockThread(AA64Thread* thread);
-
-/**
- * @brief AuThreadWakePoller -- wake up a thread that was left
- * in sleep/block while polling
- * @param t -- Pointer to thread
- */
-AU_EXTERN AU_EXPORT void AuThreadWakePoller(AA64Thread* t);
-/**
- * @brief AuForceScheduler -- force the scheduler
- * to switch next thread
- */
-AU_EXTERN AU_EXPORT void AuForceScheduler();
-
-/**
- * @brief AuSleepThread -- block a running thread
- * and put it into sleep list
- * @param thread -- Pointer to AA64 Thread
- */
-AU_EXTERN AU_EXPORT void AuSleepThread(AA64Thread* thread, uint64_t ms);
-
-/**
- * @brief AuThreadFindByID -- finds a thread by its id from
- * ready queue
- * @param id -- id of the thread
- */
-AU_EXTERN AU_EXPORT AA64Thread* AuThreadFindByID(uint64_t id);
-
-/**
- * @brief AuThreadFindByIDBlockList -- finds a thread by its id from
- * the block queue
- * @param id -- id of the thread
- */
-AU_EXTERN AU_EXPORT AA64Thread* AuThreadFindByIDBlockList(uint64_t id);
-
-/**
- * @brief AuThreadFindByIDSleepList -- finds a thread by its id from
- * the sleep queue
- * @param id -- thread id
- */
-AU_EXTERN AU_EXPORT AA64Thread* AuThreadFindByIDSleepList(uint64_t id);
-/**
- * @brief AuThreadMoveToTrash -- move given thread to
- * trash
- * @param t -- Thread to move to trash
- */
-AU_EXTERN AU_EXPORT void AuThreadMoveToTrash(AA64Thread* t);
-
-/**
- * @brief AuThreadCleanTrash -- clean a thread from
- * trash list
- */
-extern void AuThreadCleanTrash(AA64Thread* t);
-
-/**
- * @brief AuGetSystemTimerTick -- return the current system
- * timer tick
- */
-extern uint64_t AuGetSystemTimerTick();
-
-/**
- * @brief AuHandleSleepThreads -- handle sleep thread, 
- * rearrange all sleep threads
- */
-extern void AuHandleSleepThreads();
-
-/**
- * @brief AuThreadMakeReady -- make a thread forcefully
- * ready for next
- * @param thread -- pointer to thread struct
- */
-extern void AuThreadMakeReady(AA64Thread* thread);
-
-/* Scheduler list lock (mask + spinlock, DAIF save/restore). Tick path
- * runs masked already; thread context must use these (or the locking
- * AuThread* wrappers) around list access. */
-extern uint64_t AuSchedLock(void);
-extern void AuSchedUnlock(uint64_t saved_daif);
-extern bool AuSchedValidateLists(void);
-
-/* EDF real-time class, see Hal/sched_edf.c. All no-ops / NULL-safe when
- * the thread is not EDF-enabled; best-effort threads are unaffected. */
-extern bool AuEDFSetParams(AA64Thread* thread, uint64_t period_us, uint64_t wcet_us);
-extern void AuEDFRemove(AA64Thread* thread);
-extern void AuEDFWaitPeriod(AA64Thread* thread);
-extern void AuEDFHandleReleases(uint64_t now_us);
-extern AA64Thread* AuEDFPickNext(void);
-extern uint64_t AuEDFGetMisses(AA64Thread* thread);
-extern void AuEDFSelfTestStart(void);
-extern void AuSoakStart(void);
-
-/**
- * @brief AuThreadWaitForTermination -- wait for desired thread
- * termination
- * @param thread_id -- desired thread id
- */
-extern int AuThreadWaitForTermination(int thread_id);
-/**
- * @brief AuThreadAwakeWaiters -- unblock all awaiting
- * threads for the current thread
- * @praram thread -- current thread which waitlist
- * needs to be freed
- */
-extern void AuThreadAwakeWaiters(AA64Thread* thread);
-
+/* the architecture neutral names the shared kernel code uses */
+typedef AA64Thread AuThread;
+#define __SCHED_ARCH_THREAD_DEFINED__
 #endif
+
+#include <Hal/sched_common.h>
 
 #endif

@@ -11,9 +11,12 @@
 # Like doom.exe, the built binary is a local artifact: *.exe is git-ignored
 # and Scripts/Linux/build_and_run_qemu.sh packs/excludes it via --no-netsurf.
 
+# target architecture: ARCH=arm64 (default) or ARCH=x86_64, see Libs/arch.mk
+include ../../Libs/arch.mk
+
 TOOLCHAIN ?= llvm
 
-TARGET = netsurf.exe
+TARGET = $(XE_BINDIR)netsurf.exe
 CROSS_COMPILE ?= aarch64-linux-gnu-
 
 INCLUDES = -I. -I../../Libs/XEClib/includes -I../../Libs/XEClib/includes/c++ -I../../BaseHdr -I../../Libs/Chitralekha -I../../Ports/freetype2/include \
@@ -25,20 +28,20 @@ CPP_SRCS = main.cpp
 C_SRCS = css.c dom.c layout.c js.c pngdec.c svgdec.c miniz/miniz_tinfl.c
 S_SRCS =
 
-OBJDIR = obj
+OBJDIR = obj$(XE_OBJSUFFIX)
 CPP_OBJS = $(patsubst %.cpp,$(OBJDIR)/%.o,$(CPP_SRCS))
 C_OBJS = $(patsubst %.c,$(OBJDIR)/%.o,$(C_SRCS))
 S_OBJS = $(patsubst %.s,$(OBJDIR)/%.o,$(S_SRCS))
 CRT_OBJ = $(OBJDIR)/crt0_arm64.o
-OBJS = $(CPP_OBJS) $(C_OBJS) $(S_OBJS) $(CRT_OBJ)
+OBJS = $(CPP_OBJS) $(C_OBJS) $(S_OBJS) $(call XE_ARM_ONLY,$(CRT_OBJ))
 
-COMMON_DEFS = -DARCH_ARM64 -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS -D__bool_true_false_are_defined
+COMMON_DEFS = $(XE_ARCH_DEFINES) -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS -D__bool_true_false_are_defined
 
 ifeq ($(TOOLCHAIN), llvm)
     CXX = clang++
     CC  = clang
     LD  = clang++
-    LLVM_TARGET = -target aarch64-unknown-windows
+    LLVM_TARGET = $(XE_LLVM_TARGET)
     CXXFLAGS = -Wall -Wextra -D_FORTIFY=0 -ffreestanding -fno-stack-protector -fno-stack-check -fno-strict-aliasing \
                -O2 -fno-exceptions -fno-rtti $(LLVM_TARGET) \
                $(COMMON_DEFS) \
@@ -53,17 +56,17 @@ ifeq ($(TOOLCHAIN), llvm)
     LDFLAGS = $(LLVM_TARGET) -fuse-ld=lld -nostdlib -Wl,-entry:_aumain -Wl,-base:0x600000000 -Wl,-subsystem:native -Wl,-filealign:0x1000
 endif
 
-CSSLIB = ../../Ports/CssLibs/libcssport.a
-QJSLIB = ../../Ports/quickjs/libquickjs.a
-MBEDLIB = ../../Ports/mbedtls/libmbedtls.a
-ZLIB = ../../Ports/zlib/libz.a
-BROTLILIB = ../../Ports/brotli/libbrotlidec.a
-CRTLIB = ../../Ports/compiler-rt/libclang_rt.builtins-aarch64.a
+CSSLIB = ../../Ports/CssLibs/$(XE_LIBDIR)libcssport.a
+QJSLIB = ../../Ports/quickjs/$(XE_LIBDIR)libquickjs.a
+MBEDLIB = ../../Ports/mbedtls/$(XE_LIBDIR)libmbedtls.a
+ZLIB = ../../Ports/zlib/$(XE_LIBDIR)libz.a
+BROTLILIB = ../../Ports/brotli/$(XE_LIBDIR)libbrotlidec.a
+CRTLIB = ../../Ports/compiler-rt/$(XE_LIBDIR)libclang_rt.builtins-aarch64.a
 
 # Sources under Ports/. A newer file rebuilds that archive from this makefile.
-CSS_INPUTS := $(shell find ../../Ports/CssLibs \( -name '*.c' -o -name '*.h' -o -name 'Makefile' \) ! -path '*/obj/*')
-QJS_INPUTS := $(shell find ../../Ports/quickjs \( -name '*.c' -o -name '*.h' -o -name 'Makefile' \) ! -path '*/obj/*')
-MBED_INPUTS := $(shell find ../../Ports/mbedtls \( -name '*.c' -o -name '*.cpp' -o -name '*.h' -o -name '*.pem' -o -name 'Makefile' \) ! -path '*/obj/*')
+CSS_INPUTS := $(shell find ../../Ports/CssLibs \( -name '*.c' -o -name '*.h' -o -name 'Makefile' \) ! -path '*/obj*/*')
+QJS_INPUTS := $(shell find ../../Ports/quickjs \( -name '*.c' -o -name '*.h' -o -name 'Makefile' \) ! -path '*/obj*/*')
+MBED_INPUTS := $(shell find ../../Ports/mbedtls \( -name '*.c' -o -name '*.cpp' -o -name '*.h' -o -name '*.pem' -o -name 'Makefile' \) ! -path '*/obj*/*')
 
 .PHONY: all clean llvm
 
@@ -106,8 +109,8 @@ $(CRT_OBJ): ../../Process/Init/crt0arm64.s
 
 $(TARGET): $(OBJS) $(CSSLIB) $(QJSLIB) $(MBEDLIB) $(ZLIB) $(BROTLILIB) $(CRTLIB)
 	@echo "Linking $@ (LLVM)..."
-	$(LD) $(LDFLAGS) $(OBJS) $(CSSLIB) $(QJSLIB) ../../Libs/Chitralekha/libChitralekha.a \
-		$(MBEDLIB) $(ZLIB) $(BROTLILIB) ../../Libs/XEClib/libXEClib.a $(CRTLIB) -o $@
+	$(LD) $(LDFLAGS) $(OBJS) $(CSSLIB) $(QJSLIB) ../../Libs/Chitralekha/$(XE_LIBDIR)libChitralekha.a \
+		$(MBEDLIB) $(ZLIB) $(BROTLILIB) ../../Libs/XEClib/$(XE_LIBDIR)libXEClib.a $(CRTLIB) -o $@
 
 clean:
 	rm -rf $(OBJDIR) $(TARGET)

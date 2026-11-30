@@ -50,11 +50,7 @@ void ChListViewMouseEvent(ChWidget* widget, ChWindow* win, int x, int y, int but
 			if (lv->scrollpane->wid.ChPaintHandler)
 				lv->scrollpane->wid.ChPaintHandler((ChWidget*)lv->scrollpane, win);
 			_view_update = true;
-#ifdef ARCH_X64
-			_KeProcessSleep(100);
-#elif ARCH_ARM64
 			_KeProcessSleep(1);
-#endif
 		}
 	}
 
@@ -67,11 +63,7 @@ void ChListViewMouseEvent(ChWidget* widget, ChWindow* win, int x, int y, int but
 			if (lv->scrollpane->wid.ChPaintHandler)
 				lv->scrollpane->wid.ChPaintHandler((ChWidget*)lv->scrollpane, win);
 			_view_update = true;
-#ifdef ARCH_X64
-			_KeProcessSleep(100);
-#elif ARCH_ARM64
 			_KeProcessSleep(1);
-#endif
 		}
 	}
 
@@ -288,9 +280,6 @@ void ChListViewRepaint(ChWindow* win, ChListView* lv) {
 				   lv->scrollpane->vScrollBar.bar_h,
 				   0,
 				   1);
-#ifdef ARCH_X64
-	_KeProcessSleep(30);
-#endif
 	ChWindowUpdate(win,
 				   lv->scrollpane->hScrollBar.bar_x,
 				   lv->scrollpane->hScrollBar.bar_y,
@@ -298,9 +287,6 @@ void ChListViewRepaint(ChWindow* win, ChListView* lv) {
 				   lv->scrollpane->hScrollBar.bar_h,
 				   0,
 				   1);
-#ifdef ARCH_X64
-	_KeProcessSleep(30);
-#endif
 	if (lv->wid.ChPaintHandler)
 		lv->wid.ChPaintHandler((ChWidget*)lv, win);
 	ChWindowUpdate(win, lv->wid.x, lv->wid.y, lv->wid.w, lv->wid.h, 0, 1);

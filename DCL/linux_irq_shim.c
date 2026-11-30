@@ -63,7 +63,7 @@
 #include <string.h>
 
 #include <Mm/pmmngr.h>		/* P2V */
-#include <Hal/AA64/gic.h>	/* GICRegisterSPIHandler + read-back */
+#include <Hal/irqctl.h>	/* GICRegisterSPIHandler + read-back */
 #include <Drivers/uart.h>	/* UARTDebugOut */
 /* No <process.h>: it includes Xeneva's <list.h>, whose
  * list_add(list_t*, void*) cannot share a translation unit with mainline's
@@ -326,7 +326,7 @@ static struct signal_struct dcl_signal;
 static struct task_struct dcl_task = { "kernel", 0, &dcl_signal };
 
 /*
- * The native half is another translation unit: <Hal/AA64/sched.h> carries
+ * The native half is another translation unit: <Hal/sched.h> carries
  * Xeneva's <list.h>, whose list_add(list_t*, void*) cannot share a TU with
  * mainline's static inline list_add (see the landmine note there), and this
  * file needs mainline's for its wait queues. DCL/current_ident.c keeps the

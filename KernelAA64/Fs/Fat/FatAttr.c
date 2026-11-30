@@ -33,7 +33,7 @@
 #include <Mm/pmmngr.h>
 #include <Mm/vmmngr.h>
 #include <stdint.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 #include <string.h>
 #include <Drivers/uart.h>
 

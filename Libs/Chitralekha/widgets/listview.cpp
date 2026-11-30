@@ -30,7 +30,7 @@
 **/
 
 #include "listview.h"
-#include <arm_neon.h>
+#include <xe_neon.h>
 #include <sys/_keproc.h>
 
 #define LV_COLOR_BG				0xFF1E1E1E

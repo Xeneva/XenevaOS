@@ -179,8 +179,53 @@ AU_EXTERN AU_EXPORT void aa64_data_cache_clean_range(void* addr, size_t size);
 AU_EXTERN AU_EXPORT void aa64_dc_cvac_range(void* addr, size_t sz);
 AU_EXTERN AU_EXPORT void aa64_dc_ivac_range(void* addr, size_t sz);
 extern void aa64_clean_invalidate_dcache();
+
+/*
+ * AA64DCacheCleanPoU -- clean a kernel VA range to the point of
+ * unification, so instruction fetch can see freshly written code
+ * (any alias works, the A53/A72 data caches are PIPT)
+ */
+AU_EXTERN AU_EXPORT void AA64DCacheCleanPoU(void* addr, size_t size);
+
+/*
+ * AA64ICacheInvalidateAll -- invalidate every core's instruction cache;
+ * call after AA64DCacheCleanPoU over all newly written code
+ */
+AU_EXTERN AU_EXPORT void AA64ICacheInvalidateAll();
+
+/*
+ * AA64SyncICacheRange -- AA64DCacheCleanPoU + AA64ICacheInvalidateAll
+ */
+AU_EXTERN AU_EXPORT void AA64SyncICacheRange(void* addr, size_t size);
 extern int gic_cpu_init();
 extern uint32_t gic_read_intid();
 extern void gic_icc_eoi(uint32_t intid);
 AU_EXTERN AU_EXPORT void _wfi();
+/*
+ * Architecture neutral inline helpers for the shared kernel code
+ * (x86_64: Hal/x86_64/x86_64_lowlevel.h)
+ */
+static inline void au_cpu_relax(void) {
+	__asm__ volatile("yield" ::: "memory");
+}
+static inline void au_smp_mb(void) {
+	__asm__ volatile("dmb ish" ::: "memory");
+}
+static inline uint64_t au_read_counter(void) {
+	uint64_t v;
+	__asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
+	return v;
+}
+static inline uint64_t au_counter_freq(void) {
+	uint64_t f;
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+	return f;
+}
+static inline void au_wait_event(void) {
+	__asm__ volatile("wfi");
+}
+static inline void au_send_event(void) {
+	__asm__ volatile("sev");
+}
+
 #endif

@@ -18,6 +18,25 @@ set -e
 #                           (KernelAA64/Hal/sched_soak.c) started at boot.
 #   --debug-alloc           Build the kernel with allocator debug detectors
 #                           (redzones, poisoning, caller tracking, leak dump).
+#   --weight-cache-mb=N     Kernel profile. 0 (default) builds the general
+#                           purpose kernel. N > 0 builds the LLM kernel, which
+#                           reserves N MiB at boot for the bounded model weight
+#                           cache (KernelAA64/Mm/weight_cache.c). Also read
+#                           from $WEIGHT_CACHE_MB. --skip-build ignores it and
+#                           boots whichever kernel is already on disk.
+#                           $WEIGHT_CACHE_FRAME_KB sets the chunk size (256).
+#   --fake-model-mb=N       Attach an emulated NVMe disk holding an N MiB
+#                           generated test model (Tools/wstore/mkwstore). An
+#                           LLM kernel streams it through the NVMe driver, the
+#                           loader thread (LZ4) and the weight cache at boot
+#                           and compares every byte. Use with --weight-cache-mb.
+#   --weight-store=IMG      Attach IMG, a mkwstore image of a real model, as
+#                           the NVMe weight store instead.
+#   --model=FILE.gguf       Convert a GGUF model (llama architecture; F32, F16,
+#                           Q4_0, Q8_0) into a weight store and attach it. The
+#                           LLM kernel exposes it as /dev/wstore0; run
+#                           llmchat.exe in the terminal to talk to it, or
+#                           --term llmchat -i PROMPT for a one-shot answer.
 #   --direct-scanout        Rebuild userspace with the compositor drawing into
 #                           the GOP framebuffer when its pitch permits it.
 #   --unikernel             One-process XR shell: DeodhaiXR links XELnch and
@@ -64,6 +83,11 @@ set -e
 #                           and clip_bridge.py has nothing to talk to. The
 #                           clipboard port is on by default.
 #   --clipboard             Force the clipboard port back on.
+#   --usb-camera[=VID:PID]  Pass a USB camera of the host through to the
+#                           guest's xHCI (QEMU usb-host, default 0408:5365);
+#                           uvc.dll publishes it as /dev/video0. The host
+#                           user needs write access to its /dev/bus/usb
+#                           node. Try it: --term -- camera.exe --test 30
 #   --no-doom               Drop the Doom addon (doom.exe + doom2.wad) from
 #                           the image.
 #   --no-netsurf            (Deprecated) Drop NetSurf browser from the image.
@@ -89,6 +113,9 @@ set -e
 #                           written to /data survive across runs.
 #   --no-data-disk          Don't attach the persistent data disk.
 #   --force-data-disk       Recreate data.img, wiping persisted files.
+#   --resolution=WxH        Boot at this size without the menu (headless runs
+#                           otherwise get the firmware's first mode, 640x480).
+#                           Must be a mode edk2 offers: 800x600, 1024x768.
 #   --headless              Run QEMU with -display none, bounded by a timeout,
 #                           instead of opening a GTK window. Ordinary builds
 #                           stop at the interactive resolution menu; bleed
@@ -133,6 +160,13 @@ HEADLESS=0
 BLEED=0
 DEBUG_ALLOC=0
 SOAK=0
+# --weight-cache-mb=N: 0 = general purpose kernel, N > 0 = LLM kernel
+WEIGHT_CACHE_MB="${WEIGHT_CACHE_MB:-0}"
+WEIGHT_CACHE_FRAME_KB="${WEIGHT_CACHE_FRAME_KB:-256}"
+# --fake-model-mb=N / --weight-store=IMG: NVMe weight store for the LLM kernel
+FAKE_MODEL_MB="${FAKE_MODEL_MB:-0}"
+WEIGHT_STORE=""
+MODEL_GGUF=""
 DIRECT_SCANOUT=0
 UNIKERNEL=0
 STATIC_COMPONENTS=${STATIC_COMPONENTS:-0}   # --static-components: virtio drivers linked into the kernel
@@ -152,6 +186,8 @@ XR_VNC=1
 XR_TELNET=0
 TERM_MODE=0
 TERM_CMD=""
+# --isolate-cpus=LIST: cores reserved for bound threads (written to /cores.cnf)
+ISOLATE_CPUS=""
 TEST_MUSL=0
 INITRD_SIZE_MB=""
 ISO=0
@@ -178,6 +214,8 @@ VIRTIO_SERIAL_PORT="${VIRTIO_SERIAL_PORT:-43211}"
 # endpoint can be dropped while the controller stays for virtio_console to
 # probe -- --no-virtio-serial still takes both.
 CLIPBOARD=1
+# --usb-camera: host camera passed through to the xHCI, VID:PID
+USB_CAMERA=""
 DATA_SIZE_MB=256
 NO_DATA_DISK=0
 FORCE_DATA_DISK=0
@@ -290,8 +328,9 @@ run_build_tui() {
     [ "$NO_BOOT_MENU" -eq 1 ] && bootmenu_on=0
     [ "$NO_DATA_DISK" -eq 1 ] && datadisk_on=0
     local memory_choice="default"
+    local wcache_choice="$WEIGHT_CACHE_MB"
 
-    local items=(toolchain profile runmode userapps scanout unikernel soak debugalloc network audio bootmenu doom netsurf datadisk memory launch quit)
+    local items=(toolchain profile runmode userapps scanout unikernel soak debugalloc network audio bootmenu doom netsurf datadisk memory wcache launch quit)
     local selected=0
     local tui_done=0
 
@@ -323,6 +362,24 @@ run_build_tui() {
         esac
     }
 
+    tui_cycle_wcache() {
+        case "$wcache_choice" in
+            0) wcache_choice=64 ;;
+            64) wcache_choice=128 ;;
+            128) wcache_choice=256 ;;
+            256) wcache_choice=512 ;;
+            *) wcache_choice=0 ;;
+        esac
+    }
+
+    tui_wcache_label() {
+        if [ "$wcache_choice" = 0 ]; then
+            printf 'off (general purpose)'
+        else
+            printf '%s MiB (LLM kernel)' "$wcache_choice"
+        fi
+    }
+
     tui_reset_defaults() {
         toolchain_choice="llvm"
         profile_choice="normal"
@@ -339,6 +396,7 @@ run_build_tui() {
         NO_DOOM=0
         NO_NETSURF=0
         memory_choice="default"
+        wcache_choice=0
     }
 
     tui_restore() {
@@ -365,6 +423,7 @@ run_build_tui() {
         UNIKERNEL="$unikernel_choice"
         SOAK="$soak_choice"
         DEBUG_ALLOC="$debugalloc_choice"
+        WEIGHT_CACHE_MB="$wcache_choice"
         NO_NETWORK=$((1 - network_on))
         NO_AUDIO=$((1 - audio_on))
         NO_BOOT_MENU=$((1 - bootmenu_on))
@@ -399,6 +458,7 @@ run_build_tui() {
             datadisk) datadisk_on=$((1 - datadisk_on)) ;;
             bootmenu) bootmenu_on=$((1 - bootmenu_on)) ;;
             memory) tui_cycle_memory ;;
+            wcache) tui_cycle_wcache ;;
             launch) tui_apply_and_launch ;;
             quit)
                 tui_restore
@@ -445,8 +505,9 @@ run_build_tui() {
         tui_row 12 "NetSurf browser" "$(tui_on_off $((1 - NO_NETSURF)))"
         tui_row 13 "Data disk (/data)" "$(tui_on_off "$datadisk_on")"
         tui_row 14 "Guest memory" "$memory_choice"
-        tui_row 15 "Launch" "build + run"
-        tui_row 16 "Quit" ""
+        tui_row 15 "Weight cache" "$(tui_wcache_label)"
+        tui_row 16 "Launch" "build + run"
+        tui_row 17 "Quit" ""
         printf '\033[1;36m└%s┘\033[0m\n' "$(printf '%*s' "$w" | tr ' ' '─')"
         printf '\n  \033[2mIncompatible combos fail after launch with the usual errors.\033[0m\n'
         printf '  \033[1;33m↑↓\033[0m select  \033[1;33m⏎\033[0m change  \033[1;33mD\033[0m defaults  \033[1;33mQ\033[0m quit\n'
@@ -492,6 +553,11 @@ while [ $# -gt 0 ]; do
 		--bleed) BLEED=1 ;;
 		--debug-alloc) DEBUG_ALLOC=1 ;;
 		--soak) SOAK=1 ;;
+		--weight-cache-mb=*) WEIGHT_CACHE_MB="${1#*=}" ;;
+		--weight-cache-mb) shift; WEIGHT_CACHE_MB="${1:-}" ;;
+		--fake-model-mb=*) FAKE_MODEL_MB="${1#*=}" ;;
+		--weight-store=*) WEIGHT_STORE="$(abs_path "${1#*=}")" ;;
+		--model=*) MODEL_GGUF="$(abs_path "${1#*=}")" ;;
 		--direct-scanout) DIRECT_SCANOUT=1 ;;
 		--unikernel) UNIKERNEL=1 ;;
 		--static-components) STATIC_COMPONENTS=1 ;;
@@ -515,6 +581,8 @@ while [ $# -gt 0 ]; do
         --force-legacy-build) FORCE_LEGACY_BUILD=1 ;;
         --install-deps) INSTALL_DEPS=1 ;;
         --headless) HEADLESS=1 ;;
+        --resolution=*) BOOT_RESOLUTION="${1#--resolution=}" ;;
+        --isolate-cpus=*) ISOLATE_CPUS="${1#*=}" ;;
         --term)
             TERM_MODE=1
             shift
@@ -572,6 +640,8 @@ while [ $# -gt 0 ]; do
         --no-virtio-serial) VIRTIO_SERIAL=0 ;;
         --virtio-serial-port=*) VIRTIO_SERIAL_PORT="${1#--virtio-serial-port=}" ;;
         --clipboard) CLIPBOARD=1 ;;
+        --usb-camera) USB_CAMERA="0408:5365" ;;
+        --usb-camera=*) USB_CAMERA="${1#--usb-camera=}" ;;
         --no-clipboard) CLIPBOARD=0 ;;
         --data-size-mb=*) DATA_SIZE_MB="${1#--data-size-mb=}" ;;
         --no-data-disk) NO_DATA_DISK=1 ;;
@@ -894,6 +964,57 @@ if [ "$DATA_SIZE_MB" -lt 64 ]; then
     exit 1
 fi
 
+case "$WEIGHT_CACHE_MB" in
+    ''|*[!0-9]*)
+        printf "${STY_RED}[$0]: --weight-cache-mb must be a whole number of MiB (0 = general purpose kernel).${STY_RST}\n"
+        exit 1
+    ;;
+esac
+# strip leading zeros: the kernel gets it as a C literal, where 012 is octal
+WEIGHT_CACHE_MB=$((10#$WEIGHT_CACHE_MB))
+case "$FAKE_MODEL_MB" in
+    ''|*[!0-9]*)
+        printf "${STY_RED}[$0]: --fake-model-mb must be a whole number of MiB.${STY_RST}\n"
+        exit 1
+    ;;
+esac
+FAKE_MODEL_MB=$((10#$FAKE_MODEL_MB))
+case "$WEIGHT_CACHE_FRAME_KB" in
+    4|8|16|32|64|128|256|512|1024|2048|4096) ;;
+    *)
+        printf "${STY_RED}[$0]: WEIGHT_CACHE_FRAME_KB must be a power of two from 4 to 4096.${STY_RST}\n"
+        exit 1
+    ;;
+esac
+store_sources=0
+[ "$FAKE_MODEL_MB" -gt 0 ] && store_sources=$((store_sources + 1))
+[ -n "$WEIGHT_STORE" ] && store_sources=$((store_sources + 1))
+[ -n "$MODEL_GGUF" ] && store_sources=$((store_sources + 1))
+if [ "$store_sources" -gt 1 ]; then
+    printf "${STY_RED}[$0]: --fake-model-mb, --weight-store and --model all attach the weight store; pick one.${STY_RST}\n"
+    exit 1
+fi
+if [ -n "$MODEL_GGUF" ]; then
+    if [ ! -f "$MODEL_GGUF" ] || [ "$(head -c 4 "$MODEL_GGUF")" != "GGUF" ]; then
+        printf "${STY_RED}[$0]: --model: $MODEL_GGUF is not a GGUF file.${STY_RST}\n"
+        exit 1
+    fi
+fi
+if [ -n "$WEIGHT_STORE" ] && [ ! -f "$WEIGHT_STORE" ]; then
+    printf "${STY_RED}[$0]: --weight-store: $WEIGHT_STORE not found.${STY_RST}\n"
+    exit 1
+fi
+if [ "$store_sources" -gt 0 ] && [ "$WEIGHT_CACHE_MB" -eq 0 ] && [ "$SKIP_BUILD" -eq 0 ]; then
+    printf "${STY_YELLOW}[$0]: a weight store is attached but the kernel is general purpose; add --weight-cache-mb=N to use it.${STY_RST}\n"
+fi
+if [ "$SKIP_BUILD" -eq 1 ]; then
+    echo "[+] Kernel profile: unchanged (--skip-build boots the kernel on disk)"
+elif [ "$WEIGHT_CACHE_MB" -gt 0 ]; then
+    echo "[+] Kernel profile: LLM (weight cache ${WEIGHT_CACHE_MB} MiB)"
+else
+    echo "[+] Kernel profile: general purpose (no weight cache)"
+fi
+
 cd "$REPO_ROOT"
 
 if [ "$INSTALL_DEPS" -eq 1 ]; then
@@ -990,7 +1111,7 @@ fi
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
     echo "[+] Building bootloader + kernel (+ apps if requested) with $TOOLCHAIN..."
-	export STATIC_COMPONENTS BUILD_USER_APPS USER_APPS BLEED SOAK DEBUG_ALLOC DIRECT_SCANOUT UNIKERNEL OPENXR NO_NETWORK NO_AUDIO NO_DOOM NO_NETSURF
+	export STATIC_COMPONENTS BUILD_USER_APPS USER_APPS BLEED SOAK DEBUG_ALLOC WEIGHT_CACHE_MB WEIGHT_CACHE_FRAME_KB DIRECT_SCANOUT UNIKERNEL OPENXR NO_NETWORK NO_AUDIO NO_DOOM NO_NETSURF
     pushd "$SCRIPT_DIR" >/dev/null
     if [ "$TOOLCHAIN" == llvm ]; then
         source ./lib/llvm.sh
@@ -1034,6 +1155,40 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
         echo "[+] virtblk.dll deployed."
     else
         echo "[+] clang++ not found; skipping virtblk.dll (data disk will attach but stay unmounted)."
+    fi
+
+    # NVMe host driver (nvme.dll, PCI class 01/08 in audrv.cnf). clang-only
+    # like virtblk; the LLM weight store lives on an NVMe namespace.
+    if command -v clang++ >/dev/null 2>&1; then
+        echo "[+] Building NVMe driver..."
+        ( cd "$REPO_ROOT/Drivers/NVMe" && make clean && make )
+        cp -f "$REPO_ROOT/Drivers/NVMe/nvme.dll" "$REPO_ROOT/Resources/resources/"
+        rm -f "$REPO_ROOT/Drivers/NVMe/nvme.lib"
+        echo "[+] nvme.dll deployed."
+    else
+        echo "[+] clang++ not found; skipping nvme.dll."
+    fi
+
+    # USB Video Class driver (uvc.dll) on the kernel's xHCI: cameras become
+    # /dev/videoN. Loaded through /board.cnf (written when packing).
+    if command -v clang++ >/dev/null 2>&1; then
+        echo "[+] Building UVC camera driver..."
+        ( cd "$REPO_ROOT/Drivers/USB/usb-uvc" && make clean && make )
+        cp -f "$REPO_ROOT/Drivers/USB/usb-uvc/uvc.dll" "$REPO_ROOT/Resources/resources/"
+        rm -f "$REPO_ROOT/Drivers/USB/usb-uvc/uvc.lib"
+        echo "[+] uvc.dll deployed."
+    else
+        echo "[+] clang++ not found; skipping uvc.dll."
+    fi
+
+    # llmchat.exe: the user space side of the LLM weight path (GGUF parser,
+    # tokenizers, inference, terminal chat). Only an LLM kernel can feed it.
+    if [ "$WEIGHT_CACHE_MB" -gt 0 ] && command -v clang >/dev/null 2>&1; then
+        echo "[+] Building llmchat.exe..."
+        ( cd "$REPO_ROOT/Process/llmchat" && make clean && make )
+        cp -f "$REPO_ROOT/Process/llmchat/llmchat.exe" "$REPO_ROOT/Resources/resources/"
+    else
+        rm -f "$REPO_ROOT/Resources/resources/llmchat.exe"
     fi
 
     if [ "$BUILD_USER_APPS" -eq 1 ]; then
@@ -1120,7 +1275,7 @@ if [ "$FORCE_LEGACY_BUILD" -eq 0 ]; then
                 [ "$NO_NETSURF" -eq 1 ] && return 0 || return 1 ;;
             hello.elf|musl.elf)
                 [ "$TEST_MUSL" -eq 1 ] && return 1 || return 0 ;;
-            deoaud.exe|audplr.exe)
+            deoaud.exe|audplr.exe|piano.exe)
                 [ "$NO_AUDIO" -eq 1 ] && return 0 || return 1 ;;
         esac
         return 1
@@ -1136,6 +1291,13 @@ if [ "$FORCE_LEGACY_BUILD" -eq 0 ]; then
     fi
     if [ "$TEST_MUSL" -eq 1 ]; then
         echo "[+] hello.elf and musl.elf added to the image (--test-musl)."
+    fi
+    # core reservation for init: "isolate=2-3", or every core general
+    if [ -n "$ISOLATE_CPUS" ]; then
+        echo "[+] Reserving cores $ISOLATE_CPUS for bound threads (/cores.cnf)"
+        printf 'isolate=%s\n' "$ISOLATE_CPUS" > Resources/resources/cores.cnf
+    else
+        rm -f Resources/resources/cores.cnf
     fi
     for resource in Resources/resources/*; do
         if pack_excluded "$(basename "$resource")"; then
@@ -1164,6 +1326,14 @@ if [ "$FORCE_LEGACY_BUILD" -eq 0 ]; then
             mcopy -o -i initrd2.img "$tmp_cnf" ::/lncher.cnf
         fi
         rm -f "$tmp_cnf"
+    fi
+
+    # board drivers: the UVC driver, when it was built
+    if [ -f Resources/resources/uvc.dll ]; then
+        board_tmp="$(mktemp)"
+        printf '(1)\r\n[USB-UVC]/uvc.dll|\r\n' > "$board_tmp"
+        mcopy -o -i initrd2.img "$board_tmp" ::/board.cnf
+        rm -f "$board_tmp"
     fi
 
     mcopy -o -i initrd2.img Process/Init/init.exe ::/init.exe
@@ -1217,6 +1387,14 @@ if [ "$XR_DEMO" -eq 0 ] && { [ "$NO_BOOT_MENU" -eq 1 ] || [ "$HEADLESS" -eq 1 ] 
     rm -f /tmp/xeneva-nomenu-marker
     echo "[+] Boot menu skipped (NOMENU marker)."
 fi
+if [ -n "${BOOT_RESOLUTION:-}" ]; then
+    printf '%s' "$BOOT_RESOLUTION" > /tmp/xeneva-resmode-marker
+    mcopy -o -i fat.img /tmp/xeneva-resmode-marker ::/RESMODE
+    rm -f /tmp/xeneva-resmode-marker
+    echo "[+] Boot resolution $BOOT_RESOLUTION (RESMODE marker)."
+else
+    mdel -i fat.img ::/RESMODE >/dev/null 2>&1 || true
+fi
 
 # --- Package as a bootable ISO instead of launching QEMU ---
 
@@ -1255,7 +1433,7 @@ if [ "$ISO" -eq 1 ]; then
 
     echo "[+] ISO ready: $iso_output"
     echo "[+] Test it with:"
-    echo "    qemu-system-aarch64 -machine virt,gic-version=2,highmem=off -cpu cortex-a72 -m 1024M \\"
+    echo "    qemu-system-aarch64 -machine virt,gic-version=2,highmem=off -cpu cortex-a72 -smp 4 -m 1024M \\"
     echo "        -bios <path-to-QEMU_EFI.fd> -cdrom \"$iso_output\" -serial stdio"
     exit 0
 fi
@@ -1267,8 +1445,25 @@ if [ "$BLEED" -eq 1 ]; then
 else
     qemu_memory="${XENEVA_QEMU_MEMORY:-1024M}"
 fi
+qemu_smp="${XENEVA_QEMU_SMP:-4}"
+# The weight cache is carved out of guest RAM at boot; leave room for the rest
+# of the system. QEMU's -m takes MiB by default, or an M/G suffix.
+if [ "$SKIP_BUILD" -eq 0 ] && [ "$WEIGHT_CACHE_MB" -gt 0 ]; then
+    guest_mb=""
+    case "$qemu_memory" in
+        *[!0-9MmGg]*|'') ;;
+        *[Gg]) guest_mb=$(( ${qemu_memory%[Gg]} * 1024 )) ;;
+        *[Mm]) guest_mb=${qemu_memory%[Mm]} ;;
+        *) guest_mb=$qemu_memory ;;
+    esac
+    if [ -n "$guest_mb" ] && [ $((WEIGHT_CACHE_MB + 256)) -gt "$guest_mb" ]; then
+        printf "${STY_YELLOW}[$0]: weight cache ${WEIGHT_CACHE_MB} MiB leaves under 256 MiB of the ${guest_mb} MiB guest for everything else;\n"
+        printf "    raise it with XENEVA_QEMU_MEMORY (e.g. XENEVA_QEMU_MEMORY=2048M).${STY_RST}\n"
+    fi
+fi
 echo "[+] Image ready! Booting QEMU..."
 echo "[+] Guest memory: $qemu_memory"
+echo "[+] Guest cpus: $qemu_smp (XENEVA_QEMU_SMP=1 for uniprocessor)"
 
 # A QEMU built without PulseAudio only exposes 'none'/'wav'. Asking it for
 # 'pa' aborts the emulator before the guest ever boots, so ask the binary
@@ -1282,14 +1477,36 @@ if ! qemu-system-aarch64 -audiodev help 2>&1 | grep -qw 'pa'; then
 fi
 
 NET_DEVICE="virtio-net-pci,netdev=net0"
+# XENEVA_QEMU_HOSTFWD=1 forwards host TCP 47800 to the guest's maibrad (Maibra
+# between this VM and a device on the LAN); =PORT forwards host PORT instead,
+# so two VMs can run side by side (Tests/maibra_two_vm.py).
+QEMU_HOSTFWD_ARG=""
+case "${XENEVA_QEMU_HOSTFWD:-}" in
+    ''|0) ;;
+    1) QEMU_HOSTFWD_ARG=",hostfwd=tcp::47800-:47800" ;;
+    *) QEMU_HOSTFWD_ARG=",hostfwd=tcp::${XENEVA_QEMU_HOSTFWD}-:47800" ;;
+esac
+# XENEVA_QEMU_FWD_SERVE=PORT forwards host PORT to the guest's chat page
+# (AIPOOL=1: llmchat --serve on 8080), e.g. for curl or a browser on the host
+if [ -n "${XENEVA_QEMU_FWD_SERVE:-}" ]; then
+    QEMU_HOSTFWD_ARG="$QEMU_HOSTFWD_ARG,hostfwd=tcp::${XENEVA_QEMU_FWD_SERVE}-:${AIPOOL_PORT:-8080}"
+fi
+# XENEVA_QEMU_FWD_WORKER=PORT forwards host PORT to the guest's llmchat
+# --worker (AIPOOL_ROLE=worker, port 47900): a head on the host can use it
+if [ -n "${XENEVA_QEMU_FWD_WORKER:-}" ]; then
+    QEMU_HOSTFWD_ARG="$QEMU_HOSTFWD_ARG,hostfwd=tcp::${XENEVA_QEMU_FWD_WORKER}-:47900"
+fi
 case "${NETSRV:-0}" in
     0|'') ;;
     *) NET_DEVICE="$NET_DEVICE,disable-legacy=on" ;;
 esac
 
 QEMU_ARGS=(
-    -machine virt,gic-version=2,highmem=off
+    -machine virt,gic-version=2,highmem=off,acpi=off
     -cpu cortex-a72
+    # secondary cores sit powered off until KernelAA64 starts them with
+    # PSCI CPU_ON (Hal/aa64smp.c)
+    -smp "$qemu_smp"
     -m "$qemu_memory"
     -bios "$QEMU_FIRMWARE"
     # explicit modern-only virtio-blk-pci (disable-legacy=on) instead of the
@@ -1298,7 +1515,7 @@ QEMU_ARGS=(
     # 1af4:1001 the shorthand defaults to --axiss
     -drive file=fat.img,format=raw,if=none,id=blk0
     -device virtio-blk-pci,drive=blk0,disable-legacy=on
-    -netdev user,id=net0,ipv4=on,net=10.0.2.0/24,host=10.0.2.2,dhcpstart=10.0.2.15,dns=10.0.2.3,ipv6=on,ipv6-net=fec0::/64,ipv6-host=fec0::2
+    -netdev user,id=net0,ipv4=on,net=10.0.2.0/24,host=10.0.2.2,dhcpstart=10.0.2.15,dns=10.0.2.3,ipv6=on,ipv6-net=fec0::/64,ipv6-host=fec0::2${QEMU_HOSTFWD_ARG}
     -device "$NET_DEVICE"     # NETSRV=1: modern-only so it is 1af4:1041 (the hwdev allowlist id)
     -object filter-dump,id=netdump,netdev=net0,file=/tmp/xeneva-net.pcap,queue=all
     -monitor unix:/tmp/xeneva-mon.sock,server,nowait
@@ -1362,6 +1579,23 @@ fi
 # --virtio-serial-port=N) moves it when 43211 is taken.
 # --no-clipboard keeps the controller and drops the socket plus the
 # endpoint, which only the clipboard has a user for. --axiss
+# --usb-camera: a camera of the host on the guest's xHCI (usb-host needs
+# libusb access to the device node)
+if [ -n "$USB_CAMERA" ]; then
+    cam_vid="${USB_CAMERA%%:*}"
+    cam_pid="${USB_CAMERA##*:}"
+    cam_node="$(lsusb -d "$USB_CAMERA" 2>/dev/null | sed -n 's/^Bus \([0-9]*\) Device \([0-9]*\):.*/\/dev\/bus\/usb\/\1\/\2/p' | head -n1)"
+    if [ -z "$cam_node" ]; then
+        printf "${STY_YELLOW}[%s]: --usb-camera: no %s on this host, not attached.${STY_RST}\n" "$0" "$USB_CAMERA"
+    else
+        if [ ! -w "$cam_node" ]; then
+            printf "${STY_YELLOW}[%s]: --usb-camera: %s is not writable; run: sudo chmod a+rw %s${STY_RST}\n" "$0" "$cam_node" "$cam_node"
+        fi
+        echo "[+] USB camera $USB_CAMERA ($cam_node) passed through to xhci0."
+        QEMU_ARGS+=(-device "usb-host,bus=xhci0.0,vendorid=0x$cam_vid,productid=0x$cam_pid")
+    fi
+fi
+
 if [ "$VIRTIO_SERIAL" -eq 1 ]; then
     QEMU_ARGS+=(-device virtio-serial-pci,disable-legacy=on,id=virtio-serial0)
     if [ "$CLIPBOARD" -eq 1 ]; then
@@ -1387,6 +1621,39 @@ if [ "$NO_DATA_DISK" -eq 0 ]; then
     QEMU_ARGS+=(-drive file=data.img,format=raw,if=none,id=blk1,cache=writethrough)
     QEMU_ARGS+=(-device virtio-blk-pci,drive=blk1,disable-legacy=on)
     echo "[+] Persistent data disk attached (data.img -> guest /data)."
+fi
+
+# LLM weight store on an emulated NVMe controller (nvme.dll). --fake-model-mb
+# generates a test model with mkwstore once and reuses it while the tool and
+# the parameters are unchanged; --weight-store attaches an existing image.
+WSTORE_IMG=""
+if [ "$FAKE_MODEL_MB" -gt 0 ]; then
+    wstore_dir="$REPO_ROOT/Build/wstore"
+    mkdir -p "$wstore_dir"
+    # relative OUT: make can't name targets in a path with spaces
+    make -s -C "$REPO_ROOT/Tools/wstore" OUT=../../Build/wstore ../../Build/wstore/mkwstore
+    WSTORE_IMG="$wstore_dir/fake-${FAKE_MODEL_MB}m-${WEIGHT_CACHE_FRAME_KB}k.img"
+    if [ ! -f "$WSTORE_IMG" ] || [ "$wstore_dir/mkwstore" -nt "$WSTORE_IMG" ]; then
+        echo "[+] Generating a ${FAKE_MODEL_MB} MiB fake model weight store..."
+        "$wstore_dir/mkwstore" -o "$WSTORE_IMG" --fake "$FAKE_MODEL_MB" -c "$WEIGHT_CACHE_FRAME_KB" -n "fake-${FAKE_MODEL_MB}m"
+    fi
+elif [ -n "$WEIGHT_STORE" ]; then
+    WSTORE_IMG="$WEIGHT_STORE"
+elif [ -n "$MODEL_GGUF" ]; then
+    wstore_dir="$REPO_ROOT/Build/wstore"
+    mkdir -p "$wstore_dir"
+    make -s -C "$REPO_ROOT/Tools/wstore" OUT=../../Build/wstore ../../Build/wstore/mkwstore
+    model_base="$(basename "$MODEL_GGUF" .gguf)"
+    WSTORE_IMG="$wstore_dir/${model_base}-${WEIGHT_CACHE_FRAME_KB}k.img"
+    if [ ! -f "$WSTORE_IMG" ] || [ "$MODEL_GGUF" -nt "$WSTORE_IMG" ] || [ "$wstore_dir/mkwstore" -nt "$WSTORE_IMG" ]; then
+        echo "[+] Converting $MODEL_GGUF into a weight store..."
+        "$wstore_dir/mkwstore" -o "$WSTORE_IMG" -i "$MODEL_GGUF" -c "$WEIGHT_CACHE_FRAME_KB" -n "$model_base"
+    fi
+fi
+if [ -n "$WSTORE_IMG" ]; then
+    QEMU_ARGS+=(-drive "file=${WSTORE_IMG//,/,,},format=raw,if=none,id=wstore,readonly=on")
+    QEMU_ARGS+=(-device nvme,serial=XENEVA-WSTORE,drive=wstore)
+    echo "[+] Weight store on NVMe: $WSTORE_IMG (read-only)"
 fi
 
 disk_index=0

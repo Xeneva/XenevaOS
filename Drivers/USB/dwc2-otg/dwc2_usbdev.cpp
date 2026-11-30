@@ -35,7 +35,7 @@
 #include <string.h>
 #include <Mm/pmmngr.h>
 #include <_null.h>
-#include <Hal/AA64/aa64cpu.h>
+#include <Hal/cpu.h>
 #include "usb_stdhub.h"
 #include "lan7800.h"
 #include "usb_hid.h"

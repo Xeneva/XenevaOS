@@ -54,9 +54,6 @@ typedef struct __VFS_NODE__ AuVFSNode;
 #define NUM_KEYBOARD_PACKETS 512
 #define NUM_INPUT_RING_PACKETS 256
 
-#ifdef ARCH_X64
-#pragma pack(push,1)
-#endif
 typedef struct _au_input_msg_ {
 	uint8_t type;
 	int32_t xpos;
@@ -86,9 +83,6 @@ typedef struct _au_input_ring_stats_ {
 	uint32_t keyboard_pending;
 } AuInputRingStats;
 
-#ifdef ARCH_X64
-#pragma pack(pop)
-#endif
 
 /*
 * AuDevInputInitialise -- mounts to pipe

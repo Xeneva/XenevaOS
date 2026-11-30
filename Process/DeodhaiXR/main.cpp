@@ -53,7 +53,7 @@
 #include "alpha.h"
 #include "paperash.h"
 #include "nanojpg.h"
-#include <arm_neon.h>
+#include <xe_neon.h>
 #include <keycode.h>
 #include "compose.h"
 #include "unikernel.h"
@@ -68,7 +68,11 @@
 #endif
 
 #include "keybind.h"
+#include "maibradrag.h"
+#include "wallpaper.h"
+#include "maximize.h"
 #include <sys/_ketime.h>
+#include <sys/ctrlsettings.h>
 #include <gpusrv.h>
 
 static uint32_t screen_w;
@@ -88,6 +92,10 @@ static bool _window_moving_;
 static bool _shadow_update;
 static Window* focusedWin;
 static Window* focusedLast;
+/* the window that had the focus before the last change, and when it
+ * changed: a press that starts a Maibra drag gives the focus back */
+static Window* focusedBefore;
+static uint64_t focusedAt;
 static Window* topWin;
 static Window* dragWin;
 static Window* reszWin;
@@ -96,6 +104,9 @@ static Window* lastWin;
 static Window* alwaysOnTop;
 static Window* alwaysOnTopLast;
 static Window* mouseLastHovered;
+/* pointer grab: while the left button is held, events keep going to the
+ * window the press started in (sliders, Maibra drags out of a window) */
+static Window* mouseGrabWin;
 static ChCanvas* canvas;
 static Cursor* move;
 static Cursor* resizeUpDown;
@@ -112,6 +123,7 @@ static int gpu_display_id;
 #define FRAME_TIME_MS	   (1000 / DEODHAI_TARGET_FPS)
 
 static void DeodhaiComposeResizePreview(ChCanvas* canv);
+static void DeodhaiComposeMaximize(ChCanvas* canv, Window* win, const Rect* cur, const Rect* dirty);
 static void DeodhaiComposePaperFly(ChCanvas* CANV);
 void DeodhaiWindowShowNow(Window* win);
 static void DeodhaiComposePaperAsh(ChCanvas* canv);
@@ -452,8 +464,24 @@ void XRComposeFrame(ChCanvas* canvas) {
 		}
 		wasZoomed = zoomActive;
 	}
+
+	/* Maximize animation. The window it scales is left out of the normal
+	 * pass. On the frame the animation ends the window goes back to that
+	 * pass, so its repaint is requested here, before the pass runs. */
+	Rect maxCur, maxDirty;
+	Window* maxWin = DeodhaiMaximizeAnimWindow();
+	if (maxWin && !DeodhaiMaximizeStep(_KeGetCurrentMS(), &maxCur, &maxDirty)) {
+		WinSharedInfo* maxInfo = (WinSharedInfo*)maxWin->sharedInfo;
+		BackDirtyAdd(maxDirty.x, maxDirty.y, maxDirty.w, maxDirty.h);
+		WinSharedFlagStore(&maxInfo->updateEntireWindow, true);
+		_window_update_all_ = true;
+		_always_on_top_update = true;
+		maxWin = NULL;
+	}
 	CursorDrawBack(canvas, currentCursor, currentCursor->oldXPos, currentCursor->oldYPos);
 	AddDirtyClip(currentCursor->oldXPos, currentCursor->oldYPos, 24, 24);
+	/* drawn before the cursor, so taken away after it */
+	DeodhaiMaibraUndraw(canvas);
 
 	int _back_d_count_ = BackDirtyGetDirtyCount();
 
@@ -479,6 +507,9 @@ void XRComposeFrame(ChCanvas* canvas) {
 
 		if (info->zoomed)
 			continue; // handled in the zoom pass below
+
+		if (win == maxWin)
+			continue; // drawn scaled by DeodhaiComposeMaximize
 
 		/** do either one -- dirty area tracking or else update all */
 		_compose_dirty_area_(canvas, win, focusedWin, info);
@@ -512,6 +543,8 @@ void XRComposeFrame(ChCanvas* canvas) {
 	/**
 	 * Always on Top window , stacking order
 	 */
+	if (maxWin)
+		DeodhaiComposeMaximize(canvas, maxWin, &maxCur, &maxDirty);
 	DeodhaiComposeResizePreview(canvas);
 	DeodhaiComposePaperFly(canvas);
 	DeodhaiComposePaperAsh(canvas);
@@ -528,6 +561,7 @@ void XRComposeFrame(ChCanvas* canvas) {
 			canvas, win, _always_on_top_update, _window_moving_, info, rootWin);
 	}
 
+	DeodhaiMaibraDraw(canvas, currentCursor);
 	CursorStoreBack(canvas, currentCursor, currentCursor->xpos, currentCursor->ypos);
 	CursorDraw(canvas, currentCursor, currentCursor->xpos, currentCursor->ypos);
 
@@ -665,6 +699,8 @@ static void DeodhaiHideForeignPopups(Window* newFocus) {
 void DeodhaiWindowSetFocused(Window* win, bool notify) {
 	if (focusedWin == win)
 		return;
+	focusedBefore = focusedWin;
+	focusedAt = _KeGetCurrentMS();
 	focusedWin = win;
 	DeodhaiHideForeignPopups(win);
 	_KePrint("[DeodhaiXR]: Focused window set to : %s \r\n", focusedWin->title);
@@ -822,6 +858,8 @@ void DeodhaiWindowCheckDraggable(int x, int y, int button) {
 		WinSharedInfo* info = (WinSharedInfo*)win->sharedInfo;
 		if (info->zoomed)
 			continue; // zoomed windows fill the screen; not draggable
+		if (win->maximized || win == DeodhaiMaximizeAnimWindow())
+			continue; // maximized windows fill the work area; not draggable
 		//_KePrint("INFO->x %d, mx -> %d \r\n", info->x, x);
 		if (!(x >= (info->x + DeodhaiDragZoneX0(win->flags)) &&
 			  x < (info->x + DeodhaiDragZoneX1(win->flags, info->width)) && y >= info->y &&
@@ -1069,6 +1107,21 @@ static void DeodhaiComposeResizePreview(ChCanvas* canv) {
 		canv, rx, ry, right - rx, bottom - ry, reszWin, reszNewX, reszNewY, reszNewW, reszNewH);
 }
 
+/**
+ * @brief DeodhaiComposeMaximize -- draw one frame of the maximize
+ * animation: the window scaled to cur, everything else in the area it
+ * covered last frame and covers now repainted in stacking order
+ * @param canv -- compose canvas
+ * @param win -- window being maximized or restored
+ * @param cur -- rectangle the window is drawn in this frame
+ * @param dirty -- area to repaint
+ */
+static void DeodhaiComposeMaximize(ChCanvas* canv, Window* win, const Rect* cur, const Rect* dirty) {
+	_deodhai_repaint_region(
+		canv, dirty->x, dirty->y, dirty->w, dirty->h, win, cur->x, cur->y, cur->w, cur->h);
+	_always_on_top_update = true;
+}
+
 static void DeodhaiComposePaperFly(ChCanvas* canv) {
 	if (!DeodhaiPaperFlyActive())
 		return;
@@ -1105,7 +1158,8 @@ static void DeodhaiComposePaperFly(ChCanvas* canv) {
 void DeodhaiWindowCheckResizable(int x, int y, int button) {
 	if (!reszWin) {
 		Window* win = focusedWin;
-		if (!win || dragWin || win->resizePending ||
+		if (!win || dragWin || win->resizePending || win->maximized ||
+			win == DeodhaiMaximizeAnimWindow() ||
 			(win->flags &
 			 (WINDOW_FLAG_MESSAGEBOX | WINDOW_FLAG_BLOCKED | WINDOW_FLAG_NON_RESIZABLE)))
 			return;
@@ -1212,6 +1266,16 @@ void DeodhaiSendMouseEvent(
 void DeodhaiBroadcastMouse(int mouse_x, int mouse_y, int button) {
 	Window* mouseWin = NULL;
 	bool cursorRestore;
+
+	if (mouseGrabWin) {
+		Window* grab = mouseGrabWin;
+		if (!(button & 1))
+			mouseGrabWin = NULL; /* the release still goes to the grabber */
+		if (!((WinSharedInfo*)grab->sharedInfo)->hide) {
+			mouseWin = grab;
+			goto broadcast;
+		}
+	}
 
 	if (focusedWin) {
 		WinSharedInfo* info = (WinSharedInfo*)focusedWin->sharedInfo;
@@ -1326,6 +1390,8 @@ broadcast:
 			}
 		}
 		mouseLastHovered = mouseWin;
+		if ((button & 1) && !mouseGrabWin && !(mouseWin->flags & WINDOW_FLAG_POPUP))
+			mouseGrabWin = mouseWin;
 		DeodhaiSendMouseEvent(handle,
 							  mouseWin->ownerId,
 							  handleType,
@@ -1343,14 +1409,21 @@ broadcast:
 }
 
 static void DeodhaiHandleMouseInput(ChCanvas* canv, const AuInputMessage* input) {
-	if (!canv || !input || input->type != AU_INPUT_MOUSE)
+	if (!canv || !input || (input->type != AU_INPUT_MOUSE && input->type != AU_INPUT_TOUCH))
 		return;
 
 	currentCursor->xpos = input->xpos;
 	currentCursor->ypos = input->ypos;
 	int button = input->button_state;
+	/* a Maibra drag owns the pointer until the button comes up */
+	if (DeodhaiMaibraMouse(currentCursor->xpos, currentCursor->ypos, button)) {
+		if (!(button & 1))
+			mouseGrabWin = NULL; /* the drop ate the release */
+	}
 #ifdef __DEODHAI_COMPOSE3D__
-	if (!Deodhai3DHandleMouse(canv, currentCursor->xpos, currentCursor->ypos, button))
+	else if (!Deodhai3DHandleMouse(canv, currentCursor->xpos, currentCursor->ypos, button))
+#else
+	else
 #endif
 	{
 		DeodhaiWindowCheckResizable(currentCursor->xpos, currentCursor->ypos, button);
@@ -1370,6 +1443,191 @@ static void DeodhaiHandleMouseInput(ChCanvas* canv, const AuInputMessage* input)
 		currentCursor->xpos = 0;
 	if (currentCursor->ypos >= canv->screenHeight)
 		currentCursor->ypos = 0;
+}
+
+/* ------------------------------------------------------------------
+ * Touch screen gestures
+ *
+ * The touch driver reports the finger as an absolute position with the
+ * left button held while it is down. Fed straight in as a mouse that
+ * makes every tap a tiny drag (resistive panels jitter by several pixels
+ * under a finger) and gives no way to scroll, so contacts are turned into
+ * gestures here, where the window under the finger is known:
+ *
+ *   tap         finger lifted within the slop radius: a left click at the
+ *               averaged touch-down point
+ *   long press  held still for TOUCH_LONG_PRESS_MS: a right click there
+ *   drag        moved past the slop horizontally, or started on a title
+ *               bar: an ordinary press + drag from the touch-down point
+ *   scroll      moved past the slop vertically over content: one wheel
+ *               step per TOUCH_SCROLL_STEP pixels to the window under the
+ *               touch-down point, natural direction (finger up scrolls the
+ *               content down)
+ * ------------------------------------------------------------------ */
+
+#define TOUCH_LONG_PRESS_MS 600
+#define TOUCH_TITLEBAR_H	26
+
+enum { TOUCH_IDLE, TOUCH_PENDING, TOUCH_DRAG, TOUCH_SCROLL, TOUCH_DONE };
+
+static struct {
+	int mode;
+	int sx, sy;		  /* averaged touch-down point */
+	int64_t sum_x, sum_y;
+	int samples;
+	int last_y;
+	int scroll_acc;
+	uint64_t t_down;
+} touch;
+
+static int DeodhaiTouchSlop(ChCanvas* canv) {
+	/* about 1/50 of the screen width: 12 px at 640, 16 px at 800 */
+	int s = (int)canv->screenWidth / 50;
+	return s < 8 ? 8 : s;
+}
+
+static int DeodhaiTouchScrollStep(ChCanvas* canv) {
+	int s = (int)canv->screenHeight / 20;
+	return s < 16 ? 16 : s;
+}
+
+/* feed one synthetic pointer event through the normal mouse path */
+static void DeodhaiTouchPointer(ChCanvas* canv, int x, int y, uint8_t button) {
+	AuInputMessage m;
+	memset(&m, 0, sizeof(m));
+	m.type = AU_INPUT_MOUSE;
+	m.xpos = x;
+	m.ypos = y;
+	m.button_state = button;
+	DeodhaiHandleMouseInput(canv, &m);
+}
+
+/* would a press at (x, y) grab a window title bar (same test as
+ * DeodhaiWindowCheckDraggable) */
+static bool DeodhaiTouchOnTitleBar(int x, int y) {
+	for (Window* win = lastWin; win != NULL; win = win->prev) {
+		WinSharedInfo* info = (WinSharedInfo*)win->sharedInfo;
+		if (info->hide || info->zoomed)
+			continue;
+		if (!(x >= (info->x + DeodhaiDragZoneX0(win->flags)) &&
+			  x < (info->x + DeodhaiDragZoneX1(win->flags, info->width)) && y >= info->y &&
+			  y < (info->y + info->height)))
+			continue;
+		if (y >= info->y + TOUCH_TITLEBAR_H)
+			return false;
+		if (DeodhaiCheckWindowPointOcclusion(win, x, y))
+			return false;
+		return !(win->flags & WINDOW_FLAG_STATIC);
+	}
+	return false;
+}
+
+/* one wheel step to the window under the touch-down point; the cursor
+ * stays there so the step lands in that window, not where the finger is */
+static void DeodhaiTouchScroll(ChCanvas* canv, uint8_t direction) {
+	(void)canv;
+	currentCursor->xpos = touch.sx;
+	currentCursor->ypos = touch.sy;
+	DeodhaiBroadcastMouse(touch.sx, touch.sy, direction);
+	DeodhaiBroadcastMouse(touch.sx, touch.sy, 0);
+}
+
+static void DeodhaiHandleTouchInput(ChCanvas* canv, const AuInputMessage* input) {
+	if (!canv || !input)
+		return;
+	int x = input->xpos;
+	int y = input->ypos;
+	bool down = (input->button_state & DEODHAI_BUTTON_LEFT) != 0;
+	int slop = DeodhaiTouchSlop(canv);
+
+	if (down && touch.mode == TOUCH_IDLE) {
+		touch.mode = TOUCH_PENDING;
+		touch.sum_x = x;
+		touch.sum_y = y;
+		touch.samples = 1;
+		touch.sx = x;
+		touch.sy = y;
+		touch.last_y = y;
+		touch.scroll_acc = 0;
+		touch.t_down = _KeGetCurrentMS();
+		/* move the pointer there without a button: hover feedback */
+		DeodhaiTouchPointer(canv, x, y, 0);
+		return;
+	}
+
+	if (down) {
+		int dx = x - touch.sx;
+		int dy = y - touch.sy;
+		switch (touch.mode) {
+		case TOUCH_PENDING:
+			if (dx <= slop && -dx <= slop && dy <= slop && -dy <= slop) {
+				/* still a tap: refine the touch-down point */
+				touch.sum_x += x;
+				touch.sum_y += y;
+				touch.samples++;
+				touch.sx = (int)(touch.sum_x / touch.samples);
+				touch.sy = (int)(touch.sum_y / touch.samples);
+				return;
+			}
+			if (DeodhaiTouchOnTitleBar(touch.sx, touch.sy) ||
+				(dx < 0 ? -dx : dx) > (dy < 0 ? -dy : dy)) {
+				touch.mode = TOUCH_DRAG;
+				DeodhaiTouchPointer(canv, touch.sx, touch.sy, DEODHAI_BUTTON_LEFT);
+				DeodhaiTouchPointer(canv, x, y, DEODHAI_BUTTON_LEFT);
+			} else {
+				touch.mode = TOUCH_SCROLL;
+				touch.last_y = y;
+				touch.scroll_acc = 0;
+			}
+			return;
+		case TOUCH_DRAG:
+			DeodhaiTouchPointer(canv, x, y, DEODHAI_BUTTON_LEFT);
+			return;
+		case TOUCH_SCROLL: {
+			int step = DeodhaiTouchScrollStep(canv);
+			touch.scroll_acc += y - touch.last_y;
+			touch.last_y = y;
+			/* finger down drags the content down: earlier content, i.e.
+			 * wheel up; finger up is wheel down */
+			while (touch.scroll_acc >= step) {
+				DeodhaiTouchScroll(canv, DEODHAI_BUTTON_SCROLL_UP);
+				touch.scroll_acc -= step;
+			}
+			while (touch.scroll_acc <= -step) {
+				DeodhaiTouchScroll(canv, DEODHAI_BUTTON_SCROLL_DOWN);
+				touch.scroll_acc += step;
+			}
+			return;
+		}
+		default:
+			return;
+		}
+	}
+
+	/* finger lifted */
+	switch (touch.mode) {
+	case TOUCH_PENDING:
+		DeodhaiTouchPointer(canv, touch.sx, touch.sy, DEODHAI_BUTTON_LEFT);
+		DeodhaiTouchPointer(canv, touch.sx, touch.sy, 0);
+		break;
+	case TOUCH_DRAG:
+		DeodhaiTouchPointer(canv, x, y, 0);
+		break;
+	default:
+		break;
+	}
+	touch.mode = TOUCH_IDLE;
+}
+
+/* per frame: a finger held still long enough is a right click */
+static void DeodhaiTouchPoll(ChCanvas* canv) {
+	if (touch.mode != TOUCH_PENDING)
+		return;
+	if (_KeGetCurrentMS() - touch.t_down < TOUCH_LONG_PRESS_MS)
+		return;
+	DeodhaiTouchPointer(canv, touch.sx, touch.sy, DEODHAI_BUTTON_RIGHT);
+	DeodhaiTouchPointer(canv, touch.sx, touch.sy, 0);
+	touch.mode = TOUCH_DONE;
 }
 
 void DeodhaiWindowShowNow(Window* win) {
@@ -1487,6 +1745,7 @@ void DeodhaiCloseWindow(Window* win) {
 	int y = info->y;
 	int wasZoomed = info->zoomed ? 1 : 0;
 	_KePrint("[Deodhai]:CloseWindow : %s \r\n", win->title);
+	DeodhaiMaximizeForget(win);
 
 	/* Popups live in rootWin with a parent pointer, and the client closes
 	 * them only after this window. Until then they pointed at freed
@@ -1605,7 +1864,17 @@ int main(int argc, char* argv[]) {
 
 	_KePrint("Deodhai Initializaed back surface \r\n");
 	DeodhaiBackSurfaceUpdate(canv, 0, 0, screen_w, screen_h);
+	/* the wallpaper and 3D space chosen in Control, from the shared settings */
+	ControlSettingsLoad();
+	bool customWallpaper = false;
 	{
+		const char* chosen = ControlSettingsGet(CONTROL_KEY_WALLPAPER, NULL);
+		if (chosen && chosen[0] && DeodhaiWallpaperDrawStartup(canv, chosen)) {
+			_KePrint("Drawing wallpaper %s for %d x %d\r\n", chosen, screen_w, screen_h);
+			customWallpaper = true;
+		}
+	}
+	if (!customWallpaper) {
 		const char* wall = "/XE1_2.jpg";
 		if (screen_w == 1920 && screen_h == 1080)
 			wall = "/XEArch.jpg";
@@ -1625,9 +1894,10 @@ int main(int argc, char* argv[]) {
 				_KeCloseFile(probe);
 		}
 		_KePrint("Drawing wallpaper %s for %d x %d\r\n", wall, screen_w, screen_h);
-		DrawWallpaper(canv, wall);
-		DeodhaiBackSurfaceUpdate(canv, 0, 0, screen_w, screen_h);
+		if (!DeodhaiWallpaperDrawStartup(canv, wall))
+			DrawWallpaper(canv, wall);
 	}
+	DeodhaiBackSurfaceUpdate(canv, 0, 0, screen_w, screen_h);
 
 	DeoBakeScreenBlur((int)canv->canvasWidth, (int)canv->canvasHeight);
 
@@ -1708,8 +1978,11 @@ int main(int argc, char* argv[]) {
 
 #ifdef __DEODHAI_COMPOSE3D__
 	Deodhai3DInitialise(canv);
-	Deodhai3DLoadPanorama("/pano.jpg");
-	Deodhai3DSetEnabled(true);
+	/* a chosen wallpaper also covers the 3D space: as a 360 degree view
+	 * when it is a panorama, else wrapped around */
+	if (!DeodhaiWallpaperStartup3D() && !customWallpaper)
+		Deodhai3DLoadPanorama("/pano.jpg");
+	Deodhai3DSetEnabled(ControlSettingsGetInt(CONTROL_KEY_SPACE3D, 1) != 0);
 #endif
 
 	//ChRect limit;
@@ -1736,6 +2009,8 @@ int main(int argc, char* argv[]) {
 	postbox_fd = _KeOpenFile("/dev/postbox", FILE_OPEN_READ_ONLY);
 	_KePrint("Postbox fd created : %d \n", postbox_fd);
 	_KeFileIoControl(postbox_fd, POSTBOX_CREATE_ROOT, NULL);
+	/* Maibra: carry widgets dragged between apps (maibradrag.cpp) */
+	DeodhaiMaibraInit();
 
 	arrow = CursorOpen("/pointer.bmp", CURSOR_TYPE_POINTER);
 	CursorRead(arrow);
@@ -1813,6 +2088,8 @@ int main(int argc, char* argv[]) {
 				 i++) {
 				if (queued.type == AU_INPUT_MOUSE)
 					DeodhaiHandleMouseInput(canv, &queued);
+				else if (queued.type == AU_INPUT_TOUCH)
+					DeodhaiHandleTouchInput(canv, &queued);
 				else if (queued.type == AU_INPUT_KEYBOARD) {
 					ChitralekhaProcessKey(queued.code);
 					char key = ChitralekhaGetKeyPress(queued.code);
@@ -1866,12 +2143,19 @@ int main(int argc, char* argv[]) {
 			memset(&event, 0, sizeof(event));
 		}
 
+		if (mice_input.type == AU_INPUT_TOUCH) {
+			DeodhaiHandleTouchInput(canv, &mice_input);
+			memset(&mice_input, 0, sizeof(AuInputMessage));
+		}
 		if (mice_input.type == AU_INPUT_MOUSE) {
 			DeodhaiHandleMouseInput(canv, &mice_input);
 			memset(&mice_input, 0, sizeof(AuInputMessage));
 		}
 
+		DeodhaiTouchPoll(canv);
 		DeodhaiIntroPoll();
+		DeodhaiMaibraPoll(currentCursor);
+		DeodhaiWallpaperStep();
 		uint64_t composeStart = _KeGetCurrentMS();
 #ifdef __DEODHAI_COMPOSE3D__
 		XRComposeFrame3D(canv);
@@ -2160,8 +2444,12 @@ int main(int argc, char* argv[]) {
 					focusedWin = NULL;
 				if (focusedLast == removable)
 					focusedLast = NULL;
+				if (focusedBefore == removable)
+					focusedBefore = NULL;
 				if (mouseLastHovered == removable)
 					mouseLastHovered = NULL;
+				if (mouseGrabWin == removable)
+					mouseGrabWin = NULL;
 				if (dragWin == removable)
 					dragWin = NULL;
 				if (reszWin == removable)
@@ -2178,6 +2466,52 @@ int main(int argc, char* argv[]) {
 				}
 				DeodhaiCloseWindow(removable);
 			}
+			memset(&event, 0, sizeof(PostEvent));
+		}
+
+		/* maximize button: maximize to the work area or restore */
+		if (event.type == DEODHAI_MESSAGE_WINDOW_MAXIMIZE) {
+			uint32_t handle = event.dword;
+			Window* target = NULL;
+			for (Window* win = rootWin; win != NULL; win = win->next) {
+				if (win->handle == handle && win->ownerId == event.from_id) {
+					target = win;
+					break;
+				}
+			}
+			if (target) {
+				WinSharedInfo* info = (WinSharedInfo*)target->sharedInfo;
+				int oldX = info->x, oldY = info->y, oldW = info->width, oldH = info->height;
+				Rect area;
+				DeodhaiMaximizeWorkArea(alwaysOnTop, (int)screen_w, (int)screen_h, &area);
+				bool animate = true;
+#ifdef __DEODHAI_COMPOSE3D__
+				/* 3D panels have no flat rectangle to scale between */
+				if (Deodhai3DEnabled())
+					animate = false;
+#endif
+				if (DeodhaiMaximizeToggle(target, postbox_fd, &area, animate)) {
+					if (focusedWin != target)
+						DeodhaiWindowSetFocused(target, true);
+					BackDirtyAdd(oldX, oldY, oldW, oldH);
+					_window_update_all_ = true;
+					_always_on_top_update = true;
+				}
+			}
+			memset(&event, 0, sizeof(PostEvent));
+		}
+
+		/* desktop settings from Control */
+		if (event.type == DEODHAI_MESSAGE_SET_WALLPAPER) {
+			event.charValue3[sizeof(event.charValue3) - 1] = '\0';
+			DeodhaiWallpaperApply(canv, event.charValue3);
+			memset(&event, 0, sizeof(PostEvent));
+		}
+
+		if (event.type == DEODHAI_MESSAGE_SET_SPACE3D) {
+#ifdef __DEODHAI_COMPOSE3D__
+			Deodhai3DSetEnabled(event.dword != 0);
+#endif
 			memset(&event, 0, sizeof(PostEvent));
 		}
 
@@ -2239,6 +2573,23 @@ int main(int argc, char* argv[]) {
 			//_KePrint("[deodhaiXR]: frame overrun %d\r\n", frameTime);
 		}
 	}
+}
+
+/*
+ * DeodhaiMaibraDragBegan -- a press that focused (and raised) the window a
+ * Maibra drag comes from was a drag, not a click: put the window that was
+ * in front back, or a large source would cover every place to drop on
+ */
+void DeodhaiMaibraDragBegan(uint32_t src_handle) {
+	if (!focusedWin || focusedWin->handle != src_handle || !focusedBefore || focusedBefore == focusedWin)
+		return;
+	if (_KeGetCurrentMS() - focusedAt > 3000)
+		return;
+	Window* back = focusedBefore;
+	DeodhaiWindowSetFocused(back, true);
+	_window_update_all_ = true;
+	_shadow_update = true;
+	_KePrint("[deodhaiXR]: maibra drag: focus back to '%s'\r\n", back->title ? back->title : "?");
 }
 
 /*

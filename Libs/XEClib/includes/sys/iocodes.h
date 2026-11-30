@@ -46,6 +46,7 @@
 #define SOUND_REGISTER_CARD		112
 #define SOUND_GET_CARD_LIST		113
 #define SOUND_GET_CARD_TOTALNUM 114
+#define SOUND_GET_CARD_STATS    115 /* AuSoundCardStats, <Sound/sndstats.h> */
 
 #define SCREEN_SETMODE		200
 #define SCREEN_GETWIDTH		201

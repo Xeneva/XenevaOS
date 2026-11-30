@@ -62,22 +62,13 @@ XE_EXTERN {
 /* number of partitions in each storage device */
 #define XE_MAX_PARTITION 128
 
-#ifdef ARCH_X64
-#pragma pack(push, 1)
-#endif
 	typedef struct _GUID {
 		uint32_t Data1;
 		uint16_t Data2;
 		uint16_t Data3;
 		uint8_t Data4[8];
 	} GUID;
-#ifdef ARCH_X64
-#pragma pack(pop)
-#endif
 
-#ifdef ARCH_X64
-#pragma pack(push, 1)
-#endif
 	typedef struct _disk_info_ {
 		char diskname[40];
 		char serialNumber[20];
@@ -86,22 +77,13 @@ XE_EXTERN {
 		uint64_t maxBlocks;
 		uint64_t blocksSize;
 	} XEVDiskInfo;
-#ifdef ARCH_X64
-#pragma pack(pop)
-#endif
 
-#ifdef ARCH_X64
-#pragma pack(push, 1)
-#endif
 	typedef struct _disk_partition_info_ {
 		char mountedName[32];
 		GUID partitionGUID;
 		GUID uniqueGUID;
 		uint64_t startingLBA;
 	} XEVDiskPartitionInfo;
-#ifdef ARCH_X64
-#pragma pack(pop)
-#endif
 
 	typedef struct _XEFileStatus_ {
 		uint8_t filemode; //mode of the file

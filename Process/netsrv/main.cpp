@@ -17,6 +17,7 @@
  * in-kernel driver was released it loads it back, so networking is never lost.
  */
 #include <_xeneva.h>
+#include <xe_cpu.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/_kefile.h>
@@ -63,8 +64,8 @@ static uint16_t g_tx_posted;             /* tx descriptors handed to the device 
 static unsigned g_tx_frames, g_rx_frames, g_irqs, g_rx_dropped, g_tx_bad;
 static unsigned g_crash_after;           /* test hook, 0 = off */
 
-static inline void dmb(void) { __asm__ volatile("dmb ish" ::: "memory"); }
-static inline void dsb(void) { __asm__ volatile("dsb sy" ::: "memory"); }
+static inline void dmb(void) { xe_dmb_ish(); }
+static inline void dsb(void) { xe_dsb_sy(); }
 
 static void emit(const char* line) {
 	printf("%s", line);

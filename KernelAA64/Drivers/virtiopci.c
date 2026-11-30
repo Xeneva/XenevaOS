@@ -41,7 +41,7 @@
 #include <pcie.h>
 #include <Drivers/virtio.h>
 #include <Drivers/uart.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 #include <Mm/pmmngr.h>
 #include <Mm/vmmngr.h>
 #include <string.h>
