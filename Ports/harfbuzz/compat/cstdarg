@@ -1,0 +1,3 @@
+/* Xeneva freestanding C++ shim for HarfBuzz */
+#pragma once
+#include <stdarg.h>

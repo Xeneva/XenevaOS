@@ -37,7 +37,7 @@ extern "C" {
 /* va list parameter list.
  * On AArch64 va_list is the compiler builtin (see below); the flat
  * pointer version only applies to the legacy x86/x64 path. */
-#if !defined(ARCH_ARM64) && !defined(__aarch64__)
+#if !defined(ARCH_ARM64) && !defined(__aarch64__) && !((defined(ARCH_X64) || defined(__x86_64__)) && defined(__clang__))
 typedef unsigned char* va_list;
 #endif
 
@@ -48,7 +48,7 @@ typedef unsigned char* va_list;
 	& ensures that we get 0 for objects of size 0. */
 #define VA_SIZE(TYPE) ((sizeof(TYPE) + sizeof(STACKITEM) - 1) & ~(sizeof(STACKITEM) - 1))
 
-#ifdef ARCH_X64
+#if defined(ARCH_X64) && !defined(__clang__)
 /* &(LASTARG) points to the LEFTMOST argument of the function call
 	(before the ...) */
 #define va_start(AP, LASTARG) (AP = ((va_list) & (LASTARG) + VA_SIZE(LASTARG)))
@@ -57,8 +57,10 @@ typedef unsigned char* va_list;
 #define va_end(AP)
 
 #define va_arg(AP, TYPE) (AP += VA_SIZE(TYPE), *((TYPE*)(AP - VA_SIZE(TYPE))))
-#elif defined(ARCH_ARM64) || defined(__aarch64__)
-/* AArch64: use the compiler's native va_list/va_start/va_arg.
+#elif defined(ARCH_ARM64) || defined(__aarch64__) || defined(ARCH_X64) || (defined(__x86_64__) && defined(__clang__))
+/* AArch64 and x86_64 with clang: the compiler's native va_list/va_start/va_arg
+ * (on Microsoft x64 va_start makes the compiler home the register
+ * arguments; a pointer walk from &last reads a local copy instead).
  * The old hand-rolled "ap = &last + 8" pointer walk is wrong on AArch64:
  * it only works when combined with the _store_stack_param register
  * snapshot, which covers printf/sprintf/snprintf but NOT forwarded

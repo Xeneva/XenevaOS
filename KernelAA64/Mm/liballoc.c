@@ -33,10 +33,10 @@
 #include <Mm/vmmngr.h>
 #include <Mm/liballoc/liballoc.h>
 #include <_null.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 #include <Drivers/uart.h>
 #include <Hal/AA64/profile.h>
-#include <Hal/AA64/aa64cpu.h>
+#include <Hal/cpu.h>
 
 /**  Durand's Ridiculously Amazing Super Duper Memory functions.  */
 

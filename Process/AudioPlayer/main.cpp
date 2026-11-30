@@ -2747,10 +2747,14 @@ static void AcHandleKey(int code) {
 static void AcRelayout(void) {
 	ChWindow* win = g.win;
 	int W = win->info->width, H = win->info->height;
-	for (unsigned i = 0; i < win->GlobalControls->pointer; i++) {
-		ChWinGlobalControl* ctl = (ChWinGlobalControl*)list_get_at(win->GlobalControls, i);
-		if (ctl)
-			ctl->x = W - 25 - 20 * (int)i;
+	/* classic controls sit at the right edge; the knot style places its
+	 * own controls at the left edge and keeps their hit boxes itself */
+	if (ChWindowGetStyle(win) == WINDOW_STYLE_DEFAULT) {
+		for (unsigned i = 0; i < win->GlobalControls->pointer; i++) {
+			ChWinGlobalControl* ctl = (ChWinGlobalControl*)list_get_at(win->GlobalControls, i);
+			if (ctl)
+				ctl->x = W - 25 - 20 * (int)i;
+		}
 	}
 	int cw = W - 2, ch = H - AC_TITLEBAR_H - 1;
 	ChBorderLayoutResize(g.root, 1, AC_TITLEBAR_H, cw > 0 ? cw : 0, ch > 0 ? ch : 0);

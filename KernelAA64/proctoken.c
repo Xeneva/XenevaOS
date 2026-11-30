@@ -33,7 +33,7 @@
 #include <_null.h>
 #include <aucon.h>
 #include <process.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/sched.h>
 #include <Drivers/uart.h>
 
 AuProcessToken _tokens[AURORA_MAX_PROC_TOKEN];
@@ -82,7 +82,7 @@ int AuProcessTokenAddSelf(uint8_t category) {
 					 _token_id_to_string(category));
 		return 1;
 	}
-	AA64Thread* current_thr = AuGetCurrentThread();
+	AuThread* current_thr = AuGetCurrentThread();
 	AuProcess* proc = AuProcessFindThread(current_thr);
 	if (!proc) {
 		proc = AuProcessFindSubThread(current_thr);
@@ -124,7 +124,7 @@ int AuProcessTokenGetThreadID(uint8_t category) {
  * @param category -- category to free
  */
 int AuProcessTokenRemoveSelf(uint8_t category) {
-	AA64Thread* current_thr = AuGetCurrentThread();
+	AuThread* current_thr = AuGetCurrentThread();
 	AuProcess* proc = AuProcessFindThread(current_thr);
 	if (!proc) {
 		proc = AuProcessFindSubThread(current_thr);

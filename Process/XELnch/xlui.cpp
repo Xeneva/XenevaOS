@@ -292,8 +292,10 @@ void XlPaintHeader() {
 
 static const char* _link_label(int i) {
 	uint8_t ai = xlnch.linkApp[i];
+	if (ai == XL_LINK_WIFI)
+		return xlnch.view == XL_VIEW_WIFI ? "<  always here" : XlWifiLinkLabel();
 	if (ai == XL_NONE)
-		return xlnch.view == XL_VIEW_CARDS ? "all apps  >" : "<  always here";
+		return xlnch.view == XL_VIEW_LIST ? "<  always here" : "all apps  >";
 	return xlnch.apps[ai].name;
 }
 
@@ -306,7 +308,7 @@ static void _XlPaintLink_impl(void* arg) {
 	bool hov = xlnch.hover.kind == XL_HIT_LINK && xlnch.hover.index == i;
 	XlFill(c, r->x, r->y, r->w, r->h, XL_BG, NULL);
 	const char* s = _link_label(i);
-	bool toggle = xlnch.linkApp[i] == XL_NONE;
+	bool toggle = xlnch.linkApp[i] >= XL_LINK_WIFI; /* the view toggles */
 	uint32_t col = hov ? (toggle ? XL_RED_DEEP : XL_INK) : (toggle ? XL_RED : XL_INK_SOFT);
 	int mb = xlnch.m.mastBase;
 	int w = XlText(c, XL_GS_BODY, s, r->x, r->y + mb, col, 255, r);
@@ -337,10 +339,12 @@ static void _XlPaintMast_impl(void*) {
 	const char* left = "always here";
 	if (xlnch.view == XL_VIEW_LIST)
 		left = xlnch.queryLen ? "found" : "every app";
+	else if (xlnch.view == XL_VIEW_WIFI)
+		left = "wi-fi";
 	int mb = m->mastBase;
 	XlText(c, XL_GS_ITALIC, left, r->x, r->y + mb, XL_RED, 255, r);
 	/* a fine lozenge chain instead of a plain rule: the one woven touch */
-	if (xlnch.view == XL_VIEW_LIST) {
+	if (xlnch.view != XL_VIEW_CARDS) {
 		XlFill(c, r->x, r->y + mb + 5, r->w, 1, XL_INK, r);
 		for (int x = r->x + 6; x < r->x + r->w - 2; x += 18)
 			XlLozenge(c, x, r->y + mb + 10, 2, XL_WEAVE_LINE, r);
@@ -398,8 +402,10 @@ static void _scrollbar() {
 	int content =
 		xlnch.view == XL_VIEW_CARDS
 			? xlnch.contentH
-			: ((XlListCount() + xlnch.m.listCols - 1) / xlnch.m.listCols) * xlnch.m.listRowH;
-	int scroll = xlnch.view == XL_VIEW_CARDS ? xlnch.scrollCards : xlnch.scrollList;
+			: (xlnch.view == XL_VIEW_WIFI ? XlWifiContentH()
+										   : ((XlListCount() + xlnch.m.listCols - 1) / xlnch.m.listCols) * xlnch.m.listRowH);
+	int scroll = xlnch.view == XL_VIEW_CARDS ? xlnch.scrollCards
+											 : (xlnch.view == XL_VIEW_WIFI ? xlnch.scrollWifi : xlnch.scrollList);
 	int x = v->x + v->w + 10;
 	XlFill(c, x, v->y, 3, v->h, XL_BG, NULL);
 	if (content <= v->h)
@@ -416,7 +422,9 @@ static void _XlPaintView_impl(void*) {
 	const XlRect* v = &m->view;
 	ChCanvas* c = xlnch.canv;
 	XlViewClear();
-	if (xlnch.view == XL_VIEW_LIST) {
+	if (xlnch.view == XL_VIEW_WIFI) {
+		XlWifiPaint(c);
+	} else if (xlnch.view == XL_VIEW_LIST) {
 		XlListPaint(c);
 	} else {
 		XlRect clip;
@@ -485,6 +493,8 @@ void XlLowerLayout() {
 		int content = xlnch.contentH;
 		if (xlnch.view == XL_VIEW_LIST)
 			content = ((XlListCount() + m->listCols - 1) / m->listCols) * m->listRowH;
+		else if (xlnch.view == XL_VIEW_WIFI)
+			content = XlWifiContentH();
 		int want = m->view.y + content + (m->compact ? 10 : 14);
 		int bottom = m->footerY - m->toggle.h - 8;
 		if (want > m->toggleYOpen) {
@@ -639,6 +649,8 @@ XlHit XlHitTest(int lx, int ly) {
 		return XlFlowHit(lx, ly);
 	if (!_in(&m->view, lx, ly))
 		return h;
+	if (xlnch.view == XL_VIEW_WIFI)
+		return XlWifiHit(lx, ly);
 	if (xlnch.view == XL_VIEW_LIST)
 		return XlListHit(lx, ly);
 	int ci = XlCardAt(lx, ly);

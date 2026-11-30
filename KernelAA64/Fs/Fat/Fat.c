@@ -46,8 +46,9 @@
 #include <ctype.h>
 #include <_null.h>
 #include <Drivers/uart.h>
+#include <timer.h>
 #include <Mm/kmalloc.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 #include <Mm/mmfile.h>
 #include <Cred/cred.h>
 #include <Cred/group.h>
@@ -258,6 +259,27 @@ uint32_t FatReadFAT(AuVFSNode* node, uint64_t cluster_index) {
  * @param node -- fs node
  * @return a free cluster number, 0 when the volume is full
  */
+/* mark the FSInfo free count and next-free hint unknown (0xFFFFFFFF), once:
+ * this driver does not keep them, and a stale count is worse than none */
+static void FatFsInfoInvalidate(FatFS* fs) {
+	if (fs->__FsInfoInvalidated || fs->__FsInfoSector < 1 || fs->__FsInfoSector == 0xFFFF)
+		return;
+	fs->__FsInfoInvalidated = true;
+	uint8_t* sec = (uint8_t*)P2V((size_t)AuPmmngrAllocPage(AURORA_PAGE_NORMAL));
+	if (!sec)
+		return;
+	memset(sec, 0, PAGE_SIZE);
+	AuVDiskRead(fs->vdisk, fs->__FsInfoSector, 1, (uint64_t*)sec);
+	uint32_t lead = *(uint32_t*)sec, mid = *(uint32_t*)(sec + 484);
+	if (lead == 0x41615252 && mid == 0x61417272) {
+		*(uint32_t*)(sec + 488) = 0xFFFFFFFF;
+		*(uint32_t*)(sec + 492) = 0xFFFFFFFF;
+		aa64_data_cache_clean_range(sec, PAGE_SIZE);
+		AuVDiskWrite(fs->vdisk, fs->__FsInfoSector, 1, (uint64_t*)sec);
+	}
+	AuPmmngrReleasePage((uint64_t)V2P((size_t)sec));
+}
+
 uint32_t FatFindFreeCluster(AuVFSNode* node) {
 	FatFS* fs = (FatFS*)node->device;
 	AuVDisk* vdisk = (AuVDisk*)fs->vdisk;
@@ -289,6 +311,7 @@ uint32_t FatFindFreeCluster(AuVFSNode* node) {
 		uint32_t value = *(uint32_t*)(sector + (fat_offset % fs->__BytesPerSector));
 		if ((value & 0x0FFFFFFF) == 0) {
 			fs->__LastIndexInFat = cluster + 1;
+			FatFsInfoInvalidate(fs);
 			return cluster;
 		}
 	}
@@ -771,6 +794,7 @@ AuVFSNode* FatInitialise(AuVDisk* vdisk, char* mountname) {
 	fs->__LastIndexInFat = 0;
 	fs->__LastIndexSector = 0;
 	fs->__NumFats = bpb.num_fats;
+	fs->__FsInfoSector = bpb.info.FAT32.fs_info_sect;
 	size_t _root_dir_sectors =
 		((bpb.num_dir_entries * 32) + bpb.bytes_per_sector - 1) / bpb.bytes_per_sector;
 	size_t _TotalSectors =
@@ -855,13 +879,44 @@ AuVFSNode* FatInitialise(AuVDisk* vdisk, char* mountname) {
 /*
  * FatFormatDate -- returns fat formated date stamp
  */
+/* the wall clock (ntpd) as a civil UTC date; 1980-01-01 00:00 (the
+ * earliest FAT date) while the clock is unset. Date 0 means month 0,
+ * which FAT readers show as an invalid "1980-00-00" */
+static void FatNow(uint32_t* y, uint32_t* mo, uint32_t* d, uint32_t* h, uint32_t* mi, uint32_t* s) {
+	int64_t sec = 0, ns = 0;
+	AuGetWalltime(&sec, &ns);
+	if (sec < 315532800) {   /* before 1980 */
+		*y = 1980, *mo = 1, *d = 1, *h = 0, *mi = 0, *s = 0;
+		return;
+	}
+	int64_t days = sec / 86400, rem = sec % 86400;
+	*h = (uint32_t)(rem / 3600);
+	*mi = (uint32_t)(rem % 3600 / 60);
+	*s = (uint32_t)(rem % 60);
+	/* days since 1970-01-01 to y/m/d (H. Hinnant's civil_from_days) */
+	int64_t z = days + 719468, era = z / 146097;
+	int64_t doe = z - era * 146097;
+	int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+	int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+	int64_t mp = (5 * doy + 2) / 153;
+	*d = (uint32_t)(doy - (153 * mp + 2) / 5 + 1);
+	*mo = (uint32_t)(mp < 10 ? mp + 3 : mp - 9);
+	*y = (uint32_t)(yoe + era * 400 + (*mo <= 2));
+	if (*y > 2107)
+		*y = 2107;
+}
+
 uint16_t FatFormatDate() {
-	return 0; // (uint16_t)((2000 + AuRTCGetYear() - 1980) << 9 | AuRTCGetMonth() << 5 | AuRTCGetDay());
+	uint32_t y, mo, d, h, mi, s;
+	FatNow(&y, &mo, &d, &h, &mi, &s);
+	return (uint16_t)(((y - 1980) << 9) | (mo << 5) | d);
 }
 
 /*
  * FatFormatTime -- returns fat formated time stamp
  */
 uint16_t FatFormatTime() {
-	return 0; // (uint16_t)(AuRTCGetHour() << 11 | AuRTCGetMinutes() << 5 | AuRTCGetSecond() / 2);
+	uint32_t y, mo, d, h, mi, s;
+	FatNow(&y, &mo, &d, &h, &mi, &s);
+	return (uint16_t)((h << 11) | (mi << 5) | (s / 2));
 }

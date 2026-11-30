@@ -7,6 +7,7 @@
  * it never touches the GPU queues.
  */
 #include <_xeneva.h>
+#include <xe_cpu.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/_kefile.h>
@@ -150,8 +151,8 @@ static unsigned g_frames;
 static unsigned g_crash_after;
 static uint64_t g_generation;
 
-static inline void dmb(void) { __asm__ volatile("dmb ish" ::: "memory"); }
-static inline void dsb(void) { __asm__ volatile("dsb sy" ::: "memory"); }
+static inline void dmb(void) { xe_dmb_ish(); }
+static inline void dsb(void) { xe_dsb_sy(); }
 
 static void emit(const char* line) {
 	printf("%s", line);

@@ -52,6 +52,7 @@ XE_EXTERN {
 #define CALIBRI				"Calibri"
 #define FORTE				"Forte"
 #define CONSOLAS			"Consolas"
+#define NOTO_BENGALI		"Noto-Bengali"   /* Bengali/Assamese script, shaped by HarfBuzz */
 
 #ifndef _USE_FREETYPE
 #define CH_FONT_GLYPH_CACHE_SIZE 256
@@ -59,6 +60,7 @@ XE_EXTERN {
 #define CH_FONT_ATLAS_COUNT		 95
 #define CH_FONT_ATLAS_W			 512
 #define CH_FONT_ATLAS_H			 512
+#define CH_FONT_HB_CACHE		 256   /* shaped glyphs, by glyph id */
 
 	/* caching the rasterized glyph + metrics here so we're not
 	 * re-rasterizing the same char every repaint, thats wasteful as hell --axiss */
@@ -109,6 +111,14 @@ XE_EXTERN {
 	int atlasH;
 	int atlasReady;
 	stbtt_bakedchar atlasChars[CH_FONT_ATLAS_COUNT];
+	/* HarfBuzz shaping for text that is not plain ASCII (complex scripts
+	 * such as Bengali/Assamese and Devanagari, combining marks, ligatures):
+	 * an hb_font_t* and hb_buffer_t* made on first use, and the rasterized
+	 * glyphs by glyph id. Kept last: apps only hold ChFont pointers */
+	void* hbFont;
+	void* hbBuffer;
+	ChFontGlyphCacheEntry hbGlyphs[CH_FONT_HB_CACHE];
+	uint32_t hbGlyphIds[CH_FONT_HB_CACHE];
 #endif
 	} ChFont;
 

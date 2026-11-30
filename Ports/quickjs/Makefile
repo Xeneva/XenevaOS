@@ -12,12 +12,15 @@
 # Port shims for libc headers quickjs.c needs (time) live in port/*.h and
 # shadow the XEClib ones for this library only.
 
-LLVM_TARGET = -target aarch64-unknown-windows
+# target architecture: ARCH=arm64 (default) or ARCH=x86_64, see Libs/arch.mk
+include ../../Libs/arch.mk
+
+LLVM_TARGET = $(XE_LLVM_TARGET)
 CROSS_COMPILE ?= aarch64-linux-gnu-
 
 INCLUDES = -Iinclude -Iport -Isrc
 
-COMMON_DEFS = -DARCH_ARM64 -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC \
+COMMON_DEFS = $(XE_ARCH_DEFINES) -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC \
               -D__STDC_LIMIT_MACROS -D__bool_true_false_are_defined \
               -DCONFIG_VERSION=\"2026-06-04\" \
               -Dalloca=__builtin_alloca
@@ -42,27 +45,28 @@ AR = llvm-ar
 RANLIB = llvm-ranlib
 
 SRCS = src/quickjs.c src/cutils.c src/dtoa.c src/libregexp.c src/libunicode.c port/port.c
-OBJS = obj/quickjs.o obj/cutils.o obj/dtoa.o obj/libregexp.o obj/libunicode.o obj/port.o
+OBJDIR = obj$(XE_OBJSUFFIX)
+OBJS = $(OBJDIR)/quickjs.o $(OBJDIR)/cutils.o $(OBJDIR)/dtoa.o $(OBJDIR)/libregexp.o $(OBJDIR)/libunicode.o $(OBJDIR)/port.o
 
-TARGET = libquickjs.a
-
+TARGET = $(XE_LIBDIR)libquickjs.a
 .PHONY: all clean llvm gcc
 
 all: llvm
 
 llvm: $(TARGET)
 
-obj/%.o: src/%.c
+$(OBJDIR)/%.o: src/%.c
 	@mkdir -p $(dir $@)
 	clang $(CFLAGS) -Wno-unused-command-line-argument -c $< -o $@
 
-obj/port.o: port/port.c
+$(OBJDIR)/port.o: port/port.c
 	@mkdir -p $(dir $@)
 	clang $(CFLAGS) -Wno-unused-command-line-argument -c $< -o $@
 
 $(TARGET): $(OBJS)
+	@mkdir -p $(dir $@)
 	$(AR) rcs $@ $(OBJS)
 	@echo "linked $@" && llvm-nm $@ | head -0
 
 clean:
-	rm -rf obj $(TARGET)
+	rm -rf $(OBJDIR) $(TARGET)

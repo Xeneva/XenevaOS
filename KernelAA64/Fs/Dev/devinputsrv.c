@@ -10,7 +10,7 @@
 #include <Fs/Dev/devinput.h>
 #include <Fs/vfs.h>
 #include <Cred/group.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 #include <Mm/kmalloc.h>
 #include <Drivers/uart.h>
 #include <aucon.h>

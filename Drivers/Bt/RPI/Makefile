@@ -15,11 +15,19 @@ CXX = clang++
 TARGET_TRIPLE = -target aarch64-unknown-windows
 
 INCLUDES = -I../../../BaseHdr
-KERNEL_LIB = ../../../KernelAA64/KernelAA64.lib
+KERNEL_LIB ?= ../../../KernelAA64/KernelAA64.lib
+
+# BOARD=rpi5: Pi 5 (uarta 16550, BT_ON on gio 29); default Pi 3
+BOARD ?= rpi3
+ifeq ($(BOARD), rpi5)
+    BOARD_FLAG = -D__TARGET_BUILD_RPI5__
+else
+    BOARD_FLAG = -D__TARGET_BOARD_RPI3__
+endif
 
 CXXFLAGS = -Wall -Wextra -O2 -ffreestanding -fno-builtin -nostdinc \
            -fno-exceptions -fno-rtti -mgeneral-regs-only \
-           -DARCH_ARM64 -D__TARGET_BOARD_RPI3__ $(INCLUDES) $(TARGET_TRIPLE)
+           -DARCH_ARM64 $(BOARD_FLAG) $(INCLUDES) $(TARGET_TRIPLE)
 
 LDFLAGS = -shared -fuse-ld=lld -nostdlib $(TARGET_TRIPLE) \
           -Wl,-noentry \
@@ -32,7 +40,7 @@ all: $(TARGET)
 llvm: all
 
 $(TARGET): $(OBJS)
-	$(CXX) $(LDFLAGS) $(OBJS) $(KERNEL_LIB) -o $@
+	$(CXX) $(LDFLAGS) $(OBJS) "$(KERNEL_LIB)" -o $@
 
 %.o: %.cpp rpi_bt.h Makefile
 	$(CXX) $(CXXFLAGS) -c $< -o $@

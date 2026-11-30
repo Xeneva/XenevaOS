@@ -30,8 +30,8 @@
 **/
 
 #include <pcie.h>
-#include <Hal/AA64/aa64lowlevel.h>
-#include <Hal/AA64/gic.h>
+#include <Hal/lowlevel.h>
+#include <Hal/irqctl.h>
 #include <Fs/Dev/devinput.h>
 #include <Fs/vfs.h>
 #include <Drivers/virtio.h>
@@ -40,7 +40,7 @@
 #include <Mm/kmalloc.h>
 #include <aucon.h>
 #include <Mm/vmmngr.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/sched.h>
 #include <Net/aunet.h>
 #include <Net/ethernet.h>
 #include <string.h>
@@ -89,9 +89,16 @@ struct VirtioNetCfg {
  * @param spiNum -- shared peripheral interrupt number
  * passed by system
  */
+/* the IRQ handler and AuNetRxPoll (any syscall, any core) both drain the
+ * ring: one at a time, or two of them handle and recycle the same slot and
+ * the ring stops. Whoever finds it busy leaves the work to the drainer */
+static volatile int rx_draining;
+
 static void AuVirtioNetRxPoll(void) {
 	uint16_t them;
 	if (!rxqueue)
+		return;
+	if (__atomic_exchange_n(&rx_draining, 1, __ATOMIC_ACQUIRE))
 		return;
 	them = rxqueue->used.index;
 	for (; rx_index != them; rx_index++) {
@@ -110,6 +117,7 @@ static void AuVirtioNetRxPoll(void) {
 		dsb_ish();
 		isb_flush();
 	}
+	__atomic_store_n(&rx_draining, 0, __ATOMIC_RELEASE);
 }
 
 void AuVirtioNetHandler(int spiNum) {

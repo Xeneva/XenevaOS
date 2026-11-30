@@ -1,11 +1,13 @@
 # XenevaOS init.exe Makefile (GCC/LLVM Build)
 
+# target architecture: ARCH=arm64 (default) or ARCH=x86_64, see Libs/arch.mk
+include ../../Libs/arch.mk
+
 TARGET = init.elf
 CROSS_COMPILE ?= aarch64-linux-gnu-
 
 INCLUDES = -I../../Libs/XEClib/includes -I../../Libs/XEClib/includes/c++ -I../../BaseHdr
-OBJDIR = obj
-
+OBJDIR = obj$(XE_OBJSUFFIX)
 BLEED ?= 0
 ifeq ($(BLEED),1)
     BLEED_FLAGS = -D__XENEVA_BLEED__
@@ -33,22 +35,22 @@ ifeq ($(TOOLCHAIN), llvm)
     CC = clang
     LD = clang++
     OBJCOPY = llvm-objcopy
-    LLVM_TARGET = -target aarch64-unknown-windows
+    LLVM_TARGET = $(XE_LLVM_TARGET)
 
     CXXFLAGS = -Wall -Wextra -ffreestanding -fno-stack-protector -fno-stack-check -fno-strict-aliasing \
                -O2 $(LLVM_TARGET) \
-               -DARCH_ARM64 -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS $(BLEED_FLAGS) \
+               $(XE_ARCH_DEFINES) -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS $(BLEED_FLAGS) \
                -Wno-error=incompatible-pointer-types -Wno-error=int-conversion \
                -Wno-implicit-function-declaration -Wno-c++11-narrowing \
                $(INCLUDES)
 
     LDFLAGS = $(LLVM_TARGET) -fuse-ld=lld -nostdlib -Wl,-entry:_aumain -Wl,-base:0x600000000 -Wl,-subsystem:native
 
-    all: init.exe
+    all: $(XE_BINDIR)init.exe
 
-    init.exe: $(OBJS)
+    $(XE_BINDIR)init.exe: $(OBJS)
 	@echo "Linking init.exe (LLVM)..."
-	$(LD) $(LDFLAGS) $(OBJS) ../../Libs/XEClib/libXEClib.a -o $@
+	$(LD) $(LDFLAGS) $(OBJS) ../../Libs/XEClib/$(XE_LIBDIR)libXEClib.a -o $@
 
     $(OBJDIR)/%.o: %.cpp
 	@mkdir -p $(dir $@)
@@ -59,7 +61,7 @@ ifeq ($(TOOLCHAIN), llvm)
 	$(CC) $(CXXFLAGS) -c $< -o $@
 
     clean:
-	rm -rf $(OBJDIR) init.exe
+	rm -rf $(OBJDIR) $(XE_BINDIR)init.exe
 else
     CXX = $(CROSS_COMPILE)g++
     CC = $(CROSS_COMPILE)gcc
@@ -68,18 +70,18 @@ else
 
     CXXFLAGS = -Wall -Wextra -ffreestanding -fno-stack-protector -fno-stack-check -fno-strict-aliasing \
                -O2 -fPIE \
-               -DARCH_ARM64 -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS $(BLEED_FLAGS) \
+               $(XE_ARCH_DEFINES) -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS $(BLEED_FLAGS) \
                $(INCLUDES)
 
-    all: init.exe
+    all: $(XE_BINDIR)init.exe
 
-    init.exe: $(TARGET)
+    $(XE_BINDIR)init.exe: $(TARGET)
 	@echo "Converting ELF to PE32+ (init.exe)..."
-	$(OBJCOPY) -O pei-aarch64-little $(TARGET) init.exe
+	$(OBJCOPY) -O pei-aarch64-little $(TARGET) $(XE_BINDIR)init.exe
 
     $(TARGET): $(OBJS)
 	@echo "Linking init.elf..."
-	$(LD) -nostdlib -T linker.ld $(OBJS) ../../Libs/XEClib/libXEClib.a -o $@
+	$(LD) -nostdlib -T linker.ld $(OBJS) ../../Libs/XEClib/$(XE_LIBDIR)libXEClib.a -o $@
 
     $(OBJDIR)/%.o: %.cpp
 	@mkdir -p $(dir $@)
@@ -90,5 +92,5 @@ else
 	$(CC) $(CXXFLAGS) -c $< -o $@
 
     clean:
-	rm -rf $(OBJDIR) $(TARGET) init.exe
+	rm -rf $(OBJDIR) $(TARGET) $(XE_BINDIR)init.exe
 endif

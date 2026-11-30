@@ -3,7 +3,7 @@
 
 #include <aurora.h>
 #include <Fs/vfs.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/sched.h>
 
 /** @brief AuSrvfsInitialize -- mount the /srv proxy file system */
 extern void AuSrvfsInitialize(void);
@@ -19,9 +19,9 @@ extern void AuSrvfsNoteOpenMode(int mode);
 
 /** @brief syscall bracket hooks: restartable operations replay per-syscall history */
 extern int g_srvfs_active;
-extern void AuSrvfsSyscallEnterSlow(AA64Thread* thr);
-extern void AuSrvfsSyscallExitSlow(AA64Thread* thr);
-static inline void AuSrvfsSyscallEnter(AA64Thread* thr) { if (g_srvfs_active) AuSrvfsSyscallEnterSlow(thr); }
-static inline void AuSrvfsSyscallExit(AA64Thread* thr) { if (g_srvfs_active) AuSrvfsSyscallExitSlow(thr); }
+extern void AuSrvfsSyscallEnterSlow(AuThread* thr);
+extern void AuSrvfsSyscallExitSlow(AuThread* thr);
+static inline void AuSrvfsSyscallEnter(AuThread* thr) { if (g_srvfs_active) AuSrvfsSyscallEnterSlow(thr); }
+static inline void AuSrvfsSyscallExit(AuThread* thr) { if (g_srvfs_active) AuSrvfsSyscallExitSlow(thr); }
 
 #endif

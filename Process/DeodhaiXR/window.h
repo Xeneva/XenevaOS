@@ -94,6 +94,8 @@ typedef struct _win_info_ {
 	double alphaValue;
 	bool windowReady;
 	bool zoomed;
+	/* set by the compositor: the window fills the work area */
+	bool maximized;
 } WinSharedInfo;
 
 static inline bool WinSharedFlagLoad(const bool* flag) {
@@ -134,6 +136,13 @@ typedef struct _win_ {
 	int resizeY;
 	int resizeW;
 	int resizeH;
+	/* maximize state, see maximize.h */
+	bool maximized;
+	uint8_t maxPending;
+	int restoreX;
+	int restoreY;
+	int restoreW;
+	int restoreH;
 	bool markForClose;
 	uint8_t animFrameCount;
 	int animAlphaVal;

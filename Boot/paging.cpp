@@ -452,6 +452,49 @@ size_t arch_get_recursive_slot() {
 	return recursive_slot;
 }
 
+/*
+ * XEPagingInstallPhysicalDirectMap -- map physical memory [0, size) at
+ * base (one PML4 slot, at most 512 GiB): 1 GiB pages when the CPU has
+ * them, 2 MiB pages otherwise. Write back; the firmware's MTRRs keep the
+ * MMIO ranges uncached. The kernel's P2V/V2P rely on this map.
+ * @return the number of bytes mapped, 0 on failure
+ */
+uint64_t XEPagingInstallPhysicalDirectMap(uint64_t base, uint64_t size) {
+	PML4_ENTRY* pml4 = getPML4(nullptr);
+	size_t idx = getPML4index((void*)base);
+	if (pml4[idx] & PAGING_PRESENT)
+		return 0;
+	uint32_t eax = 0x80000001, ebx, ecx = 0, edx;
+	__asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
+	bool gb_pages = (edx & (1u << 26)) != 0;
+	size_t gbs = (size + (1ULL << 30) - 1) >> 30;
+	if (gbs > 512)
+		gbs = 512;
+	paddr_t pdpt = XEPmmngrAllocate();
+	if (!pdpt)
+		return 0;
+	uint64_t* pdpt_v = (uint64_t*)pdpt; /* the firmware identity maps RAM */
+	for (size_t i = 0; i < 512; i++)
+		pdpt_v[i] = 0;
+	for (size_t g = 0; g < gbs; g++) {
+		if (gb_pages) {
+			pdpt_v[g] = ((uint64_t)g << 30) | PAGING_PRESENT | PAGING_WRITABLE | PAGING_SIZEBIT;
+			continue;
+		}
+		paddr_t pd = XEPmmngrAllocate();
+		if (!pd)
+			return 0;
+		uint64_t* pd_v = (uint64_t*)pd;
+		for (size_t j = 0; j < 512; j++)
+			pd_v[j] = ((uint64_t)g << 30) | ((uint64_t)j << 21) | PAGING_PRESENT | PAGING_WRITABLE |
+					  PAGING_SIZEBIT;
+		pdpt_v[g] = pd | PAGING_PRESENT | PAGING_WRITABLE;
+	}
+	pml4[idx] = pdpt | PAGING_PRESENT | PAGING_WRITABLE;
+	set_paging_root((uint64_t)get_paging_root());
+	return (uint64_t)gbs << 30;
+}
+
 void* arch_get_pml4ptr() {
 	return pml4ptr;
 }

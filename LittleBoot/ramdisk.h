@@ -54,4 +54,10 @@ extern uint64_t LBRamdiskGetStartAddress();
 
 extern uint64_t LBRamdiskGetEndAddress();
 
+/*
+ * LBRamdiskGetKernelEntry -- entry point of the loaded kernel, 0 if
+ * LBRamdiskInitialize could not load it
+ */
+extern uint64_t LBRamdiskGetKernelEntry();
+
 #endif

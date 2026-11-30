@@ -219,36 +219,134 @@ void LBDTBGetRootCells(int* address_cells, int* size_cells){
 }
 
 /*
- * LBDTBGetMemorySize -- gets memory size from
- * device tree blob
- * @param memaddr -- address where to put the physical
- * start address
- * @param physSize -- total size of the physical memory
+ * LBDTBReadRegRanges -- append every <address size> pair of a reg
+ * property to ranges
+ * @param regs -- reg property (from dtb_node_find_property)
+ * @param address_cells -- #address-cells of the parent node
+ * @param size_cells -- #size-cells of the parent node
+ * @param ranges -- output array
+ * @param count -- entries already in ranges
+ * @param max -- capacity of ranges
+ * @return new number of entries in ranges
  */
-void LBDTBGetMemorySize(uint64_t *memaddr, size_t *physSize) {
+static int LBDTBReadRegRanges(uint32_t* regs, int address_cells, int size_cells,
+    memory_region_t* ranges, int count, int max){
+    int cells = address_cells + size_cells;
+    if (cells <= 0)
+        return count;
+    int pairs = LBDTBPropLength(regs) / (4 * cells);
+    for (int i = 0; i < pairs && count < max; i++){
+        uint64_t base = LBDTBPropReadCells(regs, i * cells, address_cells);
+        uint64_t size = LBDTBPropReadCells(regs, i * cells + address_cells, size_cells);
+        if (size == 0)
+            continue;
+        ranges[count].base = base;
+        ranges[count].size = size;
+        ranges[count].page_count = size / 0x1000;
+        count++;
+    }
+    return count;
+}
+
+/*
+ * LBDTBGetMemoryRanges -- SDRAM ranges from the device tree /memory
+ * node. The Pi 3 firmware writes one range; the Pi 5 firmware writes
+ * one per bank, split around the VideoCore's memory below 1 GiB
+ * @param ranges -- where to put the ranges
+ * @param max -- capacity of ranges
+ * @return number of ranges found
+ */
+int LBDTBGetMemoryRanges(memory_region_t* ranges, int max) {
     LBUartPutString("Searching memory node \n");
-    uint32_t * memory = dtb_find_node_prefix("memory");
+    uint32_t * memory = dtb_find_node_prefix("memory@");
+    if (!memory)
+        memory = dtb_find_node_prefix("memory");
     if (!memory){
         LBUartPutString("DTB no memory node \n");
-        return;
+        return 0;
     }
 
     uint32_t *regs = dtb_node_find_property(memory, "reg");
     if (!regs){
         LBUartPutString("DTB: Memory node has no regs \n");
-        return;
+        return 0;
     }
     /* regs[0] is the property length, the <address size> cells follow
-     * (BCM2837: #address-cells = <1>, #size-cells = <1>) */
+     * (BCM2837: #address-cells = <1>, #size-cells = <1>,
+     *  BCM2712: #address-cells = <2>, #size-cells = <1>) */
     int address_cells, size_cells;
     LBDTBGetRootCells(&address_cells, &size_cells);
-    uint64_t memaddr_ = LBDTBPropReadCells(regs, 0, address_cells);
-    uint64_t memsize_ = LBDTBPropReadCells(regs, address_cells, size_cells);
+    int count = LBDTBReadRegRanges(regs, address_cells, size_cells, ranges, 0, max);
     LBUartPutString("DTB: Memory node found \n");
-    LBUartPrintHex(memaddr_);
-    LBUartPrintHex(memsize_);
-    *memaddr = memaddr_;
-    *physSize = memsize_;
+    for (int i = 0; i < count; i++){
+        LBUartPutString("DTB: RAM ");
+        LBUartPrintHex(ranges[i].base);
+        LBUartPutString("     size ");
+        LBUartPrintHex(ranges[i].size);
+    }
+    return count;
+}
+
+#define LB_MAX_RESERVED_NODES 16
+static uint32_t* reserved_nodes[LB_MAX_RESERVED_NODES];
+static int reserved_node_count;
+
+static void LBDTBCollectReservedNode(uint32_t* child){
+    if (reserved_node_count < LB_MAX_RESERVED_NODES)
+        reserved_nodes[reserved_node_count++] = child;
+}
+
+/*
+ * LBDTBGetReservedRanges -- memory the firmware asks the OS to stay
+ * out of: the FDT memory reservation block (/memreserve/) and every
+ * /reserved-memory child with a reg (on the Pi 5, TF-A's bl31 at
+ * 0..512 KiB). Children without reg (linux,cma) are only a size hint
+ * @param ranges -- where to put the ranges
+ * @param max -- capacity of ranges
+ * @return number of ranges found
+ */
+int LBDTBGetReservedRanges(memory_region_t* ranges, int max){
+    int count = 0;
+    if (!dtb_)
+        return 0;
+
+    /* memory reservation block: big endian <u64 address, u64 size>
+     * pairs, terminated by an all zero entry */
+    fdt_header_t* fdt = (fdt_header_t*)dtb_;
+    uint32_t* rsv = (uint32_t*)((uint64_t)dtb_ + swizzle(fdt->off_mem_rsvmap));
+    for (; count < max; rsv += 4){
+        uint64_t base = ((uint64_t)swizzle(rsv[0]) << 32) | swizzle(rsv[1]);
+        uint64_t size = ((uint64_t)swizzle(rsv[2]) << 32) | swizzle(rsv[3]);
+        if (base == 0 && size == 0)
+            break;
+        ranges[count].base = base;
+        ranges[count].size = size;
+        ranges[count].page_count = size / 0x1000;
+        count++;
+    }
+
+    uint32_t* rmem = dtb_find_node_prefix("reserved-memory");
+    if (!rmem)
+        return count;
+    int address_cells, size_cells;
+    LBDTBGetRootCells(&address_cells, &size_cells);
+    uint32_t* ac = dtb_node_find_property(rmem, "#address-cells");
+    uint32_t* sc = dtb_node_find_property(rmem, "#size-cells");
+    if (ac)
+        address_cells = (int)LBDTBPropReadCells(ac, 0, 1);
+    if (sc)
+        size_cells = (int)LBDTBPropReadCells(sc, 0, 1);
+
+    /* skip_node wants the FDT_BEGIN_NODE token, the finder returns the
+     * name right after it */
+    reserved_node_count = 0;
+    skip_node(rmem - 1, LBDTBCollectReservedNode);
+    for (int i = 0; i < reserved_node_count; i++){
+        uint32_t* regs = dtb_node_find_property(reserved_nodes[i], "reg");
+        if (regs)
+            count = LBDTBReadRegRanges(regs, address_cells, size_cells, ranges, count, max);
+    }
+    return count;
 }
 
 

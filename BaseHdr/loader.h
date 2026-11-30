@@ -34,9 +34,6 @@
 #include <pe.h>
 #include <process.h>
 
-#ifdef ARCH_X64
-#include <Sync/mutex.h>
-#endif
 
 /* the base address from where every executable image
  * starts
@@ -54,6 +51,13 @@ extern void AuInitialiseLoader();
 * @param argv -- array of argument in strings
 */
 extern int AuLoadExecToProcess(AuProcess* proc, char* filename, int argc, char** argv);
+
+/*
+* AuLoaderThreadGone -- release the exec loader lock if the
+* thread being freed still holds it
+* @param thr -- the thread being freed
+*/
+extern void AuLoaderThreadGone(AuThread* thr);
 
 /*
 * AuProcessEntUser -- main kernel thread call
@@ -77,14 +81,6 @@ extern int AuLoadElfImage(AuProcess* proc, struct __mm_file_back__* fb, size_t i
 /* Build the musl initial stack (argc, argv, envp, auxv) and return the sp. */
 extern uint64_t AuLinuxBuildUserStack(AuUserEntry* uentry);
 
-#ifdef ARCH_X64
-/*
-* AuLoaderGetMutex -- returns loader
-* mutex
-*/
-extern AuMutex* AuLoaderGetMutex();
-
-#endif
 
 extern bool AuIsLoaderBusy();
 #endif

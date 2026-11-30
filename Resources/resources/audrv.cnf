@@ -1,4 +1,6 @@
 (1)[02,00]/virtnet.dll |
 (2)[6900,4185]/virtsnd.dll |
 (3)[6900,4162]/virtblk.dll |
+(4)[01,08]/nvme.dll |
+(5)[04,03]/ihda.dll |
 (0)

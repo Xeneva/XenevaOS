@@ -34,9 +34,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <sys/mman.h>
-#if defined(ARCH_ARM64)
-#include <arm_neon.h>
-#endif
+#include <xe_neon.h>
 
 /* timeline (ms) */
 #define PAPERASH_SWEEP_MS	 560.0f /* the burn front crosses the window top to bottom */
@@ -108,7 +106,7 @@ static inline float _paperash_sin(float x) {
 	return 0.225f * (y * ay - y) + y;
 }
 
-#if defined(ARCH_ARM64)
+#ifdef XE_NEON
 static inline float32x4_t _paperash_sin4(float32x4_t x) {
 	float32x4_t n = vrndmq_f32(vmlaq_n_f32(vdupq_n_f32(0.5f), x, PAPERASH_INV_TWO_PI));
 	x = vmlsq_n_f32(x, n, PAPERASH_TWO_PI);
@@ -366,7 +364,7 @@ static void _paperash_bbox_add(PaperAsh* a, int x0, int y0, int x1, int y1) {
 static void _paperash_motion(PaperAsh* a, int i0, int i1) {
 	const float t = a->t;
 	int i = i0;
-#if defined(ARCH_ARM64)
+#ifdef XE_NEON
 	const float32x4_t vt = vdupq_n_f32(t), zero = vdupq_n_f32(0.0f);
 	const float32x4_t ms = vdupq_n_f32(0.001f), half = vdupq_n_f32(0.5f);
 	const float32x4_t minFlip = vdupq_n_f32(PAPERASH_MIN_FLIP), one = vdupq_n_f32(1.0f);
@@ -653,7 +651,7 @@ static inline uint32_t _paperash_tint_pixel(uint32_t p, const PaperAshTint* t) {
  */
 void DeodhaiPaperAshTintRun(uint32_t* run, int n, const PaperAshTint* t) {
 	int i = 0;
-#if defined(ARCH_ARM64)
+#ifdef XE_NEON
 	static const uint8_t wts[16] = {29, 150, 77, 0, 29, 150, 77, 0, 29, 150, 77, 0, 29, 150, 77, 0};
 	/* luma byte of pixel p into its b, g, r bytes; 16 = out of range -> 0 */
 	static const uint8_t spread[16] = {0, 0, 0, 16, 1, 1, 1, 16, 2, 2, 2, 16, 3, 3, 3, 16};
@@ -694,7 +692,7 @@ static void _paperash_gather(const PaperAsh* a, uint32_t* out, int32_t U, int32_
 	const int wmax = a->w - 1, hmax = a->h - 1, stride = a->w;
 	const uint32_t* snap = a->snap;
 	int i = 0;
-#if defined(ARCH_ARM64)
+#ifdef XE_NEON
 	static const int32_t steps[4] = {0, 1, 2, 3};
 	const int32x4_t vs = vld1q_s32(steps);
 	int32x4_t vu = vmlaq_n_s32(vdupq_n_s32(U), vs, dU);
@@ -811,7 +809,7 @@ static void _paperash_draw_flake(ChCanvas* canvas, const PaperAsh* a, int i, flo
 	y1 = y1 < cy1 ? y1 : cy1;
 	if (y0 >= y1)
 		return;
-#if defined(ARCH_ARM64)
+#ifdef XE_NEON
 	const float32x4_t vL = vld1q_f32(L), vU = vld1q_f32(U), vS = vld1q_f32(S);
 #endif
 	static PaperAshBatch batch; /* single compositor thread */
@@ -821,7 +819,7 @@ static void _paperash_draw_flake(ChCanvas* canvas, const PaperAsh* a, int i, flo
 	const int32_t dU = _paperash_fixed(m00), dV = _paperash_fixed(m10);
 	for (int y = y0; y < y1; y++) {
 		const float dy = (float)y + 0.5f - cys;
-#if defined(ARCH_ARM64)
+#ifdef XE_NEON
 		const float lo = vmaxvq_f32(vmlaq_n_f32(vL, vS, dy));
 		const float hi = vminvq_f32(vmlaq_n_f32(vU, vS, dy));
 #else

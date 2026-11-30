@@ -30,7 +30,7 @@
 **/
 
 #include <timer.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 #include <Board/board.h>
 #include <string.h>
 #include <aucon.h>
@@ -55,7 +55,8 @@ static void AuWalltimeUpdate();
 static inline uint64_t _get_current_us() {
 	uint64_t cnt = get_cntpct_el0();
 	uint64_t freq = get_cntfrq_el0();
-	return (cnt * 1000000ULL) / freq;
+	/* split: cnt * 1000000 overflows 64 bits after 11 days at 19.2 MHz */
+	return cnt / freq * 1000000ULL + cnt % freq * 1000000ULL / freq;
 }
 
 static inline uint64_t _get_current_ms() {
@@ -103,10 +104,13 @@ void AuroraTimerInitialize() {
 	}
 
 	/** also, let userspace access counter value for timing */
+#ifdef ARCH_ARM64
 	uint64_t k;
 	__asm__ volatile("mrs %0, cntkctl_el1" : "=r"(k));
 	k |= (1ULL << 0) | (1ULL << 1);
 	__asm__ volatile("msr cntkctl_el1, %0\n isb" ::"r"(k));
+#endif
+	/* x86_64: rdtsc is allowed in user mode (CR4.TSD clear) */
 }
 
 /**
@@ -246,7 +250,7 @@ uint64_t AuGetCurrentUS() {
 }
 
 void __kernel_timer_alarm_callback(void* param) {
-	AA64Thread* thr = (AA64Thread*)param;
+	AuThread* thr = (AuThread*)param;
 	AuAllocSignal(thr, SIGALRM);
 }
 
@@ -256,7 +260,7 @@ void __kernel_timer_alarm_callback(void* param) {
  * @param thr -- pointer to thread which requires one-shot timer
  * @param seconds -- amount of second to wait
  */
-static int AuTimerCalculateAlarm_unlocked(AA64Thread* thr, uint64_t seconds) {
+static int AuTimerCalculateAlarm_unlocked(AuThread* thr, uint64_t seconds) {
 	uint64_t now = _get_current_us();
 	int remaining_sec = 0;
 
@@ -320,7 +324,7 @@ static inline uint64_t _us_to_timeval(uint64_t us, timeval_t* tv) {
  *@brief AuTimerSetITimer -- posix standard implementation of 
  * setting periodic timer
  */
-static int AuTimerSetITimer_unlocked(AA64Thread* thr, int which, const itimerval_t* newval, itimerval_t* oldval) {
+static int AuTimerSetITimer_unlocked(AuThread* thr, int which, const itimerval_t* newval, itimerval_t* oldval) {
 	if (which != ITIMER_REAL)
 		return -1;
 
@@ -381,7 +385,7 @@ static int AuTimerSetITimer_unlocked(AA64Thread* thr, int which, const itimerval
 	return 0;
 }
 
-static int AuTimerGetITimer_unlocked(AA64Thread* thr, int which, itimerval_t* curr_value) {
+static int AuTimerGetITimer_unlocked(AuThread* thr, int which, itimerval_t* curr_value) {
 	if (which != ITIMER_REAL)
 		return -1;
 	if (!curr_value)
@@ -486,21 +490,21 @@ bool AuroraTimerIsActive(int tNum) {
 	return r;
 }
 
-int AuTimerCalculateAlarm(AA64Thread* thr, uint64_t seconds) {
+int AuTimerCalculateAlarm(AuThread* thr, uint64_t seconds) {
 	uint64_t d = AuAcquireSpinlockIrqSave(&s_timer_lock);
 	int r = AuTimerCalculateAlarm_unlocked(thr, seconds);
 	AuReleaseSpinlockIrqRestore(&s_timer_lock, d);
 	return r;
 }
 
-int AuTimerSetITimer(AA64Thread* thr, int which, const itimerval_t* newval, itimerval_t* oldval) {
+int AuTimerSetITimer(AuThread* thr, int which, const itimerval_t* newval, itimerval_t* oldval) {
 	uint64_t d = AuAcquireSpinlockIrqSave(&s_timer_lock);
 	int r = AuTimerSetITimer_unlocked(thr, which, newval, oldval);
 	AuReleaseSpinlockIrqRestore(&s_timer_lock, d);
 	return r;
 }
 
-int AuTimerGetITimer(AA64Thread* thr, int which, itimerval_t* curr_value) {
+int AuTimerGetITimer(AuThread* thr, int which, itimerval_t* curr_value) {
 	uint64_t d = AuAcquireSpinlockIrqSave(&s_timer_lock);
 	int r = AuTimerGetITimer_unlocked(thr, which, curr_value);
 	AuReleaseSpinlockIrqRestore(&s_timer_lock, d);

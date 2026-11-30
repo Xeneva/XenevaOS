@@ -37,7 +37,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <process.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/sched.h>
 #include <aucon.h>
 #include <Serv/sysserv.h>
 #include <Drivers/uart.h>
@@ -233,7 +233,7 @@ size_t AuTTYSlaveRead(AuVFSNode* fsys, AuVFSNode* file, uint64_t* buffer, uint32
  */
 size_t AuTTYSlaveWrite(AuVFSNode* fsys, AuVFSNode* file, uint64_t* buffer, uint32_t len) {
 	//char* data = (char*)buffer;
-	AA64Thread* curr_th = AuGetCurrentThread();
+	AuThread* curr_th = AuGetCurrentThread();
 	uint8_t* aligned_buf = (uint8_t*)buffer;
 	TTY* tty = (TTY*)file->device;
 	if (!tty)
@@ -242,7 +242,7 @@ size_t AuTTYSlaveWrite(AuVFSNode* fsys, AuVFSNode* file, uint64_t* buffer, uint3
 		len = 1024;
 
 	if (CircBufFull(tty->masterbuf)) {
-		/*AA64Registers* regs = AA64GetCurrentRegCtx();
+		/*AuRegisters* regs = AA64GetCurrentRegCtx();
 		AuScheduleThread(regs);*/
 		AuSleepThread(curr_th, 10);
 		AuScheduleNext();
@@ -306,7 +306,7 @@ int AuTTYIoControl(AuVFSNode* file, int code, void* arg) {
 	}
 
 	case TIOSPGRP: {
-		AA64Thread* currthr = AuGetCurrentThread();
+		AuThread* currthr = AuGetCurrentThread();
 		if (!currthr)
 			return 0;
 		AuProcess* proc = AuProcessFindThread(currthr);
@@ -397,7 +397,7 @@ AuVFSNode* AuTTYCreateSlave(TTY* tty) {
  * @return 1 on success and -1 on failure
  */
 int AuTTYCreate(int* master_fd, int* slave_fd) {
-	AA64Thread* thr = AuGetCurrentThread();
+	AuThread* thr = AuGetCurrentThread();
 	AuProcess* proc = AuProcessFindThread(thr);
 	if (!proc)
 		return -1;

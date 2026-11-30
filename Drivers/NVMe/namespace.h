@@ -1,7 +1,7 @@
 /**
 * BSD 2-Clause License
 *
-* Copyright (c) 2022-2024, Manas Kamal Choudhury
+* Copyright (c) 2022-2026, Manas Kamal Choudhury
 * All rights reserved.
 *
 * Redistribution and use in source and binary forms, with or without
@@ -27,29 +27,16 @@
 *
 **/
 
-#ifndef __NAMESPACE_H__
-#define __NAMESPACE_H__
+#ifndef __NVME_NAMESPACE_H__
+#define __NVME_NAMESPACE_H__
 
-#include <stdint.h>
 #include "nvme.h"
 
-typedef struct _nvme_namespace_ {
-	uint64_t totalSizeInGiB;
-	uint64_t totalSizeInMiB;
-	uint64_t totalSizeInBytes;
-	int blockSize;
-	uint64_t maxBlocks;
-	uint64_t nsID;
-	uint64_t physDataBuffer;
-	uint64_t physMMIOBuffer;
-}NVMeNamespace;
+/**
+ * @brief NVMeScanNamespaces -- identify the controller's active namespaces
+ * and register each usable one as a vdisk (nvme<c>n<id>)
+ * @return number of namespaces registered, -1 on error
+ */
+extern int NVMeScanNamespaces(NVMeCtrl* c);
 
-/*
-* NVMeInitialiseNamespace -- initialise and register a NVMe namespace
-* @param nvme -- NVMe data structure
-* @param controller -- controller information
-* @param ni -- Namespace information
-* @param id -- Namespace id
-*/
-void NVMeInitialiseNamespace(NVMeDev* nvme, NVMeControllerIdentity* controller, NamespaceIdentity *ni, int id);
 #endif

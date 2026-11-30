@@ -54,7 +54,9 @@ extern "C"
 	 * wrong. When this side follows it, the thing that has to change is
 	 * uart.c's register-save-area walk -- not this typedef back and forth.
 	 */
-#ifdef __GNUC__
+#if defined(__GNUC__) || (defined(__clang__) && (defined(ARCH_X64) || defined(__x86_64__)))
+	/* x86_64 (Win64 ABI): __builtin_va_list is a plain char pointer into
+	 * the argument slots, so pointer casts onto it keep working */
 	typedef __builtin_va_list va_list;
 #else
 	/* va list parameter list */
@@ -71,7 +73,13 @@ extern "C"
 	((sizeof(TYPE)+sizeof(STACKITEM)-1)	\
 	& ~(sizeof(STACKITEM)-1))
 
-#if defined(ARCH_X64) || defined(__x86_64__)
+#if (defined(ARCH_X64) || defined(__x86_64__)) && defined(__clang__)
+	/* the builtins make the compiler home the register arguments, a
+	 * pointer walk from &LASTARG would read a local copy instead */
+#define va_start(ap, last) __builtin_va_start(ap, last)
+#define va_arg(ap, type) __builtin_va_arg(ap, type)
+#define va_end(ap) __builtin_va_end(ap)
+#elif defined(ARCH_X64) || defined(__x86_64__)
 	/* &(LASTARG) points to the LEFTMOST argument of the function call
 	(before the ...) */
 #define	va_start(AP, LASTARG)	\

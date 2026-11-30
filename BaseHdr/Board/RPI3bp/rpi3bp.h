@@ -111,6 +111,12 @@ extern void AuRPI3Initialize();
  */
 extern void AuRPI3PostSchedulerInitialize();
 
+/*
+ * AuRPI3SdhciInitialize -- register the EMMC controller (SD card slot)
+ * on the SDIO bus (Board/Rpi3bp/rpi3sdhci.c)
+ */
+extern void AuRPI3SdhciInitialize();
+
 /* firmware clock ids (mailbox property interface) */
 #define RPI_FW_CLOCK_UART 2
 #define RPI_FW_CLOCK_CORE 4
@@ -141,6 +147,26 @@ AU_EXTERN AU_EXPORT int AuRPISetExpGPIO(uint32_t gpio, uint32_t level);
  * AuRPIGetBoardSerial -- 64-bit board serial number, 0 on failure
  */
 AU_EXTERN AU_EXPORT uint64_t AuRPIGetBoardSerial();
+
+#define RPI_FW_CLOCK_ARM			3
+#define RPI_FW_TAG_GET_CLOCK		0x00030002
+#define RPI_FW_TAG_GET_MAX_CLOCK	0x00030004
+#define RPI_FW_TAG_GET_MIN_CLOCK	0x00030007
+#define RPI_FW_TAG_GET_TEMPERATURE	0x00030006 /* id 0, millidegrees C */
+#define RPI_FW_TAG_GET_THROTTLED	0x00030046
+#define RPI_FW_TAG_GET_CLOCK_MEASURED 0x00030047
+
+/* throttle state bits: now (0-3) and since boot (16-19) */
+#define RPI_THROTTLE_UNDERVOLT	(1u << 0)
+#define RPI_THROTTLE_FREQ_CAP	(1u << 1)
+#define RPI_THROTTLE_THROTTLED	(1u << 2)
+#define RPI_THROTTLE_SOFT_TEMP	(1u << 3)
+
+/*
+ * AuRPIGetFirmwareValue -- one value from a firmware "get" tag, returns
+ * 1 on success
+ */
+AU_EXTERN AU_EXPORT int AuRPIGetFirmwareValue(uint32_t tag, uint32_t id, uint32_t* value);
 
 /* AuRPI3ICInit -- initialize RPI3 local interrupt controller (boot core) */
 extern void AuRPI3ICInit();

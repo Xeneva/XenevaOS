@@ -234,7 +234,13 @@ int DisplayLive() {
 	return 0; /* unreachable */
 }
 
-int main() {
+extern int MonitorGui(int argc, char* argv[]);
+
+int main(int argc, char* argv[]) {
+	/* --gui: graphs in a window (the launcher passes its [Param] as argv[0]) */
+	for (int i = 0; i < argc; i++)
+		if (argv[i] && !strcmp(argv[i], "--gui"))
+			return MonitorGui(argc, argv);
 	signal(SIGINT, SignalHandler);
 	signal(SIGKILL, SignalHandler);
 	DisplayLive();

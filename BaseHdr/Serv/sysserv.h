@@ -35,14 +35,11 @@
 #include <timer.h>
 #include <aurora.h>
 
-#ifdef ARCH_ARM64
-#include <Hal/AA64/aa64cpu.h>
+#if defined(ARCH_ARM64) || defined(ARCH_X64)
+#include <Hal/cpu.h>
 #include <signal.h>
 #endif
 
-#ifdef ARCH_X64
-#include <Hal/x86_64_signal.h>
-#endif
 #include <Net/socket.h>
 
 /* maximum supported system calls */
@@ -60,14 +57,7 @@
 */
 extern int PauseThread();
 
-#ifdef ARCH_X64
-/*
-* GetThreadID -- returns currently running thread id
-*/
 extern uint64_t GetThreadID();
-#elif ARCH_ARM64
-extern uint64_t GetThreadID();
-#endif
 
 /**
 * @brief GetProcessID -- returns currently running process
@@ -115,23 +105,18 @@ extern int ProcessSleep(uint64_t ms);
 /**
 * @brief SignalReturn -- returns from a signal handler
 */
-extern void SignalReturn(int num);
-
 #ifdef ARCH_X64
-/*
-* SetSignal -- register a signal handler
-* @param signo -- signal number
-* @param handler -- handler to register
-*/
-extern int SetSignal(int signo, AuSigHandler handler);
-#elif ARCH_ARM64
+extern uint64_t SignalReturn(int num);
+#else
+extern void SignalReturn(int num);
+#endif
+
 /*
 * SetSignal -- register a signal handler
 * @param signo -- signal number
 * @param handler -- handler to register
 */
 extern int SetSignal(int signo, AuSignalHandler handler);
-#endif
 /**
 * @brief CreateSharedMem -- create a shared memory chunk
 * @param key -- key to use
@@ -393,7 +378,7 @@ extern int GetITimer(int which, const itimerval_t* curr_value);
  */
 extern int ExitSubThread(int thread_id);
 
-#ifdef ARCH_ARM64
-extern AA64Registers* AA64GetCurrentRegCtx();
+#if defined(ARCH_ARM64) || defined(ARCH_X64)
+extern AuRegisters* AA64GetCurrentRegCtx();
 #endif
 #endif

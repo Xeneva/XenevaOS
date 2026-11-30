@@ -1,11 +1,13 @@
 # Mbed TLS 3.6 client for XenevaOS. Upstream Apache-2.0 files stay in
 # include/ and library/. This Makefile only adds the Xeneva port.
 
-TOOLCHAIN ?= llvm
-TARGET = libmbedtls.a
+# target architecture: ARCH=arm64 (default) or ARCH=x86_64, see Libs/arch.mk
+include ../../Libs/arch.mk
 
+TOOLCHAIN ?= llvm
+TARGET = $(XE_LIBDIR)libmbedtls.a
 ROOT = .
-OBJDIR = obj
+OBJDIR = obj$(XE_OBJSUFFIX)
 XE_INCLUDES = -I../../Libs/XEClib/includes -I../../Libs/XEClib/includes/c++ -I../../BaseHdr
 MBEDTLS_INCLUDES = -I$(ROOT)/include -I$(ROOT)/library -I$(ROOT)/port \
                    -I../zlib -I../brotli/c/include
@@ -23,9 +25,9 @@ PORT_CPP_OBJS = $(OBJDIR)/port/https.o
 GEN_OBJS = $(OBJDIR)/cacert.o
 OBJS = $(LIB_OBJS) $(PORT_C_OBJS) $(PORT_CPP_OBJS) $(GEN_OBJS)
 
-LLVM_TARGET = -target aarch64-unknown-windows
+LLVM_TARGET = $(XE_LLVM_TARGET)
 COMMON = $(LLVM_TARGET) -ffreestanding -fno-stack-protector -fno-stack-check \
-         -O2 -DARCH_ARM64 -D__STDC_LIMIT_MACROS -U_WIN32 -U_WIN64 -U__WIN32__ \
+         -O2 $(XE_ARCH_DEFINES) -D__STDC_LIMIT_MACROS -U_WIN32 -U_WIN64 -U__WIN32__ \
          -U_MSC_VER $(CONFIG) $(MBEDTLS_INCLUDES)
 
 ifeq ($(TOOLCHAIN), llvm)
@@ -62,6 +64,7 @@ $(OBJDIR)/port/https.o: $(ROOT)/port/https.cpp
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(TARGET): $(OBJS)
+	@mkdir -p $(dir $@)
 	$(AR) rcs $@ $(OBJS)
 
 host-selftest:

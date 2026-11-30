@@ -82,6 +82,9 @@ typedef uint32_t CapRights;
 /** operating system identity */
 #define XENEVA_OS_NAME "XenevaOS"
 
+/** operating system release, separate from the kernel release */
+#define XENEVA_OS_RELEASE "2.0.0"
+
 //using hardcoded value
 #define XENEVA_OS_NODENAME "jajabor-xeneva"
 
@@ -96,8 +99,8 @@ typedef uint32_t CapRights;
 #define XENEVA_KERNEL_BUILD		"x86_64"
 #define XENEVA_KERNEL_BUILD_TAG "jajabor"
 /** Target architecture */
-#define XENEVA_KERNEL_ARCH "x86_64"
-#define XENEVA_KERNEL_MACHINE
+#define XENEVA_KERNEL_ARCH	  "x86_64"
+#define XENEVA_KERNEL_MACHINE "x86_64-pc"
 
 #elif ARCH_ARM64
 #define XENEVA_KERNEL_VERSION	"1.0.0"
@@ -112,6 +115,8 @@ typedef uint32_t CapRights;
 #define XENEVA_KERNEL_MACHINE "aarch64-qemu-virt"
 #elif __TARGET_BOARD_RPI3__
 #define XENEVA_KERNEL_MACHINE "aarch64_rpi3"
+#elif __TARGET_BUILD_RPI5__
+#define XENEVA_KERNEL_MACHINE "aarch64_rpi5"
 #endif
 
 #elif ARCH_RISCV64
@@ -154,6 +159,10 @@ typedef struct _lbprotocol_ {
 	uint64_t physicalStart;
 	uint64_t physicalEnd;
 	uint64_t numberOfPages;
+	/* virtual address of LittleBoot's HDMI progress strip (top rows of
+	 * the framebuffer, mapped write-back in TTBR1), 0 if none; see
+	 * bootdiag.h */
+	uint64_t diagStrip;
 } AuLittleBootProtocol;
 
 #define BOOT_UEFI_x64		  1

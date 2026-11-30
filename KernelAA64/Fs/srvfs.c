@@ -29,8 +29,8 @@
 #include <Cred/group.h>
 #include <Mm/kmalloc.h>
 #include <Drivers/uart.h>
-#include <Hal/AA64/aa64lowlevel.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/lowlevel.h>
+#include <Hal/sched.h>
 #include <Serv/sysserv.h>
 #include <process.h>
 #include <auipc.h>
@@ -115,25 +115,30 @@ static Hist* hist_get(uint64_t tid) {
 	return NULL;
 }
 
-void AuSrvfsSyscallEnterSlow(AA64Thread* thr) {
+void AuSrvfsSyscallEnterSlow(AuThread* thr) {
 	Hist* h = hist_find(thr->thread_id);
 	if (h)
 		h->pass = 0;
 }
 
-void AuSrvfsSyscallExitSlow(AA64Thread* thr) {
+void AuSrvfsSyscallExitSlow(AuThread* thr) {
 	Hist* h = hist_find(thr->thread_id);
 	if (h)
 		hist_drop(h);
 }
 
 /* sleep and come back by re-executing the svc; does not return */
-static void sleep_and_restart(AA64Thread* thr, uint32_t ms) {
-	uint64_t elr;
+static void sleep_and_restart(AuThread* thr, uint32_t ms) {
 	mask_irqs();
+#ifdef ARCH_X64
+	/* SYSCALL is two bytes; rax still holds the number in the frame */
+	AA64GetCurrentRegCtx()->rip -= 2;
+#else
+	uint64_t elr;
 	__asm__ volatile("mrs %0, elr_el1" : "=r"(elr));
 	elr -= 4;
 	__asm__ volatile("msr elr_el1, %0" : : "r"(elr));
+#endif
 	AuSleepThread(thr, ms ? ms : 1);
 	AuScheduleThread(AA64GetCurrentRegCtx());
 }
@@ -154,7 +159,7 @@ static uint64_t sig_of(uint32_t op, uint32_t flags, uint32_t len, const char* na
  * `pos` is restored to its value at the first execution before a replay. */
 static int srv_op(uint32_t* pos, const FsReq* req, const void* wdata, uint32_t wlen, void* out,
 				  uint32_t outcap, FsResp* resp) {
-	AA64Thread* thr = AuGetCurrentThread();
+	AuThread* thr = AuGetCurrentThread();
 	AuProcess* proc = AuHwdevCurrentProcess();
 	if (!thr || !proc)
 		return IPC_E_PERM;

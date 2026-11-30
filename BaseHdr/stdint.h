@@ -36,7 +36,7 @@
 
 typedef unsigned char BOOL;
 
-#ifdef ARCH_ARM64
+#if defined(ARCH_ARM64) || defined(ARCH_X64)
 #if !defined(bool)
 #include <stdbool.h>
 #endif

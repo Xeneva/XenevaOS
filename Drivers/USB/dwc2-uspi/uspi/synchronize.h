@@ -22,7 +22,7 @@
 
 #include "uspi/macros.h"
 #include "uspi/types.h"
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 
 #ifdef __cplusplus
 extern "C" {

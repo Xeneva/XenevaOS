@@ -66,6 +66,12 @@ extern long __bordoisila_copy_from_user(void* dst, const void* usrc, size_t n);
 extern long __bordoisila_copy_to_user(void* udst, const void* src, size_t n);
 
 /**
+ * @brief __bordoisila_copy_to_user_wide -- __bordoisila_copy_to_user with
+ * 8 byte stores for bulk data; same fault safety and return values
+ */
+extern long __bordoisila_copy_to_user_wide(void* udst, const void* src, size_t n);
+
+/**
  * @brief __bordoisila_fixup_table_check -- could be called
  * during kernel initialization to check fixup addresses
  */

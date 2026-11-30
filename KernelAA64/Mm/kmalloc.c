@@ -38,7 +38,7 @@
 #include <Mm/pmmngr.h>
 #include <Sync/spinlock.h>
 #include <aucon.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 
 /* ---- Brk pointer for the TLSF pool ---- */
 static uint64_t _brk_current = KERNEL_BASE_ADDRESS;

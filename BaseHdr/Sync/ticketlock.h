@@ -33,7 +33,11 @@ typedef union {
 static inline void AuTicketLockAcquire(AuTicketLock* l) {
 	uint16_t my = __atomic_fetch_add(&l->t.next, (uint16_t)1, __ATOMIC_RELAXED);
 	while (__atomic_load_n(&l->t.serving, __ATOMIC_ACQUIRE) != my)
+#ifdef ARCH_X64
+		__asm__ volatile("pause" ::: "memory");
+#else
 		__asm__ volatile("wfe" ::: "memory");
+#endif
 }
 
 static inline bool AuTicketLockTryAcquire(AuTicketLock* l) {
@@ -50,7 +54,12 @@ static inline void AuTicketLockRelease(AuTicketLock* l) {
 	uint16_t s = l->t.serving; /* only the holder writes serving */
 	__atomic_store_n(&l->t.serving, (uint16_t)(s + 1), __ATOMIC_RELEASE);
 	/* wake waiters parked in wfe */
+#ifdef ARCH_X64
+	/* TSO: the release store is ordered, waiters poll with pause */
+	__asm__ volatile("" ::: "memory");
+#else
 	__asm__ volatile("dsb ishst\n sev" ::: "memory");
+#endif
 }
 
 #endif

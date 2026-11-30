@@ -32,11 +32,17 @@
 
 #include <stdint.h>
 
+#ifndef BITS_PER_BYTE
 #define BITS_PER_BYTE 8
+#endif
+#ifndef BITS_PER_LONG
 #define BITS_PER_LONG (sizeof(long) * BITS_PER_BYTE)
+#endif
 
 #define BORDOISILA_DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
+#ifndef BITS_TO_LONGS
 #define BITS_TO_LONGS(nr)  BORDOISILA_DIV_ROUND_UP(nr, BITS_PER_LONG)
+#endif
 #define BORDOISILA_BITS_PER_TYPE(type)  (sizeof(type) * BITS_PER_BYTE)
 
 
@@ -58,6 +64,8 @@ static inline int __bf_shf(uint32_t mask) {
 #define BORDOISILA_PREP_FIELD(_mask, _val) \
        (((_val) << __bf_shf(_mask)) & (_mask))
 
+#ifndef ARRAY_SIZE
 #define ARRAY_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]))
+#endif
 
 #endif

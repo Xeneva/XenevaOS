@@ -833,6 +833,7 @@ void* memmove_x64(void* dest, const void* src, size_t n) {
 	return dest;
 }
 
+#ifdef ARCH_ARM64
 void* memmove_aarch64(void* dest, const void* src, size_t n) {
 	unsigned char* d = (unsigned char*)dest;
 	const unsigned char* s = (const unsigned char*)src;
@@ -893,11 +894,12 @@ void* memmove_aarch64(void* dest, const void* src, size_t n) {
 
 	return dest;
 }
+#endif
 
 void* memmove(void* dest, void const* src, unsigned __int64 bytes) {
 	unsigned dwords = (bytes >> 2);
 #ifdef ARCH_X64
-	memmove_x64(dest, src, bytes);
+	return memmove_x64(dest, src, bytes);
 #elif ARCH_ARM64
 	return memmove_aarch64(dest, src, bytes);
 #endif

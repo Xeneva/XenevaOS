@@ -36,26 +36,15 @@
 #include <stdint.h>
 #include <circbuf.h>
 
-#ifdef ARCH_X64
-#include <Hal/x86_64_sched.h>
-#elif ARCH_ARM64
-#include <Hal/AA64/sched.h>
-#endif
+#include <Hal/sched.h>
 
 #include <aurora.h>
 
-#ifdef ARCH_X64
-#pragma pack(push,1)
-#endif
 typedef struct __au_dsp__ {
 	CircBuffer *buffer;
 	uint16_t _dsp_id;
 	int16_t _cardID;
-#ifdef ARCH_X64
-	AuThread *SndThread;
-#elif ARCH_ARM64
-	AA64Thread* SndThread;
-#endif
+	AuThread* SndThread;
 	uint64_t sleep_time;
 	bool available;
 	struct __au_dsp__ *next;
@@ -66,9 +55,6 @@ typedef struct __au_dsp__ {
 	char card_name[32];
 }AuDSP;
 
-#ifdef ARCH_X64
-#pragma pack(pop)
-#endif
 
 
 typedef struct _SoundDev_ {

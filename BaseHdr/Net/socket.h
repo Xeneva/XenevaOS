@@ -183,9 +183,6 @@ typedef struct _mmsghdr_ {
 #define SOCK_STATE_CONNECTED 2
 #define SOCK_STATE_CLOSED 3
 
-#ifdef ARCH_X64
-#pragma pack(push,1)
-#endif
 typedef struct _socket_ {
 	void* binedDev;
 	AuStack *rxstack;
@@ -238,9 +235,6 @@ typedef struct _socket_ {
 	AuWaitQueue tx_wait;
 	AuWaitQueue accept_wait;
 }AuSocket;
-#ifdef ARCH_X64
-#pragma pack(pop)
-#endif
 
 typedef struct _sockaddr_un_ {
 	unsigned short sun_family;

@@ -491,6 +491,26 @@ extern "C" EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemT
 	int index = 0;
 	if (!XEFileExists(ImageHandle, (CHAR16*)L"\\NOMENU"))
 		index = XEGetScreenResolutionMode(SystemTable);
+	else if (XEFileExists(ImageHandle, (CHAR16*)L"\\RESMODE")) {
+		/* a headless run can still ask for a size: RESMODE holds "WxH",
+		 * matched against the modes the firmware really offers */
+		XEFile* rm = XEOpenAndReadFile(ImageHandle, (CHAR16*)L"\\RESMODE");
+		if (rm && rm->kBuffer && rm->FileSize >= 3) {
+			const char* t = (const char*)rm->kBuffer;
+			UINT32 w = 0, h = 0;
+			UINTN k = 0;
+			while (k < rm->FileSize && t[k] >= '0' && t[k] <= '9')
+				w = w * 10 + (UINT32)(t[k++] - '0');
+			if (k < rm->FileSize && (t[k] == 'x' || t[k] == 'X'))
+				k++;
+			while (k < rm->FileSize && t[k] >= '0' && t[k] <= '9')
+				h = h * 10 + (UINT32)(t[k++] - '0');
+			XEDiscoverGraphicsModes();
+			for (UINTN i = 0; i < MenuItemCount; i++)
+				if (MenuItem[i].Width == w && MenuItem[i].Height == h && !MenuItem[i].Manual)
+					index = (int)i;
+		}
+	}
 	/* Set the graphics resolution based on user selection */
 	UINTN Mode = XESetGraphicsMode(SystemTable, index);
 	XEGuiPrint("XenevaOS Loader 2.0 (XNLDR) ARM64\n");

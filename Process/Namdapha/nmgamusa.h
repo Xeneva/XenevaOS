@@ -91,6 +91,10 @@ void NmGmClockPaint(struct _NamdaphaButton_* button,
 /* the Go logo dyed with the red thread, keeping its own shading */
 void NmGmGoPaint(struct _NamdaphaButton_* button, ChWindow* win, struct _buttoninfo_* logo);
 
+/* a task area scroll arrow: dir -1 prev, +1 next; vertical bars point
+ * up / down; a disabled arrow is drawn faded */
+void NmGmArrowPaint(struct _NamdaphaButton_* button, ChWindow* win, int dir, bool vertical, bool enabled);
+
 /* drop an icon's shrunk copy (called when the icon is released) */
 void NmGmIconRelease(struct _buttoninfo_* info);
 

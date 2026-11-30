@@ -1,0 +1,9 @@
+/* Xeneva freestanding C++ shim for HarfBuzz */
+#pragma once
+#include <string.h>
+#ifdef __cplusplus
+#undef bool
+/* XEClib declares memcpy(void*, void*, size_t): a const source overload */
+inline void* memcpy(void* d, const void* s, size_t n) { return ::memcpy(d, const_cast<void*>(s), n); }
+namespace std { using ::memcpy; using ::memset; using ::memcmp; using ::memmove; using ::strlen; using ::strcmp; using ::strncmp; using ::strchr; }
+#endif

@@ -15,7 +15,7 @@
 #include <Mm/kmalloc.h>
 #include <Mm/pmmngr.h>
 #include <Mm/vmmngr.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 #include <Drivers/uart.h>
 #include <aucon.h>
 #include <gpusrv.h>
@@ -47,6 +47,26 @@ static bool gpu_ready;
  * path. This does not pin pages against another CPU or recover bus faults.
  * Reject blocks, device memory, and hierarchical/leaf permission failures. */
 #define GPU_PHYS_MASK 0x0000FFFFFFFFF000ULL
+#ifdef ARCH_X64
+static void* gpu_user_page(AuProcess* proc, uint64_t address, bool write) {
+	uint64_t* table = proc->cr3; /* process roots are direct-mapped */
+	for (unsigned shift = 39; shift > 12; shift -= 9) {
+		uint64_t desc = table[(address >> shift) & 511];
+		if (!(desc & X64_PTE_PRESENT) || !(desc & X64_PTE_USER) || (desc & X64_PTE_HUGE) ||
+			(write && !(desc & X64_PTE_WRITABLE)) || !(desc & X64_PTE_ADDR_MASK))
+			return 0;
+		table = (uint64_t*)P2V(desc & X64_PTE_ADDR_MASK);
+	}
+	uint64_t desc = table[(address >> 12) & 511];
+	/* device (uncached) memory is refused, write back and write combining
+	 * pages are fine */
+	if (!(desc & X64_PTE_PRESENT) || !(desc & X64_PTE_USER) ||
+		(write && !(desc & X64_PTE_WRITABLE)) || (desc & X64_PTE_CACHE_DISABLE) ||
+		!(desc & X64_PTE_ADDR_MASK))
+		return 0;
+	return (void*)P2V((desc & X64_PTE_ADDR_MASK) + (address & PAGE_MASK));
+}
+#else
 static void* gpu_user_page(AuProcess* proc, uint64_t address, bool write) {
 	uint64_t* table = proc->cr3; /* process roots are direct-mapped */
 	for (unsigned shift = 39; shift > 12; shift -= 9) {
@@ -66,6 +86,7 @@ static void* gpu_user_page(AuProcess* proc, uint64_t address, bool write) {
 		return 0;
 	return (void*)P2V((desc & GPU_PHYS_MASK) + (address & PAGE_MASK));
 }
+#endif
 
 static bool gpu_user_copy(AuProcess* proc, void* user, void* local,
 		size_t len, bool write) {

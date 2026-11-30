@@ -32,8 +32,8 @@
 #include "dwc2_reg.h"
 #include <stdint.h>
 #include "dwc2.h"
-#include <Hal/AA64/aa64lowlevel.h>
-#include <Hal/AA64/aa64cpu.h>
+#include <Hal/lowlevel.h>
+#include <Hal/cpu.h>
 #include <Mm/pmmngr.h>
 #include <Drivers/uart.h>
 #include "usb_desc.h"

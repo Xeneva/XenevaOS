@@ -261,6 +261,35 @@ XE_EXTERN {
 	 */
 	XE_LIB int _KeGetCPUStats(XECpuStats * stats, int max_cpus);
 
+	/* _KeGetMemStats: system memory, the kernel LLM weight cache, per process memory */
+	typedef struct _xe_mem_stats_ {
+		uint64_t total_bytes, used_bytes, free_bytes;
+		uint64_t wcache_bytes;          /* LLM weight cache reserved at boot (part of used) */
+		uint64_t wcache_resident_bytes; /* frames holding weights */
+		uint64_t wcache_pinned_bytes;   /* frames pinned or mapped by a model */
+		uint32_t nproc;                 /* processes in the system */
+		uint32_t reserved;
+	} XEMemStats;
+
+	typedef struct _xe_proc_mem_ {
+		char name[16];
+		int32_t pid;
+		uint32_t reserved;
+		uint64_t heap_bytes;   /* approximate: heap trims are not subtracted */
+		uint64_t mmap_bytes;
+		uint64_t image_bytes;
+		uint64_t shm_bytes;    /* not tracked yet: 0 */
+	} XEProcMem;
+
+	/**
+	 * @brief _KeGetMemStats -- memory statistics
+	 * @param stats -- filled with the system totals
+	 * @param procs -- per process entries (may be NULL)
+	 * @param max_procs -- capacity of procs
+	 * @return entries written to procs, -1 on error
+	 */
+	XE_LIB int _KeGetMemStats(XEMemStats * stats, XEProcMem * procs, int max_procs);
+
 	/* XECpuStats::online flags */
 #define XE_CPU_ONLINE	(1u << 0) /* core schedules threads */
 #define XE_CPU_ISOLATED (1u << 1) /* reserved for bound threads */

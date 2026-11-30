@@ -205,4 +205,10 @@
 #define DWC2_PID_DATA1 2
 #define DWC2_PID_SETUP 3
 
+/* dwc2_hcd.cpp: where the last control transfer stopped (stage, split
+ * phase N/S/C, raw HCINT), for diagnostics */
+extern void dwc2_last_error(const char** stage, char* phase, uint32_t* hcint);
+/* the transactions of the last control transfer, as text */
+extern void dwc2_last_trace(char* out, int len);
+
 #endif

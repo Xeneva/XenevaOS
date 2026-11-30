@@ -162,6 +162,16 @@
 [Kicker]WATCH|
 [Deck]a garden, woven}
 
+{[Title]Pathik|
+[Icon]/icons/xeabtl.bmp|
+[Param]Null|
+[App]/pathik.exe|
+[Size]M|
+[Color]green|
+[Name]pathik|
+[Kicker]TRAVEL|
+[Deck]a traveller, drag him anywhere}
+
 {[Title]Solitaire|
 [Icon]/icons/solitrl.bmp|
 [Param]Null|
@@ -171,4 +181,34 @@
 [Color]ink|
 [Name]solitaire|
 [Kicker]PLAY|
-[Deck]one more round>
+[Deck]one more round}
+
+{[Title]Piano|
+[Icon]/icons/pianol.bmp|
+[Param]Null|
+[App]/piano.exe|
+[Size]M|
+[Color]ink|
+[Name]piano|
+[Kicker]PLAY|
+[Deck]keys, MIDI and a grand}
+
+{[Title]Monitor|
+[Icon]/icons/gearl.bmp|
+[Param]--gui|
+[App]/monitor.exe|
+[Size]M|
+[Color]ink|
+[Name]monitor|
+[Kicker]WATCH|
+[Deck]memory, AI and cores}
+
+{[Title]Fonts|
+[Icon]/icons/notel.bmp|
+[Param]Null|
+[App]/fontdemo.exe|
+[Size]M|
+[Color]muga|
+[Name]fontdemo|
+[Kicker]READ|
+[Deck]one line, eight scripts>

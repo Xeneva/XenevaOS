@@ -34,6 +34,8 @@
 #include <math.h>
 #include "winstyle.h"
 
+extern void ChWindowRelayoutControls(ChWindow* win);
+
 #ifdef THEME_DEFAULT
 #define DEFAULT_TITLEBAR_DARK		 0xFF252525
 #define DEFAULT_TITLEBAR_LIGHT		 0xFF454343
@@ -100,6 +102,19 @@ void ChWindowPaintMaximButton(ChWindow* win, ChWinGlobalControl* button) {
 		button->clicked = false;
 	}
 
+	if (win->info->maximized) {
+		/* restore: a front frame with the edges of a second frame
+		 * showing behind it, up and to the right */
+		int bx = button->x;
+		int by = button->y;
+		ChDrawRectUnfilled(win->canv, bx + 6, by + 8, 6, 6, outline_col);
+		ChDrawHorizontalLine(win->canv, bx + 6, by + 9, 6, outline_col);
+		ChDrawHorizontalLine(win->canv, bx + 9, by + 5, 6, outline_col);
+		ChDrawVerticalLine(win->canv, bx + 9, by + 5, 3, outline_col);
+		ChDrawVerticalLine(win->canv, bx + 14, by + 5, 6, outline_col);
+		ChDrawHorizontalLine(win->canv, bx + 12, by + 10, 3, outline_col);
+		return;
+	}
 	ChDrawRectUnfilled(win->canv, button->x + 7, button->y + 7, 7, 7, outline_col);
 	ChDrawHorizontalLine(win->canv, button->x + 7, button->y + 7 + 1, 7, outline_col);
 }
@@ -131,6 +146,9 @@ void ChWindowPaintTitlebar(ChWindow* win) {
 			style->PaintTitlebar(win);
 		return;
 	}
+	/* the window was resized: the buttons follow the right edge */
+	if (win->controlsWidth != win->info->width)
+		ChWindowRelayoutControls(win);
 	uint32_t light_color = DEFAULT_TITLEBAR_LIGHT;
 	uint32_t dark_color = DEFAULT_TITLEBAR_DARK;
 	if (win->focused) {

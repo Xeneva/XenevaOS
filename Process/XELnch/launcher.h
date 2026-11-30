@@ -282,7 +282,7 @@ typedef struct _xl_metrics_ {
 	int listRowH, listCols, listColW;
 } XlMetrics;
 
-enum { XL_VIEW_CARDS, XL_VIEW_LIST };
+enum { XL_VIEW_CARDS, XL_VIEW_LIST, XL_VIEW_WIFI };
 
 enum {
 	XL_HIT_NONE,
@@ -295,7 +295,10 @@ enum {
 	XL_HIT_LINK, /* index: 0 first link .. */
 	XL_HIT_TOGGLE,
 	XL_HIT_FLOW_ITEM, /* index: position in the flow view */
-	XL_HIT_FLOW
+	XL_HIT_FLOW,
+	XL_HIT_WIFI_ROW,	/* index: network in the scan list */
+	XL_HIT_WIFI_ACTION, /* index: XL_WIFI_ACT_* */
+	XL_HIT_WIFI_FIELD	/* the password box */
 };
 
 typedef struct _xl_hit_ {
@@ -336,6 +339,7 @@ typedef struct _xl_launcher_ {
 	int view;
 	int scrollCards; /* pixels */
 	int scrollList;
+	int scrollWifi;
 
 	/* input */
 	XlHit hover;
@@ -527,6 +531,23 @@ extern void XlLiveInit();
 extern void XlLiveHandle(PostEvent* e);
 extern void XlLiveSet(uint8_t app, int layout, const char* l1, const char* l2, int badge, int progress);
 extern void XlLiveLine(const XlApp* a, char* out, int size);
+
+/* ---------------------------------------------------------------------
+ * wlanview.cpp -- the wi-fi view (scan list, password, connect)
+ * -------------------------------------------------------------------*/
+/* masthead link that opens the wi-fi view (linkApp value) */
+#define XL_LINK_WIFI 0xFE
+enum { XL_WIFI_ACT_RESCAN, XL_WIFI_ACT_DISCONNECT, XL_WIFI_ACT_CONNECT, XL_WIFI_ACT_CANCEL };
+extern bool XlWifiAvailable();		  /* wlan0 exists (opens it once) */
+extern void XlWifiEnter();			  /* the view opens: status + a fresh scan */
+extern void XlWifiPaint(ChCanvas* c); /* the view rect */
+extern XlHit XlWifiHit(int lx, int ly);
+extern void XlWifiClick(XlHit h);
+extern bool XlWifiKey(char c, int code); /* true: the view took the key */
+extern bool XlWifiBusy();				 /* scanning, joining, waiting for DHCP */
+extern void XlWifiStep();				 /* poll the driver, repaint on change */
+extern int XlWifiContentH();
+extern const char* XlWifiLinkLabel();
 
 /* ---------------------------------------------------------------------
  * main.cpp

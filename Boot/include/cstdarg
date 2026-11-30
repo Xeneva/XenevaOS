@@ -1,0 +1,8 @@
+/* freestanding <cstdarg> for the clang build of the x86_64 loader */
+#ifndef __XNLDR_CSTDARG__
+#define __XNLDR_CSTDARG__
+#include <stdarg.h>
+namespace std {
+using ::va_list;
+}
+#endif

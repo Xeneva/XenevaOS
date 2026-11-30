@@ -123,7 +123,7 @@ struct list_head {
  * two, or one of the two APIs renamed. DCL/linux_irq_shim.c takes the first
  * route: the thread name it publishes in dcl_current() is fetched by
  * DCL/current_ident.c, the one native-header TU, because
- * <Hal/AA64/sched.h> (pthread merge, ad87f135) pulls <list.h> in just as
+ * <Hal/sched.h> (pthread merge, ad87f135) pulls <list.h> in just as
  * <process.h> does.
  *
  * list_del() is deliberately idempotent: it clears the node and a second

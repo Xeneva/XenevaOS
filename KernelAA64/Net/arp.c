@@ -38,7 +38,7 @@
 #include <Mm/kmalloc.h>
 #include <Drivers/uart.h>
 #include <Net/ipv4.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/sched.h>
 
 list_t* arp_list;
 

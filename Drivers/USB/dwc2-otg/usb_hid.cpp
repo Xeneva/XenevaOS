@@ -29,7 +29,7 @@
 #include <aurora.h>
 #include <Drivers/uart.h>
 #include <Fs/Dev/devinput.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/sched.h>
 #include <Sync/bkl.h>
 #include <Mm/vmmngr.h>
 #include <aucon.h>
@@ -38,6 +38,10 @@
 #include "dwc2_hw.h"
 #include "usb.h"
 #include "usb_hid.h"
+#include "usb_midi.h"
+#ifdef USB_HOST_AUDIO
+#include "../usb-audio/uac.h"
+#endif
 
 /*
  * USB HID mouse (HID 1.11).
@@ -102,7 +106,7 @@ typedef struct {
 
 static hid_mouse_t hid_mice[HID_MAX_MICE];
 static int hid_num_mice;
-static AA64Thread* volatile hid_thread;
+static AuThread* volatile hid_thread;
 static int32_t hid_x, hid_y;
 static uint8_t hid_desc_buf[HID_REPORT_DESC_MAX];
 static uint16_t hid_id_offset[256];
@@ -310,18 +314,235 @@ static int32_t hid_get(const uint8_t* data, int len, const hid_field_t* f) {
 	return (int32_t)v;
 }
 
+/* ------------------------------------------------------------------
+ * boot keyboard (HID 1.11 appendix B.1): modifiers, reserved, 6 usages
+ * ------------------------------------------------------------------ */
+
+#define HID_MAX_KEYBOARDS	2
+#define KBD_REPEAT_DELAY_MS 500
+#define KBD_REPEAT_RATE_MS	33
+#define KBD_LED_NUM			0x01
+#define KBD_LED_CAPS		0x02
+#define KBD_LED_SCROLL		0x04
+
+typedef struct {
+	usb_device_t* dev;
+	uint8_t ep;
+	uint8_t ifnum;
+	uint16_t mps;
+	uint32_t interval_ms;
+	uint64_t next_poll_ms;
+	uint32_t errors;
+	uint8_t mods;
+	uint8_t keys[6];
+	uint8_t leds;
+	uint8_t repeat; /* usage being auto-repeated, 0 for none */
+	uint64_t repeat_ms;
+	uint8_t report[HID_REPORT_MAX];
+} hid_kbd_t;
+
+static hid_kbd_t hid_kbds[HID_MAX_KEYBOARDS];
+static int hid_num_kbds;
+
+/* keyboard page usage -> PC set 1 make code (0xE0xx: extended), the codes
+ * the console and the other keyboard drivers publish */
+static const uint16_t kbd_set1[0x68] = {
+	0, 0, 0, 0, 0x1e, 0x30, 0x2e, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26,
+	0x32, 0x31, 0x18, 0x19, 0x10, 0x13, 0x1f, 0x14, 0x16, 0x2f, 0x11, 0x2d, 0x15, 0x2c, 0x02, 0x03,
+	0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x1c, 0x01, 0x0e, 0x0f, 0x39, 0x0c, 0x0d, 0x1a,
+	0x1b, 0x2b, 0x00, 0x27, 0x28, 0x29, 0x33, 0x34, 0x35, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40,
+	0x41, 0x42, 0x43, 0x44, 0x57, 0x58, 0xe037, 0x46, 0xe11d, 0xe052, 0xe047, 0xe049, 0xe053, 0xe04f, 0xe051, 0xe04d,
+	0xe04b, 0xe050, 0xe048, 0x45, 0xe035, 0x37, 0x4a, 0x4e, 0xe01c, 0x4f, 0x50, 0x51, 0x4b, 0x4c, 0x4d, 0x47,
+	0x48, 0x49, 0x52, 0x53, 0x56, 0xe05d, 0xe05e, 0x00,
+};
+
+/* usages 0xE0..0xE7: LCtrl LShift LAlt LGui RCtrl RShift RAlt RGui */
+static const uint16_t kbd_set1_mod[8] = {0x1d, 0x2a, 0x38, 0xe05b, 0xe01d, 0x36, 0xe038, 0xe05c};
+
+static uint32_t kbd_code(uint8_t usage) {
+	if (usage < sizeof(kbd_set1) / sizeof(kbd_set1[0]))
+		return kbd_set1[usage];
+	if (usage >= 0xE0 && usage <= 0xE7)
+		return kbd_set1_mod[usage - 0xE0];
+	return 0;
+}
+
+/* Key events reach the keyboard queues from a kernel timer callback: those
+ * run under the BKL (taken without spinning, or deferred to its owner).
+ * This thread must not spin for the BKL itself: on core 0 that masks the
+ * tick, timekeeping and every device interrupt while another core holds it. */
+#define KBD_EVQ 128 /* power of two */
+static uint32_t kbd_evq[KBD_EVQ];
+static uint32_t kbd_evq_w, kbd_evq_r, kbd_evq_armed;
+
+static void kbd_evq_flush(void* param) {
+	(void)param;
+	__atomic_store_n(&kbd_evq_armed, 0, __ATOMIC_RELEASE);
+	uint32_t r = kbd_evq_r;
+	uint32_t w = __atomic_load_n(&kbd_evq_w, __ATOMIC_ACQUIRE);
+	AuInputMessage msg;
+	memset(&msg, 0, sizeof(msg));
+	msg.type = AU_INPUT_KEYBOARD;
+	for (; r != w; r++) {
+		msg.code = kbd_evq[r & (KBD_EVQ - 1)];
+		AuDevWriteKybrd(&msg);
+	}
+	__atomic_store_n(&kbd_evq_r, r, __ATOMIC_RELEASE);
+}
+
+static void kbd_emit(uint8_t usage, bool down) {
+	uint32_t code = kbd_code(usage);
+	if (!code)
+		return;
+	if (!down)
+		code = (code & 0xE000u) | (code & 0xFFu) | 0x80u;
+	uint32_t w = kbd_evq_w;
+	if (w - __atomic_load_n(&kbd_evq_r, __ATOMIC_ACQUIRE) >= KBD_EVQ)
+		return;
+	kbd_evq[w & (KBD_EVQ - 1)] = code;
+	__atomic_store_n(&kbd_evq_w, w + 1, __ATOMIC_RELEASE);
+	/* one pending flush at a time; a flush that already ran sees this event
+	 * or clears the flag first so this arms a new one */
+	if (!__atomic_exchange_n(&kbd_evq_armed, 1, __ATOMIC_ACQ_REL) &&
+		AuroraTimerStart(1, kbd_evq_flush, NULL, -1) < 0)
+		__atomic_store_n(&kbd_evq_armed, 0, __ATOMIC_RELEASE);
+}
+
+static void kbd_set_leds(hid_kbd_t* k) {
+	uint8_t leds = k->leds;
+	usb_control_msg(k->dev, USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE, HID_REQ_SET_REPORT,
+					0x0200, k->ifnum, &leds, 1);
+}
+
+static bool kbd_has(const uint8_t* keys, uint8_t usage) {
+	for (int i = 0; i < 6; i++)
+		if (keys[i] == usage)
+			return true;
+	return false;
+}
+
+static void hid_kbd_report(hid_kbd_t* k, int len, uint64_t now) {
+	const uint8_t* r = k->report;
+	if (len < 8 || r[2] == 0x01) /* short, or ErrorRollOver: state unknown */
+		return;
+	uint8_t mods = r[0];
+	const uint8_t* keys = r + 2;
+	uint8_t changed = mods ^ k->mods;
+	for (int i = 0; i < 8; i++)
+		if (changed & (1u << i))
+			kbd_emit((uint8_t)(0xE0 + i), (mods & (1u << i)) != 0);
+	for (int i = 0; i < 6; i++) {
+		if (k->keys[i] > 3 && !kbd_has(keys, k->keys[i])) {
+			kbd_emit(k->keys[i], false);
+			if (k->keys[i] == k->repeat)
+				k->repeat = 0;
+		}
+	}
+	uint8_t leds = k->leds;
+	for (int i = 0; i < 6; i++) {
+		uint8_t u = keys[i];
+		if (u <= 3 || kbd_has(k->keys, u))
+			continue;
+		kbd_emit(u, true);
+		if (u == 0x39)
+			leds ^= KBD_LED_CAPS;
+		else if (u == 0x53)
+			leds ^= KBD_LED_NUM;
+		else if (u == 0x47)
+			leds ^= KBD_LED_SCROLL;
+		else {
+			k->repeat = u;
+			k->repeat_ms = now + KBD_REPEAT_DELAY_MS;
+		}
+	}
+	k->mods = mods;
+	memcpy(k->keys, keys, 6);
+	if (leds != k->leds) {
+		k->leds = leds;
+		kbd_set_leds(k);
+	}
+}
+
+static void hid_kbd_attach(usb_device_t* dev, usb_interface_desc_t* intf, usb_endpoint_desc_t* ep) {
+	if (hid_num_kbds >= HID_MAX_KEYBOARDS)
+		return;
+	uint8_t ifnum = intf->bInterfaceNumber;
+	int ret = usb_control_msg(dev, USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE,
+							  HID_REQ_SET_PROTOCOL, 0, ifnum, NULL, 0);
+	if (ret < 0)
+		UARTDebugOut("[usb-hid]: device %d: keyboard SET_PROTOCOL(boot) failed (%d) \r\n",
+					 dev->address, ret);
+	/* reports only on change: key repeat is done here */
+	usb_control_msg(dev, USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE, HID_REQ_SET_IDLE, 0,
+					ifnum, NULL, 0);
+
+	hid_kbd_t* k = &hid_kbds[hid_num_kbds++];
+	memset(k, 0, sizeof(hid_kbd_t));
+	k->dev = dev;
+	k->ep = ep->bEndpointAddress & 0xF;
+	k->ifnum = ifnum;
+	k->mps = ep->wMaxPacketSize & 0x7FF;
+	if (k->mps < 8 || k->mps > HID_REPORT_MAX)
+		k->mps = 8;
+	k->interval_ms = hid_interval_ms(dev->speed, ep->bInterval);
+	dev->toggle_in[k->ep] = DWC2_PID_DATA0;
+	kbd_set_leds(k);
+	UARTDebugOut("[usb-hid]: device %d: keyboard, ep %d, %d bytes every %d ms \r\n", dev->address,
+				 k->ep, k->mps, k->interval_ms);
+}
+
+static void hid_kbd_release_all(hid_kbd_t* k) {
+	for (int i = 0; i < 6; i++)
+		if (k->keys[i] > 3)
+			kbd_emit(k->keys[i], false);
+	for (int i = 0; i < 8; i++)
+		if (k->mods & (1u << i))
+			kbd_emit((uint8_t)(0xE0 + i), false);
+	k->repeat = 0;
+}
+
+/* poll due keyboards and run key repeat, returns the next wake time */
+static uint64_t hid_kbd_poll(uint64_t now, uint64_t next) {
+	for (int i = 0; i < hid_num_kbds; i++) {
+		hid_kbd_t* k = &hid_kbds[i];
+		if (k->errors >= HID_MAX_ERRORS)
+			continue;
+		if (now >= k->next_poll_ms) {
+			k->next_poll_ms = now + k->interval_ms;
+			int ret = usb_interrupt_in(k->dev, k->ep, k->mps, k->report, k->mps);
+			if (ret > 0) {
+				k->errors = 0;
+				hid_kbd_report(k, ret, now);
+			} else if (ret < 0 && ++k->errors == HID_MAX_ERRORS) {
+				UARTDebugOut("[usb-hid]: keyboard %d: giving up after errors (%d) \r\n",
+							 k->dev->address, ret);
+				k->repeat = 0;
+			}
+		}
+		if (k->repeat && now >= k->repeat_ms) {
+			kbd_emit(k->repeat, true);
+			k->repeat_ms = now + KBD_REPEAT_RATE_MS;
+		}
+		if (k->next_poll_ms < next)
+			next = k->next_poll_ms;
+		if (k->repeat && k->repeat_ms < next)
+			next = k->repeat_ms;
+	}
+	return next;
+}
+
 /* ------------------------------------------------------------------ */
 
 /**
- * @brief usb_hid_attach -- set a mouse up
+ * @brief usb_hid_attach -- set a mouse or a keyboard up
  */
 void usb_hid_attach(usb_device_t* dev, usb_interface_desc_t* intf, usb_endpoint_desc_t* ep,
 					uint16_t report_len) {
 	uint8_t ifnum = intf->bInterfaceNumber;
 	bool boot = intf->bInterfaceSubClass == HID_SUBCLASS_BOOT;
-	if (boot && intf->bInterfaceProtocol == HID_PROTOCOL_KEYBOARD) {
-		UARTDebugOut("[usb-hid]: device %d: boot keyboard found (not handled yet) \r\n",
-					 dev->address);
+	/* some keyboards report the keyboard protocol without the boot subclass */
+	if (intf->bInterfaceProtocol == HID_PROTOCOL_KEYBOARD) {
+		hid_kbd_attach(dev, intf, ep);
 		return;
 	}
 	if (hid_num_mice >= HID_MAX_MICE)
@@ -455,7 +676,20 @@ static void hid_mouse_report(hid_mouse_t* m, int len) {
 
 /* mark the thread asleep; the next tick switches away from it */
 static void hid_sleep_ms(uint64_t ms) {
-	AA64Thread* self = hid_thread;
+	AuThread* self = AuGetCurrentThread();
+	/* the hook is global, the host is not only driven from this thread: a
+	 * process reading /dev/videoN waits through it too (a syscall), and so
+	 * does the LLM weight loader reading a USB disk (a kernel thread). Only
+	 * a syscall may switch away with AuSchedYieldMs; a kernel thread that
+	 * does never comes back */
+	if (self && (self->threadType & THREAD_LEVEL_USER)) {
+		AuBKLReleaseAll();
+		AuSchedYieldMs(ms);
+		AuBKLReleaseAll();
+		return;
+	}
+	if (!self)
+		self = hid_thread;
 	/* never wait holding the BKL: every syscall in the system needs it */
 	AuBKLReleaseAll();
 	AuSleepThread(self, ms);
@@ -474,14 +708,20 @@ static void hid_poll_thread(uint64_t arg) {
 	 * transaction to a low speed mouse takes a millisecond or more) never
 	 * blocks other processes' syscalls */
 	AuBKLReleaseAll();
-	UARTDebugOut("[usb-hid]: polling %d mouse(s) \r\n", hid_num_mice);
+	/* enumeration on this thread (hot-plug) sleeps through its delays */
+	dwc2_sleep_hook = hid_sleep_ms;
+	UARTDebugOut("[usb-hid]: polling %d mouse(s), %d keyboard(s), %d MIDI port(s) \r\n",
+				 hid_num_mice, hid_num_kbds, usb_midi_count());
 	/* poll cost: every poll busy-waits on the controller (core 0) */
 	uint64_t stat_since = dwc2_now_us(), stat_max = 0;
 	uint32_t stat_slow = 0, stat_polls = 0;
 
 	for (;;) {
 		uint64_t now = dwc2_now_us() / 1000;
-		uint64_t next = now + HID_POLL_MAX_MS;
+		uint64_t next = now + 1000;
+		uint64_t hub_next = usb_hub_poll(now);
+		if (hub_next < next)
+			next = hub_next;
 		for (int i = 0; i < hid_num_mice; i++) {
 			hid_mouse_t* m = &hid_mice[i];
 			if (m->errors >= HID_MAX_ERRORS)
@@ -510,6 +750,17 @@ static void hid_poll_thread(uint64_t arg) {
 			if (m->next_poll_ms < next)
 				next = m->next_poll_ms;
 		}
+		AuBKLReleaseAll();
+		next = hid_kbd_poll(now, next);
+		uint64_t midi_next = usb_midi_poll(now);
+		if (midi_next < next)
+			next = midi_next;
+#ifdef USB_HOST_AUDIO
+		/* a USB sound card: refill its isochronous transfers */
+		uint64_t audio_next = usb_audio_poll(now);
+		if (audio_next < next)
+			next = audio_next;
+#endif
 		if (dwc2_now_us() - stat_since > 5000000) {
 			if (stat_slow)
 				UARTDebugOut("[usb-hid]: %d of %d polls over 2 ms (max %d us) \r\n", stat_slow,
@@ -534,10 +785,40 @@ static void hid_start_thread(void* param) {
 }
 
 /**
- * @brief usb_hid_start -- start polling if a mouse was found
+ * @brief usb_hid_detach -- forget every mouse and keyboard on a device
+ */
+void usb_hid_detach(usb_device_t* dev) {
+	for (int i = 0; i < hid_num_mice;) {
+		if (hid_mice[i].dev != dev) {
+			i++;
+			continue;
+		}
+		if (hid_mice[i].last_buttons) {
+			AuInputMessage msg;
+			memset(&msg, 0, sizeof(msg));
+			msg.type = AU_INPUT_MOUSE;
+			msg.xpos = hid_x;
+			msg.ypos = hid_y;
+			AuDevWriteMice(&msg);
+		}
+		hid_mice[i] = hid_mice[--hid_num_mice];
+	}
+	for (int i = 0; i < hid_num_kbds;) {
+		if (hid_kbds[i].dev != dev) {
+			i++;
+			continue;
+		}
+		hid_kbd_release_all(&hid_kbds[i]);
+		hid_kbds[i] = hid_kbds[--hid_num_kbds];
+	}
+}
+
+/**
+ * @brief usb_hid_start -- start the poll thread: devices, and hub ports for
+ * whatever connects later
  */
 void usb_hid_start() {
-	if (!hid_num_mice)
+	if (!hid_num_mice && !hid_num_kbds && !usb_midi_count() && !usb_hub_count())
 		return;
 	hid_x = (int32_t)AuConsoleGetScreenWidth() / 2;
 	hid_y = (int32_t)AuConsoleGetScreenHeight() / 2;

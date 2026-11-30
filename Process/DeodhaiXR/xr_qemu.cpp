@@ -2,7 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
-#include <arm_neon.h>
+#include <xe_neon.h>
 
 #define MAX_SC 4
 #define SC_IMAGES 2

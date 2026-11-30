@@ -1,0 +1,13 @@
+/* Xeneva freestanding C++ shim for HarfBuzz: math.h at global scope, and
+ * std::isnan as a function (XEClib's isnan is a macro) */
+#pragma once
+#include <math.h>
+#ifdef isnan
+#undef isnan
+#endif
+namespace std {
+template <class T> inline bool isnan(T x) { return __builtin_isnan(x); }
+using ::floor; using ::floorf; using ::ceil; using ::ceilf; using ::fabs; using ::fabsf;
+using ::round; using ::roundf; using ::sqrt; using ::sqrtf; using ::pow; using ::exp; using ::log;
+}
+using std::isnan;

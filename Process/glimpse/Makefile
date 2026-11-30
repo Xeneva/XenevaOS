@@ -1,5 +1,8 @@
 # XenevaOS Glimpse Makefile (GCC / LLVM Build)
 
+# target architecture: ARCH=arm64 (default) or ARCH=x86_64, see Libs/arch.mk
+include ../../Libs/arch.mk
+
 TOOLCHAIN ?= gcc
 
 TARGET = glimpse.elf
@@ -10,7 +13,7 @@ INCLUDES = -I../../Libs/XEClib/includes -I../../Libs/XEClib/includes/c++ -I../..
 CPP_SRCS = main.cpp glwin.cpp glimpse_fs.cpp glimpse_image.cpp glimpse_viewer.cpp upng.cpp
 S_SRCS = crt_arm64.s
 
-OBJDIR = obj
+OBJDIR = obj$(XE_OBJSUFFIX)
 CPP_OBJS = $(patsubst %.cpp,$(OBJDIR)/%.o,$(CPP_SRCS))
 S_OBJS = $(patsubst %.s,$(OBJDIR)/%.o,$(S_SRCS))
 OBJS = $(CPP_OBJS) $(S_OBJS)
@@ -20,11 +23,11 @@ ifeq ($(TOOLCHAIN), llvm)
     CC  = clang
     LD  = clang++
 
-    LLVM_TARGET = -target aarch64-unknown-windows
+    LLVM_TARGET = $(XE_LLVM_TARGET)
 
     CXXFLAGS = -Wall -Wextra -ffreestanding -fno-stack-protector -fno-stack-check -fno-strict-aliasing \
                -O2 -fno-exceptions -fno-rtti $(LLVM_TARGET) \
-               -DARCH_ARM64 -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS -DTHEME_DEFAULT \
+               $(XE_ARCH_DEFINES) -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS -DTHEME_DEFAULT \
                -Wno-error=incompatible-pointer-types -Wno-error=int-conversion \
                -Wno-implicit-function-declaration -Wno-c++11-narrowing \
                $(INCLUDES)
@@ -39,7 +42,7 @@ else
 
     CXXFLAGS = -Wall -Wextra -ffreestanding -fno-stack-protector -fno-stack-check -fno-strict-aliasing \
                -O2 -fPIE -fno-exceptions -fno-rtti \
-               -DARCH_ARM64 -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS -DTHEME_DEFAULT \
+               $(XE_ARCH_DEFINES) -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS -DTHEME_DEFAULT \
                $(INCLUDES)
 endif
 
@@ -47,20 +50,20 @@ endif
 llvm:
 	@$(MAKE) TOOLCHAIN=llvm all
 
-all: glimpse.exe
+all: $(XE_BINDIR)glimpse.exe
 
 ifeq ($(TOOLCHAIN), llvm)
-glimpse.exe: $(OBJS)
+$(XE_BINDIR)glimpse.exe: $(OBJS)
 	@echo "Linking glimpse.exe (LLVM)..."
-	$(LD) $(LDFLAGS) $(OBJS) ../../Libs/Chitralekha/libChitralekha.a ../../Libs/XEClib/libXEClib.a -o $@
+	$(LD) $(LDFLAGS) $(OBJS) ../../Libs/Chitralekha/$(XE_LIBDIR)libChitralekha.a ../../Libs/XEClib/$(XE_LIBDIR)libXEClib.a -o $@
 else
-glimpse.exe: $(TARGET)
+$(XE_BINDIR)glimpse.exe: $(TARGET)
 	@echo "Converting ELF to PE32+ (glimpse.exe)..."
-	$(OBJCOPY) -O pei-aarch64-little $(TARGET) glimpse.exe
+	$(OBJCOPY) -O pei-aarch64-little $(TARGET) $(XE_BINDIR)glimpse.exe
 
 $(TARGET): $(OBJS)
 	@echo "Linking glimpse.elf..."
-	$(LD) -nostdlib -T linker.ld $(OBJS) ../../Libs/Chitralekha/libChitralekha.a ../../Libs/XEClib/libXEClib.a -o $@
+	$(LD) -nostdlib -T linker.ld $(OBJS) ../../Libs/Chitralekha/$(XE_LIBDIR)libChitralekha.a ../../Libs/XEClib/$(XE_LIBDIR)libXEClib.a -o $@
 endif
 
 $(OBJDIR)/%.o: %.cpp
@@ -72,4 +75,4 @@ $(OBJDIR)/%.o: %.s
 	$(CC) $(CXXFLAGS) -Wno-unused-command-line-argument -c $< -o $@
 
 clean:
-	rm -rf $(OBJDIR) glimpse.exe $(TARGET)
+	rm -rf $(OBJDIR) $(XE_BINDIR)glimpse.exe $(TARGET)

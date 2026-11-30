@@ -109,8 +109,9 @@
 #define SYS_GETIFADDRS	   193
 #define SYS_VFS_MOUNT	   194
 #define SYS_VFS_UNMOUNT	   195
+#define SYS_GET_MEM_STATS  196
 
-#define SYS_MAX_SYSCALL 196
+#define SYS_MAX_SYSCALL 197
 
 /* Backward-compat alias */
 #define AURORA_MAX_SYSCALL SYS_MAX_SYSCALL

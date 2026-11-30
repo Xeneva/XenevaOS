@@ -30,8 +30,8 @@
 #include <stdint.h>
 #include <_null.h>
 #include <process.h>
-#include <Hal/AA64/sched.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/sched.h>
+#include <Hal/lowlevel.h>
 #include <Serv/sysserv.h>
 #include <Sync/spinlock.h>
 #include <Sync/futex.h>
@@ -41,7 +41,7 @@
  * cannot patch a frame after another core has resumed the waiter. */
 static Spinlock futex_lock = { 0 };
 
-static AuProcess* futex_current_process(AA64Thread* thr) {
+static AuProcess* futex_current_process(AuThread* thr) {
 	if (!thr)
 		return NULL;
 	AuProcess* proc = (AuProcess*)thr->procSlot;
@@ -52,7 +52,7 @@ static AuProcess* futex_current_process(AA64Thread* thr) {
 	return proc;
 }
 
-static int futex_collect(AuProcess* proc, AA64Thread** list, int max) {
+static int futex_collect(AuProcess* proc, AuThread** list, int max) {
 	int n = 0;
 	if (!proc || !list)
 		return 0;
@@ -89,7 +89,7 @@ static int futex_parse_timeout(void* timeout, int* timed, uint64_t* ms) {
 }
 
 /* Caller holds futex_lock and the scheduler lock. */
-static void futex_wake_one(AA64Thread* thr) {
+static void futex_wake_one(AuThread* thr) {
 	if (!thr)
 		return;
 	if (__atomic_exchange_n(&thr->futex_waiting, 0, __ATOMIC_ACQ_REL) == 0)
@@ -100,15 +100,14 @@ static void futex_wake_one(AA64Thread* thr) {
 	 * wins the race before AuScheduleThread stores the frame is handled by
 	 * the futex_active hook in AuScheduleThread. */
 	if (thr->futex_frame_valid && thr->sp) {
-		AA64Registers* frame = (AA64Registers*)thr->sp;
-		frame->x0 = 0;
-		frame->x6 = 0;
+		AuRegisters* frame = (AuRegisters*)thr->sp;
+		AU_REGS_SET_RETURN(frame, 0);
 		thr->futex_frame_valid = 0;
 	}
 	AuThreadMakeReady(thr);
 }
 
-int AuFutexWait(AuProcess* proc, AA64Thread* thr, uint32_t* uaddr,
+int AuFutexWait(AuProcess* proc, AuThread* thr, uint32_t* uaddr,
 				uint32_t val, uint32_t bitset, int timed,
 				uint64_t timeout_ms) {
 	if (!proc || !thr || !uaddr || ((uint64_t)uaddr & 3))
@@ -118,7 +117,7 @@ int AuFutexWait(AuProcess* proc, AA64Thread* thr, uint32_t* uaddr,
 	if (timed && timeout_ms == 0)
 		return -AU_FUTEX_ETIMEDOUT;
 
-	AA64Registers* regs = AA64GetCurrentRegCtx();
+	AuRegisters* regs = AA64GetCurrentRegCtx();
 	if (!regs)
 		return -AU_FUTEX_EINVAL;
 
@@ -175,7 +174,7 @@ int AuFutexWake(AuProcess* proc, uint32_t* uaddr, int nwake, uint32_t bitset) {
 	if (nwake <= 0)
 		return 0;
 
-	AA64Thread* list[MAX_THREADS_PER_PROCESS + 1];
+	AuThread* list[MAX_THREADS_PER_PROCESS + 1];
 	int n = 0;
 	int woke = 0;
 
@@ -183,7 +182,7 @@ int AuFutexWake(AuProcess* proc, uint32_t* uaddr, int nwake, uint32_t bitset) {
 	uint64_t sched_daif = AuSchedLock();
 	n = futex_collect(proc, list, MAX_THREADS_PER_PROCESS + 1);
 	for (int i = 0; i < n && woke < nwake; i++) {
-		AA64Thread* thr = list[i];
+		AuThread* thr = list[i];
 		if (!thr->futex_waiting || thr->futex_uaddr != (uint64_t)uaddr)
 			continue;
 		if ((thr->futex_bitset & bitset) == 0)
@@ -203,7 +202,7 @@ int AuFutexRequeue(AuProcess* proc, uint32_t* uaddr, int nwake,
 		((uint64_t)uaddr2 & 3) || nrequeue < 0)
 		return -AU_FUTEX_EINVAL;
 
-	AA64Thread* list[MAX_THREADS_PER_PROCESS + 1];
+	AuThread* list[MAX_THREADS_PER_PROCESS + 1];
 	int n = 0;
 	int woke = 0;
 	int moved = 0;
@@ -217,7 +216,7 @@ int AuFutexRequeue(AuProcess* proc, uint32_t* uaddr, int nwake,
 	}
 	n = futex_collect(proc, list, MAX_THREADS_PER_PROCESS + 1);
 	for (int i = 0; i < n; i++) {
-		AA64Thread* thr = list[i];
+		AuThread* thr = list[i];
 		if (!thr->futex_waiting || thr->futex_uaddr != (uint64_t)uaddr)
 			continue;
 		if (woke < nwake) {
@@ -237,7 +236,7 @@ int AuFutexRequeue(AuProcess* proc, uint32_t* uaddr, int nwake,
 
 int64_t AuFutexSyscall(int64_t uaddr, int64_t op, int64_t val,
 					   int64_t timeout, int64_t uaddr2, int64_t val3) {
-	AA64Thread* thr = AuGetCurrentThread();
+	AuThread* thr = AuGetCurrentThread();
 	AuProcess* proc = futex_current_process(thr);
 	if (!proc || !thr)
 		return -AU_FUTEX_EINVAL;

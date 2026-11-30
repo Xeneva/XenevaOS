@@ -35,8 +35,8 @@
 #include <Drivers/uart.h>
 #include <string.h>
 #include <Mm/pmmngr.h>
-#include <Hal/AA64/aa64cpu.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/cpu.h>
+#include <Hal/lowlevel.h>
 
 #define LAN7800_VENDOR_REQUEST_WRITE 0xA0
 #define LAN7800_VENDOR_REQUEST_READ  0xA1

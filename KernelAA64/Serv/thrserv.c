@@ -30,8 +30,8 @@
 **/
 
 #include <Serv/sysserv.h>
-#include <Hal/AA64/sched.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/sched.h>
+#include <Hal/lowlevel.h>
 #include <process.h>
 #include <loader.h>
 #include <_null.h>
@@ -50,7 +50,7 @@
  * of thread
  */
 uint64_t GetThreadID() {
-	AA64Thread* thr = AuGetCurrentThread();
+	AuThread* thr = AuGetCurrentThread();
 	if (!thr)
 		return UINT64_MAX;
 	return thr->thread_id;
@@ -61,7 +61,7 @@ uint64_t GetThreadID() {
  * id
  */
 int GetProcessID() {
-	AA64Thread* current_thr = AuGetCurrentThread();
+	AuThread* current_thr = AuGetCurrentThread();
 	if (!current_thr)
 		return -1;
 	AuProcess* proc = AuProcessFindThread(current_thr);
@@ -80,7 +80,7 @@ int GetProcessID() {
  */
 int ProcessExit() {
 	UARTDebugOut("Exiting process called \r\n");
-	AA64Thread* current_thr = AuGetCurrentThread();
+	AuThread* current_thr = AuGetCurrentThread();
 	AuProcess* proc = AuProcessFindThread(current_thr);
 	UARTDebugOut("Proc : %x - %s\r\n", proc, current_thr->name);
 	if (!proc) {
@@ -92,7 +92,7 @@ int ProcessExit() {
 	AuProcessExit(proc, false);
 
 	AuThreadMoveToTrash(current_thr);
-	AA64Registers* regs = AA64GetCurrentRegCtx();
+	AuRegisters* regs = AA64GetCurrentRegCtx();
 	AuScheduleThread(regs);
 	return 0;
 }
@@ -104,11 +104,11 @@ int ProcessExit() {
  */
 int ProcessWaitForTermination(int pid) {
 	//NOT IMPLEMENTED
-	AA64Thread* current_thr = AuGetCurrentThread();
+	AuThread* current_thr = AuGetCurrentThread();
 	AuProcess* proc = AuProcessFindThread(current_thr);
 	int ret = AuProcessWaitForTermination(proc, pid);
 	if (ret == 1) {
-		AA64Registers* regs = AA64GetCurrentRegCtx();
+		AuRegisters* regs = AA64GetCurrentRegCtx();
 		AuScheduleThread(regs);
 	}
 	return ret;
@@ -120,7 +120,7 @@ int ProcessWaitForTermination(int pid) {
  * @param name -- name of the current process slot
  */
 int CreateProcess(int parent_id, char* name) {
-	AA64Thread* current_thr = AuGetCurrentThread();
+	AuThread* current_thr = AuGetCurrentThread();
 	AuProcess* parent = AuProcessFindThread(current_thr);
 	if (!parent) {
 		parent = AuProcessFindSubThread(current_thr);
@@ -151,12 +151,12 @@ int CreateProcess(int parent_id, char* name) {
 int ProcessSleep(uint64_t ms) {
 	if (ms <= 0)
 		return -1;
-	AA64Thread* current_thr = AuGetCurrentThread();
+	AuThread* current_thr = AuGetCurrentThread();
 	if (!current_thr)
 		return 0;
 	/*if (current_thr->pendingSigCount > 0)
 		return 0;*/
-	AA64Registers* regs = AA64GetCurrentRegCtx();
+	AuRegisters* regs = AA64GetCurrentRegCtx();
 	//current_thr->sp = (uint64_t)regs;
 	AuSleepThread(current_thr, ms);
 	AuScheduleThread(regs);
@@ -169,8 +169,8 @@ extern void setuprint();
  * thread
  */
 int PauseThread() {
-	AA64Thread* current_thr = AuGetCurrentThread();
-	AA64Registers* regs = AA64GetCurrentRegCtx();
+	AuThread* current_thr = AuGetCurrentThread();
+	AuRegisters* regs = AA64GetCurrentRegCtx();
 	//current_thr->sp = (uint64_t)regs;
 	/* a wakeup that came in after the caller last found nothing to do
 	 * (another core posted an event in between) returns right away */
@@ -255,7 +255,7 @@ int ProcessLoadExec(int proc_id, char* filename, int argc, char** argv) {
  * @param proc_id -- destination process id
  */
 int SetFileToProcess(int fileno, int dest_fdidx, int proc_id) {
-	AA64Thread* thr = AuGetCurrentThread();
+	AuThread* thr = AuGetCurrentThread();
 	if (!thr)
 		return 0;
 	/* file check if current thread's process is
@@ -317,7 +317,7 @@ int SetFileToProcess(int fileno, int dest_fdidx, int proc_id) {
 * the process
 */
 int CreateUserThread(void (*entry)(), char* name) {
-	AA64Thread* thr = AuGetCurrentThread();
+	AuThread* thr = AuGetCurrentThread();
 	if (!thr)
 		return 0;
 	AuProcess* proc = AuProcessFindThread(thr);
@@ -326,8 +326,8 @@ int CreateUserThread(void (*entry)(), char* name) {
 		if (!proc)
 			return 0;
 	}
-	AA64Registers* regs = AA64GetCurrentRegCtx();
-	int idx = AuCreateUserthread(proc, entry, name, regs->x2);
+	AuRegisters* regs = AA64GetCurrentRegCtx();
+	int idx = AuCreateUserthread(proc, entry, name, AU_REGS_ARG2(regs));
 	//current_thr->sp = (uint64_t)regs;
 	//AuScheduleThread(regs);
 	return idx;
@@ -338,7 +338,7 @@ int CreateUserThread(void (*entry)(), char* name) {
  * block of this process
  */
 size_t GetEnvironmenBlock() {
-	AA64Thread* curr_thr = AuGetCurrentThread();
+	AuThread* curr_thr = AuGetCurrentThread();
 	AuProcess* proc = AuProcessFindThread(curr_thr);
 	if (!proc) {
 		proc = AuProcessFindSubThread(curr_thr);
@@ -348,14 +348,24 @@ size_t GetEnvironmenBlock() {
 	return proc->_envp_block_;
 }
 
+#ifdef ARCH_X64
+extern uint64_t X64SignalReturn(AuThread* t);
+/* the interrupted frame comes back whole; the result is the interrupted
+ * rax, which the syscall dispatcher writes back as the return value */
+uint64_t SignalReturn(int signum) {
+	(void)signum;
+	return X64SignalReturn(AuGetCurrentThread());
+}
+#else
 void SignalReturn(int signum) {
-	AA64Thread* thr = AuGetCurrentThread();
-	AA64Registers* regs = (AA64Registers*)thr->sp;
-	memcpy(regs, &thr->signal.regs, sizeof(AA64Registers));
+	AuThread* thr = AuGetCurrentThread();
+	AuRegisters* regs = (AuRegisters*)thr->sp;
+	memcpy(regs, &thr->signal.regs, sizeof(AuRegisters));
 	thr->elr_el1 = thr->signal.elr_el1;
 	//thr->state = thr->signal.last_thread_state;
 	thr->x30 = regs->x30;
 }
+#endif
 
 /**
  * @brief SendSignal -- send a signal to destination 
@@ -369,7 +379,7 @@ int SendSignal(int pid, int signum) {
 	if (!proc)
 		return 1;
 	UARTDebugOut("Sending Signal to proc : %s \r\n", proc->name);
-	AA64Thread* mainthr = proc->main_thread;
+	AuThread* mainthr = proc->main_thread;
 	if (!mainthr)
 		return 1;
 	return AuAllocSignal(mainthr, signum);
@@ -383,7 +393,7 @@ int SendSignal(int pid, int signum) {
  */
 int SendSignalToThread(int thread_id, int signum) {
 	UARTDebugOut("Sending signal to thread \r\n");
-	AA64Thread* thr = AuThreadFindByID(thread_id);
+	AuThread* thr = AuThreadFindByID(thread_id);
 	if (!thr) {
 		thr = AuThreadFindByIDBlockList(thread_id);
 		if (!thr) {
@@ -403,7 +413,7 @@ int SendSignalToThread(int thread_id, int signum) {
  * @param handler -- handler to register
  */
 int SetSignal(int signo, AuSignalHandler handler) {
-	AA64Thread* thr = AuGetCurrentThread();
+	AuThread* thr = AuGetCurrentThread();
 	if (!thr)
 		return 0;
 	if (signo <= 0 || signo >= 32)
@@ -417,14 +427,14 @@ int SetSignal(int signo, AuSignalHandler handler) {
  * @param seconds -- amount of second to consider
  */
 int Alarm(uint64_t seconds) {
-	AA64Thread* thr = AuGetCurrentThread();
+	AuThread* thr = AuGetCurrentThread();
 	if (!thr)
 		return 0;
 	return AuTimerCalculateAlarm(thr, seconds);
 }
 
 int SetITimer(int which, const itimerval_t* new_value, itimerval_t* old_value) {
-	AA64Thread* thr = AuGetCurrentThread();
+	AuThread* thr = AuGetCurrentThread();
 	if (!thr)
 		return 0;
 	UARTDebugOut("ITIMERVAL : itval.tv_sec : %d \r\n", new_value->it_value.tv_sec);
@@ -435,7 +445,7 @@ int SetITimer(int which, const itimerval_t* new_value, itimerval_t* old_value) {
 }
 
 int GetITimer(int which, const itimerval_t* curr_value) {
-	AA64Thread* thr = AuGetCurrentThread();
+	AuThread* thr = AuGetCurrentThread();
 	if (!thr)
 		return 0;
 	return AuTimerGetITimer(thr, which, curr_value);
@@ -445,7 +455,7 @@ int GetITimer(int which, const itimerval_t* curr_value) {
  * @brief ExitSubThread -- exit a sub thread from process
  */
 int ExitSubThread(int thread_id) {
-	AA64Thread* thr = AuGetCurrentThread();
+	AuThread* thr = AuGetCurrentThread();
 	if (!thr)
 		return 1;
 	AuProcess* proc = AuProcessFindThread(thr);
@@ -455,7 +465,7 @@ int ExitSubThread(int thread_id) {
 			return 0;
 	}
 	AuExitSubThread(proc, thr, thread_id);
-	AA64Registers* regs = AA64GetCurrentRegCtx();
+	AuRegisters* regs = AA64GetCurrentRegCtx();
 	AuScheduleThread(regs);
 	//never returned
 }

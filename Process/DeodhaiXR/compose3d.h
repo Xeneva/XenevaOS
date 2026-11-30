@@ -98,6 +98,17 @@ extern void Deodhai3DInitialise(ChCanvas* canvas);
 extern bool Deodhai3DLoadPanorama(const char* path);
 
 /**
+ * @brief Deodhai3DSetWallpaper -- replace the wallpaper of the 3D space
+ * @param flat -- screen sized wallpaper, copied; NULL keeps the current one
+ * @param pano -- 360 degree texture, ownership passes to the compositor;
+ * NULL wraps the flat wallpaper instead
+ * @param panoW -- texture width
+ * @param panoH -- texture height
+ * @param fade -- cross fade from the picture on screen while 3D is active
+ */
+extern void Deodhai3DSetWallpaper(const uint32_t* flat, uint32_t* pano, int panoW, int panoH, bool fade);
+
+/**
  * @brief Deodhai3DSetEnabled -- switch between 3D and the classic 2D
  * compositor. Enabling places every window where it is on screen now;
  * disabling restores the flat wallpaper and the 2D layout.

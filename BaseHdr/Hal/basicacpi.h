@@ -275,6 +275,7 @@ typedef struct
 	unsigned char dutyOffset;
 	unsigned char dutyWidth;
 	unsigned char dutyAlarm;
+	unsigned char monthAlarm; /* MON_ALRM, offset 107: keeps every later field at its ACPI offset */
 	unsigned char century;
 	unsigned short bootArch;
 	unsigned char res4[1];

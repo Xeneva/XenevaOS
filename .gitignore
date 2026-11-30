@@ -84,3 +84,29 @@ Tools/platform-tools/
 
 # logs
 build/log
+
+# x86_64 build outputs (ARCH=x86_64, Libs/arch.mk): objects and the
+# binaries linked next to each Makefile. Not "x86_64/" as a whole: the
+# Hal/x86_64 source directories share the name.
+obj-x86_64/
+**/x86_64/*.exe
+**/x86_64/*.dll
+**/x86_64/*.lib
+**/x86_64/*.a
+**/x86_64/*.elf
+KernelAA64/KernelX64.*
+x86_64-build.log
+
+# driver import libraries (built next to their .dll)
+Drivers/Bt/RPI/rpibt.lib
+Drivers/Net/wifi/cyw43455/cyw43455.lib
+Drivers/SD/RPI/rpisd.lib
+Drivers/Sound/IntelHDA/ihda.lib
+Drivers/USB/dwc3/*.lib
+
+# Maibra element blocks: built by the app Makefiles, copied into Resources by llvm.sh
+*.mbk
+
+# python caches
+__pycache__/
+*.pyc

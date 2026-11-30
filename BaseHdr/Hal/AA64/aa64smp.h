@@ -67,6 +67,12 @@
 #define AA64_IPI_RESCHED	  0 /* a thread became runnable, reschedule */
 #define AA64_IPI_DEFERRED_IRQ 1 /* run interrupt work deferred to the BKL owner */
 
+/* the architecture neutral names the shared kernel code uses */
+#define AU_MAX_CPUS			AA64_SMP_MAX_CPUS
+#define AU_IPI_RESCHED		AA64_IPI_RESCHED
+#define AU_IPI_DEFERRED_IRQ AA64_IPI_DEFERRED_IRQ
+
+
 /*
  * AA64SMPBootParam -- handed to a secondary core through
  * PSCI CPU_ON context_id (x0). The trampoline reads it with
@@ -132,6 +138,10 @@ typedef struct _aa64_cpu_stats_ {
 	uint64_t counter_freq;		/* CNTFRQ_EL0 */
 	char current[8];			/* thread it switched to last */
 } AA64CPUStats;
+typedef AA64CPUStats AuCPUStats;
+#define AU_CPU_STAT_ONLINE	 AA64_CPU_STAT_ONLINE
+#define AU_CPU_STAT_ISOLATED AA64_CPU_STAT_ISOLATED
+#define AU_CPU_STAT_NOTICK	 AA64_CPU_STAT_NOTICK
 
 /* AA64CPUStats::online flags */
 #define AA64_CPU_STAT_ONLINE   (1u << 0) /* core schedules threads */

@@ -29,14 +29,14 @@
 
 #include <Fs/Dev/devfs.h>
 #include <Fs/Dev/devinput.h>
-#include <Hal/AA64/aa64cpu.h>
+#include <Hal/cpu.h>
 #include <Mm/kmalloc.h>
 #include <list.h>
 #include <string.h>
 #include <_null.h>
 #include <aucon.h>
 #include <Drivers/uart.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 #include <Cred/group.h>
 #include <aucomponent.h>
 

@@ -104,6 +104,8 @@ typedef struct _ChSharedWin_ {
 	double alphaValue;
 	bool windowReady;
 	bool zoomed;
+	/* set by the compositor: the window fills the work area */
+	bool maximized;
 } ChSharedWinInfo;
 
 static inline bool ChSharedFlagLoad(const bool* flag) {
@@ -140,6 +142,8 @@ typedef struct _chwin_ {
 	/* chrome style module state (e.g. knot tied / untied); kept last so
 	 * the offsets of every field above stay what apps were built with */
 	uint8_t styleState;
+	/* window width the title bar controls were last placed for */
+	int controlsWidth;
 } ChWindow;
 
 typedef struct _ChWidget_ {
@@ -475,6 +479,20 @@ XE_EXTERN {
      * @param bufferKey -- shared memory key
      */
 	XE_LIB void ChWindowHandleReinitBuffer(ChWindow * win, int bufferkey);
+
+	/**
+	 * @brief ChWindowToggleMaximize -- ask the compositor to maximize the
+	 * window to the work area (the screen without the Namdapha bar), or to
+	 * restore a maximized window to the size and place it had before
+	 * @param win -- Pointer to window
+	 */
+	XE_LIB void ChWindowToggleMaximize(ChWindow * win);
+
+	/**
+	 * @brief ChWindowIsMaximized -- whether the window fills the work area
+	 * @param win -- Pointer to window
+	 */
+	XE_LIB bool ChWindowIsMaximized(ChWindow * win);
 
 #ifdef __cplusplus
 }

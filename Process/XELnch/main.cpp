@@ -163,10 +163,16 @@ static void _reset_view() {
 	xlnch.scrollList = 0;
 }
 
+static void _links_init();
+
 static void XlShow() {
 	if (!_hidden())
 		return;
 	_reset_view();
+	/* wlan0 may have appeared since the last show (the driver registers
+	 * it after its firmware boots) */
+	_links_init();
+	XlPaintMast();
 	/* the ribbon reads the calendar once per show */
 	XlFlowRefresh();
 	/* XlHide left the canvas as chrome with an empty spread; refresh the
@@ -249,6 +255,8 @@ static void _repaint_hit(XlHit h) {
 		XlPaintLink(h.index);
 	else if (h.kind == XL_HIT_TOGGLE)
 		XlFlowPaintToggle(true);
+	else if (h.kind == XL_HIT_WIFI_ROW || h.kind == XL_HIT_WIFI_ACTION || h.kind == XL_HIT_WIFI_FIELD)
+		XlPaintView();
 }
 
 /*
@@ -278,6 +286,10 @@ static void _scroll(int dir) {
 		s = &xlnch.scrollCards;
 		content = xlnch.contentH;
 		step = m->rowShort;
+	} else if (xlnch.view == XL_VIEW_WIFI) {
+		s = &xlnch.scrollWifi;
+		content = XlWifiContentH();
+		step = m->listRowH * 2;
 	} else {
 		s = &xlnch.scrollList;
 		content = ((XlListCount() + m->listCols - 1) / m->listCols) * m->listRowH;
@@ -403,12 +415,25 @@ static void _release(int lx, int ly) {
 		break;
 	case XL_HIT_LINK: {
 		uint8_t ai = xlnch.linkApp[p.index];
-		if (ai == XL_NONE)
-			_set_view(xlnch.view == XL_VIEW_CARDS ? XL_VIEW_LIST : XL_VIEW_CARDS);
-		else
+		if (ai == XL_LINK_WIFI) {
+			if (xlnch.view == XL_VIEW_WIFI) {
+				_set_view(XL_VIEW_CARDS);
+			} else {
+				XlWifiEnter();
+				_set_view(XL_VIEW_WIFI);
+			}
+		} else if (ai == XL_NONE) {
+			_set_view(xlnch.view == XL_VIEW_LIST ? XL_VIEW_CARDS : XL_VIEW_LIST);
+		} else {
 			XlLaunch(ai);
+		}
 		break;
 	}
+	case XL_HIT_WIFI_ROW:
+	case XL_HIT_WIFI_ACTION:
+	case XL_HIT_WIFI_FIELD:
+		XlWifiClick(p);
+		break;
 	case XL_HIT_TOGGLE:
 		XlFlowSetOpen(!xlnch.flowOpen, true);
 		break;
@@ -510,6 +535,17 @@ static bool _control_key(int key) {
 static void XlKey(int code) {
 	if (_hidden() || xlnch.animating || _control_key(code) || (code & 0x80))
 		return;
+	if (xlnch.view == XL_VIEW_WIFI) {
+		/* the password box takes the keys; esc closes it, then the panel */
+		char wc = code == 0x01 ? 0 : ChitralekhaGetKeyPress(code);
+		if (wc >= 'a' && wc <= 'z' && ChitralekhaKeyGetCapslock())
+			wc = (char)toupper(wc);
+		if (XlWifiKey(wc, code))
+			return;
+		if (code == 0x01)
+			XlHide(-1);
+		return;
+	}
 	if (code == 0x01) { /* esc: clear the search, else close */
 		if (xlnch.queryLen) {
 			xlnch.queryLen = 0;
@@ -617,6 +653,8 @@ static void XlWinPaint(ChWindow* w) {
 static void _links_init() {
 	//const char* titles[2] = { "Controls", "Xeneva" };
 	xlnch.linkCount = 0;
+	if (XlWifiAvailable())
+		xlnch.linkApp[xlnch.linkCount++] = XL_LINK_WIFI;
 	/**for (int i = 0; i < 2; i++) {
 		int ai = XlFindByTitleHash(XelnchHash(titles[i]), titles[i]);
 		if (ai >= 0)
@@ -709,7 +747,12 @@ int main(int argc, char* arv[]) {
 			continue;
 		if (_stepping()) {
 			_step();
+			XlWifiStep();
 			_KeProcessSleep(16);
+		} else if (XlWifiBusy()) {
+			/* a scan, a join or DHCP in flight: poll the driver */
+			XlWifiStep();
+			_KeProcessSleep(150);
 		} else {
 			_KePauseThread();
 		}

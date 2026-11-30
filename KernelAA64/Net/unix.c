@@ -37,7 +37,7 @@
 #include <string.h>
 #include <stddef.h>
 #include <Drivers/uart.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/sched.h>
 
 #define UNIX_RX_BUF_SZ 65536
 #define UNIX_SUN_PATH_OFF 2
@@ -859,7 +859,7 @@ static int AuUnixShutdown(AuSocket* sock, int how) {
  * allocated. Kept local so the generic socket layer stays unaware of
  * partially completed multi-fd syscalls. */
 static void UnixRollbackFd(int fd) {
-	AA64Thread* thr;
+	AuThread* thr;
 	AuProcess* proc;
 	AuVFSNode* node;
 

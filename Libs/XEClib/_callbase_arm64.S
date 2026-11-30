@@ -765,6 +765,13 @@ _KeProcessFetch:
 	mov x0, x6
 	ret
 
+.global _KeGetMemStats
+_KeGetMemStats:
+    mov x16, SYS_GET_MEM_STATS
+	svc #0
+	mov x0, x6
+	ret
+
 .global _KeGetCPUStats
 _KeGetCPUStats:
     mov x16, SYS_GET_CPU_STATS

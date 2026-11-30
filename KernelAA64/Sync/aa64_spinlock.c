@@ -28,7 +28,7 @@
 
 #include <Sync/spinlock.h>
 #include <_null.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 #include <Mm/kmalloc.h>
 #if defined(__GNUC__) || defined(__clang__)
 #include <stdbool.h>

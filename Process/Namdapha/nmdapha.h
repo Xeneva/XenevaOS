@@ -67,6 +67,12 @@
 #define NAMDAPHA_BUTTON_WIDTH  55
 #define NAMDAPHA_BUTTON_HEIGHT 50
 
+/* task area scrolling: when the app buttons overflow the space between
+ * the Go button and the clock, a prev / next arrow takes each end and the
+ * buttons scroll (arrows, or the mouse wheel anywhere on the bar) */
+#define NAMDAPHA_SCROLL_ARROW_W	  22
+#define NAMDAPHA_SCROLL_ARROW_PAD 4
+
 /* tasklet definitions */
 #define NAMDAPHA_TASKLET_AUDIO		 1
 #define NAMDAPHA_TASKLET_WEATHER	 2
@@ -108,6 +114,8 @@ typedef struct _NamdaphaButton_ {
 	uint32_t winHandle;
 	char* title;
 	bool focused;
+	/* scrolled out of the task area: not painted, not hit tested */
+	bool hidden;
 	ButtonInfo* nmbuttoninfo;
 	void (*actionHandler)(_NamdaphaButton_* button, ChWindow*);
 	void (*mouseEvent)(_NamdaphaButton_* button, ChWindow* win, int x, int y, int but);

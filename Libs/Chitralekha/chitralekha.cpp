@@ -170,6 +170,9 @@ void ChCanvasScreenCommit() {
 	 * store barrier after the complete damage batch is sufficient; _fastcpy
 	 * is also used for ordinary RAM and must not carry device ordering. */
 	__asm__ volatile("dmb sy" ::: "memory");
+#elif defined(ARCH_X64)
+	/* the framebuffer is write-combining: drain the WC buffers */
+	__asm__ volatile("sfence" ::: "memory");
 #endif
 }
 

@@ -33,7 +33,9 @@
 #include <stdbool.h>
 
 /*
- * Raspberry Pi 3B+ on-board Bluetooth: the Bluetooth half of the
+ * Raspberry Pi 3B+ and Pi 5 on-board Bluetooth (Pi 5: build with
+ * BOARD=rpi5; the UART is uarta, a 16550 on gpio24-27, BT_ON is gio 29,
+ * both set up by the kernel's AuRPI5BtPower). Pi 3B+: the Bluetooth half of the
  * Cypress CYW43455 combo chip (Broadcom name BCM4345C0), wired to the
  * PL011 UART on GPIO30-33 with RTS/CTS. Its regulator enable (BT_ON) is
  * line 0 of the firmware GPIO expander.
@@ -71,7 +73,12 @@
 #define RPI_BT_SUBVER_43430A1 0x2209
 
 #define BT_INIT_BAUD 115200
+#ifdef __TARGET_BUILD_RPI5__
+/* Pi 5: 96 MHz / 16 / 2, the max-speed of the dts bluetooth node */
+#define BT_OPER_BAUD 3000000
+#else
 #define BT_OPER_BAUD 921600
+#endif
 #define BT_UART_CLOCK 48000000
 
 #endif

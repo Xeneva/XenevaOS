@@ -35,6 +35,7 @@
 #include <Sync/spinlock.h>
 #include <Drivers/uart.h>
 #include <aucon.h>
+#include <bordoisila_io.h>
 
 #ifdef __TARGET_BOARD_RPI3__
 
@@ -98,15 +99,15 @@ static bool spi_ready;
 static Spinlock* spi_lock;
 
 static inline uint32_t spi_read(uint32_t off) {
-	return *(volatile uint32_t*)(spi_base + off);
+	return bordoisila_rd32(spi_base, off);
 }
 
 static inline void spi_write(uint32_t off, uint32_t val) {
-	*(volatile uint32_t*)(spi_base + off) = val;
+	bordoisila_wr32(spi_base, off, val);
 }
 
 static inline uint64_t spi_now_us() {
-	return (get_cntpct_el0() * 1000000ULL) / get_cntfrq_el0();
+	return bordoisila_now_us();
 }
 
 /**

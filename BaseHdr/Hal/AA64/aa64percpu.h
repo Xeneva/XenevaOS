@@ -97,6 +97,10 @@ typedef struct __aa64_per_cpu__ {
 	/* times an isolated core switched to a thread not bound to it: must
 	 * stay 0, checked by the isolation test */
 	volatile uint64_t foreign_runs;
+	/* load balancing (sched.c): busy share in 1/1000, smoothed, updated
+	 * about every 100 ms by the owning core */
+	volatile uint32_t load_x1000;
+	uint64_t load_win_t, load_win_busy, load_win_idle;
 } __attribute__((aligned(64))) AA64PerCPU;
 
 extern AA64PerCPU _aa64_percpu[AA64_SMP_MAX_CPUS];
@@ -115,6 +119,16 @@ static inline uint32_t AA64GetCPUNum() {
 	AA64PerCPU* p = AA64GetPerCPU();
 	return p ? (uint32_t)p->cpu_num : 0;
 }
+
+/* the architecture neutral names the shared kernel code uses */
+typedef AA64PerCPU AuPerCPU;
+#define _au_percpu			 _aa64_percpu
+#define AU_PERCPU_MAGIC		 AA64_PERCPU_MAGIC
+#define AU_CPU_STATE_OFFLINE AA64_CPU_STATE_OFFLINE
+#define AU_CPU_STATE_BOOTING AA64_CPU_STATE_BOOTING
+#define AU_CPU_STATE_ONLINE	 AA64_CPU_STATE_ONLINE
+#define AuGetPerCPU			 AA64GetPerCPU
+#define AuGetCPUNum			 AA64GetCPUNum
 
 /**
  * @brief AA64PerCPUInitialize --initialize the per cpu data structure for specified

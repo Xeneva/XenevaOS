@@ -71,6 +71,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include "phulbari.h"
+#include <maibra/chmaibra.h>
 
 /* Namdapha, the taskbar, runs along the bottom of the screen
  * (NAMDAPHA_WIDTH in Process/Namdapha/nmdapha.h, horizontal build) */
@@ -88,6 +89,30 @@ static int areaX, areaY, areaW, areaH;
 static int _capVersion = -1;
 static bool _paused;
 static bool _ready;
+
+/* Maibra: the scene can be dragged out of the window. The element block
+ * (blocks/pbframe.cpp) plays the frame that was on screen, in the app it
+ * is dropped on. The size it asks for there: wide enough for the
+ * stitched titles. */
+#define PB_ELEMENT_W 384
+#define PB_ELEMENT_H 240
+static ChWidget* _sceneWidget;
+
+typedef struct {
+	uint32_t cut;
+	uint32_t frame;
+} PbFrameState;
+
+static uint32_t PhulbariSaveFrame(ChWidget* w, void* buf, uint32_t cap) {
+	(void)w;
+	if (cap < sizeof(PbFrameState))
+		return 0;
+	PbFrameState* s = (PbFrameState*)buf;
+	s->cut = PbLoopCut();
+	s->frame = (uint32_t)PbFrameOf(s->cut, NULL, NULL);
+	_KePrint("[phulbari]: frame %d (cut %d) dragged out \r\n", (int)s->frame, (int)s->cut);
+	return sizeof(PbFrameState);
+}
 
 static inline uint32_t* AreaBuffer() {
 	return win->canv->buffer + (size_t)areaY * win->canv->canvasWidth + areaX;
@@ -189,6 +214,10 @@ static void UseSharedBuffer() {
 }
 
 static void PhulbariHandleMessage(PostEvent* e) {
+	if (ChMaibraHandleEvent(win, e)) {
+		memset(e, 0, sizeof(PostEvent));
+		return;
+	}
 	switch (e->type) {
 	case DEODHAI_REPLY_MOUSE_EVENT: {
 		if (e->dword5 == WINDOW_HANDLE_TYPE_NORMAL) {
@@ -272,6 +301,19 @@ int main(int argc, char* argv[]) {
 	_chromePaint = win->ChWinPaint;
 	win->ChWinPaint = PhulbariPaint;
 	_ready = true;
+
+	/* the scene (not the caption) as a transferable widget; it paints
+	 * nothing itself, the film is drawn straight into the window */
+	int capX, capY, capW, capH;
+	PbCaptionRect(&capX, &capY, &capW, &capH);
+	_sceneWidget = (ChWidget*)malloc(sizeof(ChWidget));
+	memset(_sceneWidget, 0, sizeof(ChWidget));
+	_sceneWidget->x = areaX;
+	_sceneWidget->y = areaY;
+	_sceneWidget->w = areaW;
+	_sceneWidget->h = capY;
+	ChWindowAddWidget(win, _sceneWidget);
+	ChMaibraMakeSurfaceTransferable(_sceneWidget, "/pbframe.mbk", PB_ELEMENT_W, PB_ELEMENT_H, PhulbariSaveFrame);
 	ChWindowPaint(win);
 
 	PostEvent e;

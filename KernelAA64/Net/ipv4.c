@@ -54,7 +54,7 @@
 #define NET_SOCKET_DEBUG(...) do { } while (0)
 #endif
 #include <string.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/sched.h>
 
 uint16_t IPv4CalculateChecksum(IPv4Header* p) {
 	uint32_t sum = 0;
@@ -210,6 +210,16 @@ void IPV4SendPacket(IPv4Header* packet, AuVFSNode* nic) {
 			return;
 		IPv4HandlePacket(packet, deliver);
 		AuPacketLocalLeave();
+		return;
+	}
+
+	/* limited broadcast (255.255.255.255): no route, no ARP, the link's
+	 * broadcast address (Maibra peer discovery, Process/maibrad) */
+	if (ip_dest == 0xFFFFFFFFu) {
+		if (ndev->type == NETDEV_TYPE_ETHERNET || ndev->type == NETDEV_TYPE_802_11) {
+			uint8_t bcast[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+			AuEthernetSend(nic, packet, ntohs(packet->totalLength), ETHERNET_TYPE_IPV4, bcast);
+		}
 		return;
 	}
 

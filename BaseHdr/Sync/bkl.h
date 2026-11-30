@@ -28,17 +28,17 @@
  * - IRQs are masked only while spinning for it, not while holding it:
  *   a kernel thread holding it stays preemptible by the timer.
  * - The scheduler hands it over: a thread switched out keeps the depth
- *   it held in AA64Thread::bkl_depth and gets it back when it resumes
+ *   it held in AuThread::bkl_depth and gets it back when it resumes
  *   inside the kernel (Hal/sched.c).
  * - Lock order: BKL before the scheduler lock, never the other way.
  *   Never spin on another core's progress while holding it.
  */
 
 /** take the BKL (recursive on the owning core) */
-extern void AuBKLLock(void);
+AU_EXTERN AU_EXPORT void AuBKLLock(void);
 
 /** drop one level of the BKL, no-op if this core does not own it */
-extern void AuBKLUnlock(void);
+AU_EXTERN AU_EXPORT void AuBKLUnlock(void);
 
 /** drop the BKL completely, returns the depth this core held (0 if none).
  * Kernel threads that only touch their own state (driver polling threads)

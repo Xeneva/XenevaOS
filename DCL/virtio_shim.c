@@ -8,7 +8,7 @@
 #include <Mm/vmmngr.h>
 #include <string.h>
 #include <Drivers/uart.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 
 #define MAX_VIRTIO_DRIVERS 16
 #define MAX_VIRTIO_DEVICES 16

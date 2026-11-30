@@ -29,6 +29,8 @@
 *
 **/
 #include <Board/RPI3bp/rpi3bp.h>
+#include <Board/RPI3bp/rpi3bp_pm.h>
+#include <Board/Rpi5/rpi5.h>
 #include <Board/imx8mp/imx8mp_clk.h>
 #include <Board/imx8mp/imx8mp_pll.h>
 #include <Board/imx8mp/imx8mp_clk_gate.h>
@@ -64,6 +66,11 @@ void AuAA64BoardInitialize() {
 	AuTextOut("[aurora]: initializing board data \r\n");
 #ifdef __TARGET_BOARD_RPI3__
 	AuRPI3Initialize();
+	AuRPI3SdhciInitialize();
+#elif __TARGET_BUILD_RPI5__
+	AuRPI5Initialize();
+	AuRPI5SdhciInitialize();
+	AuRPI5RngInitialize();
 #elif __TARGET_BOARD_IMX8MP_VERDIN_DAHLIA__ || (__TARGET_BOARD_IMX8MP_SOC__)
 	imx8mp_board_initialize();
 #endif
@@ -75,6 +82,8 @@ void AuAA64BoardInitialize() {
 void AuAA64BoardPostSchedulerInitialize() {
 #ifdef __TARGET_BOARD_RPI3__
 	AuRPI3PostSchedulerInitialize();
+#elif defined(__TARGET_BUILD_RPI5__)
+	AuRPI5PostSchedulerInitialize();
 #endif
 }
 
@@ -112,6 +121,10 @@ void AuAA64BoardPowerDown() {
 #ifdef __TARGET_BOARD_QEMU_VIRT__
 	UARTDebugOut("[aurora]: shutting down your system \r\n");
 	virt_power_down(0x84000008);
+#elif defined(__TARGET_BOARD_RPI3__)
+	AuRPIPowerOff();
+#elif defined(__TARGET_BUILD_RPI5__)
+	AuRPI5PowerOff();
 #endif
 }
 
@@ -122,6 +135,10 @@ void AuAA64BoardReboot() {
 #ifdef __TARGET_BOARD_QEMU_VIRT__
 	UARTDebugOut("[aurora]: restarting your system \r\n");
 	virt_power_reboot(0x84000009);
+#elif defined(__TARGET_BOARD_RPI3__)
+	AuRPIReboot();
+#elif defined(__TARGET_BUILD_RPI5__)
+	AuRPI5Reboot();
 #endif
 }
 
@@ -132,5 +149,8 @@ void AuAA64BoardReboot() {
 uint64_t AuAA64BoardGetBootEpoch() {
 #ifdef __TARGET_BOARD_QEMU_VIRT__
 	return AuVirtGetBootEpoch();
+#elif defined(__TARGET_BUILD_RPI5__)
+	/* PMIC RTC through the firmware, seconds since the Unix epoch */
+	return AuRPI5GetRTCTime();
 #endif
-}
+}

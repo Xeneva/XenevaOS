@@ -47,6 +47,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include "calculator.h"
+#include <maibra/chmaibra.h>
 #include <sys/mman.h>
 #include <pthread.h>
 
@@ -367,6 +368,11 @@ void CalcAllClear(CalculatorDisplay* disp) {
  * @param e -- PostBox event message structure
  */
 void WindowHandleMessage(PostEvent* e) {
+	/* Maibra: results of widgets dragged out of the calculator */
+	if (ChMaibraHandleEvent(mainWin, e)) {
+		memset(e, 0, sizeof(PostEvent));
+		return;
+	}
 	switch (e->type) {
 	/* handle mouse event from deodhai */
 	case DEODHAI_REPLY_MOUSE_EVENT: {
@@ -422,24 +428,7 @@ void WindowHandleMessage(PostEvent* e) {
 	}
 
 	case DEODHAI_REPLY_REINIT_BUFFER: {
-		int backbufkey = e->dword;
-		_KePrint("Calculator backbufkey : %x \r\n", backbufkey);
-		int id = _KeCreateSharedMem(backbufkey, 0, 0);
-
-		void* buffer = _KeObtainSharedMem(id, 0, 0);
-		_KePrint("calculator reinit shm : %x \r\n", buffer);
-		mainWin->app->backbufkey = backbufkey;
-		mainWin->app->fb = buffer;
-		mainWin->buffer = (uint32_t*)buffer;
-		mainWin->info->windowReady = 1;
-
-		_KeProcessSleep(100);
-		ChDeAllocateBuffer(mainWin->canv);
-		mainWin->canv->canvasWidth = mainWin->info->width;
-		mainWin->canv->canvasHeight = mainWin->info->height;
-		_KePrint("calc w : %d, h: %d \r\n", mainWin->info->width, mainWin->info->height);
-		ChAllocateBuffer(mainWin->canv);
-		ChWindowPaint(mainWin);
+		ChWindowHandleReinitBuffer(mainWin, e->dword);
 		memset(e, 0, sizeof(PostEvent));
 		break;
 	}
@@ -543,6 +532,11 @@ void CalculatorCreateButtonGird(ChWindow* win) {
 	ChButton* equal = ChCreateButton(dot->base.x + dot->base.w + pad_x, y_start, butt_w, 35, "=");
 	equal->base.ChActionHandler = EqualAction;
 	ChWindowAddWidget(win, (ChWidget*)equal);
+	/* "=" can be dragged into another app: its element block goes with it
+	 * (blocks/calceq.c, Docs/Development/Maibra.md) */
+	ChMaibraMakeTransferable((ChWidget*)equal, "/calceq.mbk");
+	_KePrint("[calc] '=' at (%d,%d) %dx%d in the window\r\n", equal->base.x, equal->base.y, equal->base.w,
+			 equal->base.h);
 }
 
 void CalculatorClose(ChWindow* win, ChWinGlobalControl* ctl) {
@@ -607,6 +601,8 @@ int main(int argc, char* argv[]) {
 	ChWindowAddWidget(mainWin, (ChWidget*)mainDisp);
 	/* button grid */
 	ChWindowPaint(mainWin);
+	_KePrint("[calc] window at (%d,%d) %dx%d\r\n", mainWin->info->x, mainWin->info->y, mainWin->info->width,
+			 mainWin->info->height);
 
 	PostEvent e;
 	memset(&e, 0, sizeof(PostEvent));

@@ -30,20 +30,23 @@
 **/
 
 #include <Ipc/auipc.h>
+#include <Ipc/maibra.h>
 #include <aurora.h>
 #include <clean.h>
+#include <loader.h>
 #include <Drivers/uart.h>
 #include <Mm/vmmngr.h>
 #include <Mm/pmmngr.h>
 #include <Mm/kmalloc.h>
 #include <Mm/tlsf.h>
 #include <Mm/shm.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/sched.h>
 #include <_null.h>
 
-static void AuCleanThread(AA64Thread* thr) {
+static void AuCleanThread(AuThread* thr) {
 	/* its stack is freed below */
 	AuThreadWaitOffCPU(thr);
+	AuLoaderThreadGone(thr);
 	AuThreadCleanTrash(thr);
 	if (thr->originalKSp) {
 		uint64_t location = (thr->originalKSp + 64) - KERNEL_STACK_SIZE;
@@ -86,10 +89,11 @@ void AuProcessClean(AuProcess* parent, AuProcess* killable) {
 	for (int i = 0; i < killable->num_thread; ++i)
 		AuThreadWaitOffCPU(killable->threads[i]);
 	AuIpcProcessGone(killable);
+	AuMaibraProcessGone(killable);
 	AuSHMUnmapAll(killable);
-	AA64Thread* main_thr = killable->main_thread;
+	AuThread* main_thr = killable->main_thread;
 	for (int i = 0; i < killable->num_thread; ++i) {
-		AA64Thread* thr = killable->threads[i];
+		AuThread* thr = killable->threads[i];
 		killable->threads[i] = NULL;
 		if (!thr || thr == main_thr)
 			continue;
@@ -136,9 +140,9 @@ void AuProcessClean(AuProcess* parent, AuProcess* killable) {
  * @param proc -- pointer to the process
  * @param thread_id -- sub thread id
  */
-void AuExitSubThread(AuProcess* proc, AA64Thread* thread, int thread_id) {
+void AuExitSubThread(AuProcess* proc, AuThread* thread, int thread_id) {
 	for (int i = 0; i < proc->num_thread; i++) {
-		AA64Thread* thr = proc->threads[i];
+		AuThread* thr = proc->threads[i];
 		if (!thr)
 			continue;
 		if (thr->thread_id == thread_id && thr == thread) {

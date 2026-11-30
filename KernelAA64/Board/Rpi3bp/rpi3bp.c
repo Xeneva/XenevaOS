@@ -43,6 +43,8 @@
 #include <Board/RPI3bp/rpi3bp_gpio.h>
 #include <Board/RPI3bp/rpi3bp_spi.h>
 #include <Board/RPI3bp/rpi3bp_xpt2046.h>
+#include <Board/RPI3bp/rpi3bp_pm.h>
+#include <bordoisila_io.h>
 
 #ifdef __TARGET_BOARD_RPI3__
 
@@ -110,11 +112,11 @@ static volatile uint32_t* mbox;
 static Spinlock* mbox_lock;
 
 static inline void mmio_write32(volatile uint8_t* base, uint32_t off, uint32_t v) {
-	*(volatile uint32_t*)(base + off) = v;
+	bordoisila_wr32(base, off, v);
 }
 
 static inline uint32_t mmio_read32(volatile uint8_t* base, uint32_t off) {
-	return *(volatile uint32_t*)(base + off);
+	return bordoisila_rd32(base, off);
 }
 
 /**
@@ -564,6 +566,35 @@ uint64_t AuRPIGetBoardSerial() {
 }
 
 /**
+ * @brief AuRPIGetFirmwareValue -- one value from a firmware "get" tag
+ * with an 8 byte buffer: (id, value) for clocks and the temperature,
+ * a single word for the throttle state
+ * @param tag -- property tag (RPI_FW_TAG_*)
+ * @param id -- first word of the request (clock or sensor id)
+ * @param value -- receives the answer
+ * @return 1 on success
+ */
+int AuRPIGetFirmwareValue(uint32_t tag, uint32_t id, uint32_t* value) {
+	if (!mbox || !value)
+		return 0;
+	uint64_t flags = AuAcquireSpinlockIrqSave(mbox_lock);
+	memset((void*)mbox, 0, PAGE_SIZE);
+	mbox[0] = 8 * 4;
+	mbox[1] = MBOX_REQUEST;
+	mbox[2] = tag;
+	mbox[3] = 8;
+	mbox[4] = 0;
+	mbox[5] = id;
+	mbox[6] = 0;
+	mbox[7] = TAG_LAST;
+	bool ok = AuRPI3MailboxCall(MBOX_CH_PROP) && (mbox[4] & 0x80000000u);
+	if (ok)
+		*value = (tag == RPI_FW_TAG_GET_THROTTLED) ? mbox[5] : mbox[6];
+	AuReleaseSpinlockIrqRestore(mbox_lock, flags);
+	return ok ? 1 : 0;
+}
+
+/**
  * @brief AuRPISetPowerState -- power a device on through the mailbox
  * @param device_id -- device id to power on
  */
@@ -633,6 +664,8 @@ void AuRPI3Initialize() {
  */
 void AuRPI3PostSchedulerInitialize() {
 	AuRPIXPT2046Start();
+	AuRPIWatchdogStartThread();
+	AuRPIFirmwareNodeInitialize();
 	/* headphone audio is the external driver Drivers/Sound/RPI (rpisnd.dll,
 	 * loaded from /board.cnf) */
 }

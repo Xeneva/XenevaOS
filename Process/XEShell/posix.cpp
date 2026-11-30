@@ -191,6 +191,7 @@ int posix_sleep(int argc, char** argv) {
 		uint64_t left = end - now;
 		_KeProcessSleep(left > 100 ? 100 : (int)left);
 	}
+	return g_interrupted ? 130 : 0;
 }
 
 static bool parse_ll(const char* s, long long* out) {

@@ -2638,9 +2638,8 @@ void PbShutdown() {
 	_heapBytes = 0;
 }
 
-void PbStep() {
-	if (!_cur)
-		return;
+/* the world part of a cut: camera, flowers, staging. No drawing */
+static void StepWorld() {
 	_cut++;
 	_cutTotal++;
 	if (_cut >= CUT_LOOP) {
@@ -2670,10 +2669,55 @@ void PbStep() {
 		WorldAdvance(speed);
 		_camx = 0.5f * pb_sin(t * 0.45f);
 	}
+}
+
+void PbStep() {
+	if (!_cur)
+		return;
+	StepWorld();
 	DrawCut();
 	/* the letters come out of the flowers that were just drawn */
 	if (_cut == CUT_WELCOME - 1 || _cut == CUT_AURORA - 1)
 		SnapshotSources();
+}
+
+/* first cut of each of the nine frames, and the end of the loop */
+static const uint32_t _frameStart[10] = { 0,		  CUT_SCENE2, CUT_FOLLOW, CUT_BREAK, CUT_AURORA,
+										  CUT_GAMUSA, CUT_BAMBOO, CUT_BOY,	  CUT_ERASE, CUT_LOOP };
+
+void PbSeek(uint32_t cut) {
+	if (!_cur)
+		return;
+	if (cut >= CUT_LOOP)
+		cut = 0;
+	/* replay the world from the start; only two cuts are drawn on the way,
+	 * the ones whose flower heads the letters later fly out of */
+	_cut = 0;
+	WorldReset();
+	_nsrc = 0;
+	while (_cut < cut) {
+		StepWorld();
+		if (_cut == CUT_WELCOME - 1 || _cut == CUT_AURORA - 1) {
+			DrawCut();
+			SnapshotSources();
+		}
+	}
+	DrawCut();
+}
+
+uint32_t PbLoopCut() { return _cut; }
+
+int PbFrameOf(uint32_t cut, uint32_t* start, uint32_t* end) {
+	if (cut >= CUT_LOOP)
+		cut = 0;
+	int f = 0;
+	while (f < 8 && cut >= _frameStart[f + 1])
+		f++;
+	if (start)
+		*start = _frameStart[f];
+	if (end)
+		*end = _frameStart[f + 1];
+	return f + 1;
 }
 
 bool PbRender(uint32_t* dst, int pitch, bool force, int* rx, int* ry, int* rw, int* rh) {

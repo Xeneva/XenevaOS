@@ -34,9 +34,7 @@
 #include "backdirty.h"
 #include <color.h>
 #include <string.h>
-#if defined(ARCH_ARM64)
-#include <arm_neon.h>
-#endif
+#include <xe_neon.h>
 
 extern Window* _get_always_on_top();
 
@@ -57,6 +55,26 @@ static void ack_damage(WinSharedInfo* info) {
 	__atomic_store_n(&info->dirty, false, __ATOMIC_SEQ_CST);
 	if (__atomic_load_n(&info->rect_count, __ATOMIC_SEQ_CST))
 		__atomic_store_n(&info->dirty, true, __ATOMIC_RELEASE);
+}
+
+/**
+ * @brief ClipSubtractAlwaysOnTop -- remove every visible always-on-top
+ * window from a clip list, so a normal window never paints over them
+ * @param list -- clip rectangles, room for 100 entries
+ * @param count -- number of rectangles in list
+ */
+static void ClipSubtractAlwaysOnTop(Rect* list, int* count) {
+	for (Window* top = _get_always_on_top(); top != NULL && *count > 0; top = top->next) {
+		WinSharedInfo* topInfo = (WinSharedInfo*)top->sharedInfo;
+		if (topInfo->hide)
+			continue;
+		Rect cut;
+		cut.x = topInfo->x;
+		cut.y = topInfo->y;
+		cut.w = topInfo->width;
+		cut.h = topInfo->height;
+		ClipSubtractRectList(list, count, &cut);
+	}
 }
 
 bool is_window_fully_overlapped(WinSharedInfo* curInfo, Window* alwaysOnTop) {
@@ -210,17 +228,24 @@ void _compose_dirty_area_(ChCanvas* canvas, Window* win, Window* focusedWin, Win
 			WinSharedInfo* clipInfo = NULL;
 
 			if (info->alpha) {
-				int dst_x = r1.x, dst_y = r1.y, w = r_w, h = r_h, sx = r_x, sy = r_y;
-				if (clip_compose_rect(&dst_x,
-									  &dst_y,
-									  &w,
-									  &h,
-									  &sx,
-									  &sy,
-									  (int)canvas->canvasWidth,
-									  clip_bottom,
-									  info->width,
-									  info->height)) {
+				clipRect[0] = r1;
+				clipCount = 1;
+				ClipSubtractAlwaysOnTop(clipRect, &clipCount);
+				for (int l = 0; l < clipCount; l++) {
+					int dst_x = clipRect[l].x, dst_y = clipRect[l].y;
+					int w = clipRect[l].w, h = clipRect[l].h;
+					int sx = dst_x - info->x, sy = dst_y - info->y;
+					if (!clip_compose_rect(&dst_x,
+										   &dst_y,
+										   &w,
+										   &h,
+										   &sx,
+										   &sy,
+										   (int)canvas->canvasWidth,
+										   clip_bottom,
+										   info->width,
+										   info->height))
+						continue;
 					for (int j = 0; j < h; j++) {
 						for (int i = 0; i < w; i++) {
 							uint32_t* dst =
@@ -236,6 +261,7 @@ void _compose_dirty_area_(ChCanvas* canvas, Window* win, Window* focusedWin, Win
 			} else {
 				clipRect[0] = r1;
 				clipCount = 1;
+				ClipSubtractAlwaysOnTop(clipRect, &clipCount);
 
 				if (focusedWin != win) {
 					for (clipWin = win; clipWin != NULL; clipWin = clipWin->next) {
@@ -319,7 +345,7 @@ void compose_window_zoomed(ChCanvas* canvas, Window* win, WinSharedInfo* info) {
 		drow = dstBase + (size_t)dy * (size_t)sw;
 		xpos = 0;
 		dx = 0;
-#if defined(ARCH_ARM64)
+#ifdef XE_NEON
 		for (; dx <= sw - 4; dx += 4) {
 			int sx0 = (int)(xpos >> 16);
 			int sx1, sx2, sx3;
@@ -435,7 +461,7 @@ void compose_window_scaled_to(
 		/* start at the first visible column so left clipping stays correct */
 		xpos = (uint32_t)((uint64_t)(uint32_t)(x0 - dst_x) * xstep);
 		x = x0;
-#if defined(ARCH_ARM64)
+#ifdef XE_NEON
 		for (; x <= x1 - 4; x += 4) {
 			int sx0 = (int)(xpos >> 16);
 			int sx1, sx2, sx3;
@@ -571,7 +597,7 @@ void compose_window_scaled_to_clip(ChCanvas* canvas,
 		/* start at the first visible column so left clipping stays correct */
 		xpos = (uint32_t)((uint64_t)(uint32_t)(x0 - dst_x) * xstep);
 		x = x0;
-#if defined(ARCH_ARM64)
+#ifdef XE_NEON
 		for (; x <= x1 - 4; x += 4) {
 			int sx0 = (int)(xpos >> 16);
 			int sx1, sx2, sx3;
@@ -715,6 +741,7 @@ void _compose_entire_window(ChCanvas* canvas,
 			Rect clip[100];
 			clip[0] = r1;
 			int clipCount = 1;
+			ClipSubtractAlwaysOnTop(clip, &clipCount);
 			Window* clipWin = NULL;
 			WinSharedInfo* clipInfo = NULL;
 

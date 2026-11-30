@@ -3,10 +3,13 @@
 
 # Default toolchain is LLVM (matches all other apps; the GNU-ld PE link
 # misresolves branch relocations, e.g. printf -> garbage).
+# target architecture: ARCH=arm64 (default) or ARCH=x86_64, see Libs/arch.mk
+include ../../Libs/arch.mk
+
 TOOLCHAIN ?= llvm
 
 # Target binary (8.3 name: the guest FAT driver has no LFN support)
-TARGET = doom.exe
+TARGET = $(XE_BINDIR)doom.exe
 CROSS_COMPILE ?= aarch64-linux-gnu-
 
 # Include paths (local dir first so Doom headers shadow libc ones)
@@ -19,7 +22,7 @@ CPP_SRCS = main.cpp doomgeneric_xe.cpp
 S_SRCS = crt_arm64.s
 
 # Object directory
-OBJDIR = obj
+OBJDIR = obj$(XE_OBJSUFFIX)
 C_OBJS = $(patsubst %.c,$(OBJDIR)/%.o,$(C_SRCS))
 CPP_OBJS = $(patsubst %.cpp,$(OBJDIR)/%.o,$(CPP_SRCS))
 S_OBJS = $(patsubst %.s,$(OBJDIR)/%.o,$(S_SRCS))
@@ -32,14 +35,14 @@ TARGET_ELF = $(OBJDIR)/doomgeneric.elf
 #  __bool_true_false_are_defined -- XEClib's stdbool defines true/false macros;
 #    this makes doomtype.h take the `typedef unsigned int boolean` path instead
 #    of re-declaring false/true as enum constants (hard error).
-COMMON_DEFS = -DARCH_ARM64 -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS -D__bool_true_false_are_defined -DCOLOR_RGBA
+COMMON_DEFS = $(XE_ARCH_DEFINES) -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS -D__bool_true_false_are_defined -DCOLOR_RGBA
 
 # Toolchain configuration
 ifeq ($(TOOLCHAIN), llvm)
     CXX = clang++
     CC  = clang
     LD  = clang++
-    LLVM_TARGET = -target aarch64-unknown-windows
+    LLVM_TARGET = $(XE_LLVM_TARGET)
     CFLAGS = -Wall -Wextra -ffreestanding -fno-stack-protector -fno-stack-check -fno-strict-aliasing \
                -O2 -fno-exceptions -fno-rtti $(LLVM_TARGET) \
                $(COMMON_DEFS) \
@@ -92,9 +95,9 @@ $(OBJDIR)/%.o: %.s
 $(TARGET_ELF): $(OBJS)
 	@echo "Linking doomgeneric.elf..."
 ifeq ($(TOOLCHAIN), llvm)
-	$(LD) $(LDFLAGS) $(OBJS) ../../Libs/Chitralekha/libChitralekha.a ../../Libs/XEClib/libXEClib.a -o $@
+	$(LD) $(LDFLAGS) $(OBJS) ../../Libs/Chitralekha/$(XE_LIBDIR)libChitralekha.a ../../Libs/XEClib/$(XE_LIBDIR)libXEClib.a -o $@
 else
-	$(LD) $(LDFLAGS) $(OBJS) ../../Libs/Chitralekha/libChitralekha.a ../../Libs/XEClib/libXEClib.a -o $@
+	$(LD) $(LDFLAGS) $(OBJS) ../../Libs/Chitralekha/$(XE_LIBDIR)libChitralekha.a ../../Libs/XEClib/$(XE_LIBDIR)libXEClib.a -o $@
 endif
 
 $(TARGET): $(TARGET_ELF)
@@ -106,4 +109,4 @@ else
 endif
 
 clean:
-	rm -rf $(OBJDIR) $(TARGET) $(TARGET_ELF) doom.exe doomgeneric.exe doomgeneric.elf
+	rm -rf $(OBJDIR) $(TARGET) $(TARGET_ELF) $(XE_BINDIR)doom.exe doomgeneric.exe doomgeneric.elf

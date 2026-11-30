@@ -33,6 +33,7 @@
 #define __GROUP_H__
 
 #include <stdint.h>
+#include <aurora.h>
 
 
 #define GID_NUM int
@@ -112,6 +113,6 @@ extern uint8_t AuCredGetGroupCategory(const char* string);
  * id number
  * @param category -- group category value
  */
-extern GID_NUM AuCredGetGroupID(uint8_t category);
+AU_EXTERN AU_EXPORT GID_NUM AuCredGetGroupID(uint8_t category);
 
 #endif

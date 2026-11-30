@@ -280,6 +280,7 @@
     <ClCompile Include="Board\imx8mp\imx8mp_uart.c" />
     <ClCompile Include="Board\Rpi3bp\rpi3bp.c" />
     <ClCompile Include="Board\Rpi3bp\rpi3bpGPIO.c" />
+    <ClCompile Include="Board\Rpi3bp\rpi3sdhci.c" />
     <ClCompile Include="Board\Rpi3bp\rpi3bpIRQ.c" />
     <ClCompile Include="Board\Rpi3bp\rpi3bpSPI.c" />
     <ClCompile Include="Board\Rpi3bp\rpi_ili9486.c" />
@@ -297,6 +298,8 @@
     <ClCompile Include="Drivers\core.c" />
     <ClCompile Include="Drivers\res.c" />
     <ClCompile Include="Drivers\rtcmmio.c" />
+    <ClCompile Include="Drivers\sdhci.c" />
+    <ClCompile Include="Drivers\sdio.c" />
     <ClCompile Include="Drivers\uart.c" />
     <ClCompile Include="Drivers\virtiokbd.c" />
     <ClCompile Include="Drivers\virtionet.c" />
@@ -344,6 +347,10 @@
     <ClCompile Include="Mm\shm.c" />
     <ClCompile Include="Mm\vma.c" />
     <ClCompile Include="Mm\vmmngr.c" />
+    <ClCompile Include="Mm\weight_cache.c" />
+    <ClCompile Include="Mm\weight_loader.c" />
+    <ClCompile Include="Mm\weight_store.c" />
+    <ClCompile Include="Mm\lz4.c" />
     <ClCompile Include="Net\arp.c" />
     <ClCompile Include="Net\aunet.c" />
     <ClCompile Include="Net\ethernet.c" />
@@ -417,6 +424,8 @@
     <ClInclude Include="..\BaseHdr\Drivers\core.h" />
     <ClInclude Include="..\BaseHdr\Drivers\res.h" />
     <ClInclude Include="..\BaseHdr\Drivers\rtcmmio.h" />
+    <ClInclude Include="..\BaseHdr\Drivers\sdhci.h" />
+    <ClInclude Include="..\BaseHdr\Drivers\sdio.h" />
     <ClInclude Include="..\BaseHdr\Drivers\uart.h" />
     <ClInclude Include="..\BaseHdr\Drivers\virtio.h" />
     <ClInclude Include="..\BaseHdr\dtb.h" />

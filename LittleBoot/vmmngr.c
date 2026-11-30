@@ -55,6 +55,69 @@ size_t pt_index(uint64_t virt){
     return l3_index;
 }
 
+#define BLOCK_2M          (1ULL << 21)
+#define BLOCK_1G          (1ULL << 30)
+#define PTE_PXN           (1ULL << 53)
+#define PTE_UXN           (1ULL << 54)
+#define PTE_ADDR_MASK     0x0000FFFFFFFFF000ULL
+
+#define NORMAL_BLOCK  (PTE_VALID | PTE_BLOCK | PTE_AF | PTE_SH_INNER | PTE_AP_RW | PTE_NORMAL)
+#define DEVICE_BLOCK  (PTE_VALID | PTE_BLOCK | PTE_AF | PTE_AP_RW | PTE_DEVICE | PTE_PXN | PTE_UXN)
+
+/*
+ * LBIsRAMBlock -- true if the 2 MiB block at pa lies wholly inside one
+ * of the SDRAM ranges
+ */
+static int LBIsRAMBlock(uint64_t pa, memory_region_t* ram, int ram_count){
+    for (int i = 0; i < ram_count; i++){
+        if (pa >= ram[i].base && pa + BLOCK_2M <= ram[i].base + ram[i].size)
+            return 1;
+    }
+    return 0;
+}
+
+#ifdef __TARGET_BUILD_RPI5__
+/*
+ * Physical layout of the BCM2712 (Raspberry Pi 5) as seen by the ARM:
+ *
+ *   0x00_0000_0000 .. 16 GiB   SDRAM, ranges from the DTB /memory node.
+ *                              The holes between them (VideoCore memory
+ *                              below 1 GiB, framebuffer included) stay
+ *                              unmapped, as on the Pi 3
+ *   0x10_0000_0000 .. +2 GiB   PCIe root complexes and the peripheral
+ *                              window (UART, mailbox, GIC-400 ...),
+ *                              Device-nGnRnE 1 GiB blocks
+ *
+ * One l2 table per GiB of SDRAM (2 MiB blocks, so the holes can be left
+ * out); TTBR0 (identity) and TTBR1 (direct map at LB_DIRECT_MAP_BASE)
+ * share l1, same as on the Pi 3.
+ */
+#define LB_RAM_L2_TABLES  (BCM2712_MAX_RAM / BLOCK_1G)
+static uint64_t l2_ram[LB_RAM_L2_TABLES][512] __attribute__((aligned(0x1000)));
+
+/*
+ * LBPagingBuildMap -- fill l1 with the BCM2712 layout
+ */
+static void LBPagingBuildMap(memory_region_t* ram, int ram_count){
+    for (uint64_t gb = 0; gb < LB_RAM_L2_TABLES; gb++){
+        int used = 0;
+        memset(l2_ram[gb], 0, 4096);
+        for (uint64_t i = 0; i < 512; i++){
+            uint64_t pa = gb * BLOCK_1G + i * BLOCK_2M;
+            if (LBIsRAMBlock(pa, ram, ram_count)){
+                l2_ram[gb][i] = pa | NORMAL_BLOCK;
+                used = 1;
+            }
+        }
+        if (used)
+            l1_table[gb] = (uint64_t)l2_ram[gb] | PTE_VALID | PTE_TABLE;
+    }
+    for (uint64_t i = 0; i < BCM2712_DEVICE_GB_COUNT; i++){
+        uint64_t pa = BCM2712_DEVICE_GB_FIRST + i * BLOCK_1G;
+        l1_table[pa / BLOCK_1G] = pa | DEVICE_BLOCK;
+    }
+}
+#else
 /*
  * Physical layout of the BCM2837 (Raspberry Pi 3B/3B+) as seen by the ARM:
  *
@@ -73,33 +136,20 @@ size_t pt_index(uint64_t virt){
 static uint64_t l2_low[512] __attribute__((aligned(0x1000)));   /* 0..1 GiB */
 static uint64_t l2_high[512] __attribute__((aligned(0x1000)));  /* 1..2 GiB */
 
-#define BLOCK_2M          (1ULL << 21)
-#define PTE_PXN           (1ULL << 53)
-#define PTE_UXN           (1ULL << 54)
 #define RPI_PERIPH_BASE   0x3F000000ULL
 #define RPI_PERIPH_END    0x40000000ULL
 #define RPI_LOCAL_BASE    0x40000000ULL
 
-#define NORMAL_BLOCK  (PTE_VALID | PTE_BLOCK | PTE_AF | PTE_SH_INNER | PTE_AP_RW | PTE_NORMAL)
-#define DEVICE_BLOCK  (PTE_VALID | PTE_BLOCK | PTE_AF | PTE_AP_RW | PTE_DEVICE | PTE_PXN | PTE_UXN)
-
 /*
- * LBPagingInitialize -- build the identity + direct map and turn on
- * the MMU with data and instruction caches enabled
- * @param ram_end -- end of ARM SDRAM (from the device tree)
+ * LBPagingBuildMap -- fill l1 with the BCM2837 layout
  */
-void LBPagingInitialize(uint64_t ram_end) {
-    memset(l0_table, 0, 4096);
-    memset(l1_table, 0, 4096);
+static void LBPagingBuildMap(memory_region_t* ram, int ram_count){
     memset(l2_low, 0, 4096);
     memset(l2_high, 0, 4096);
 
-    if (ram_end > RPI_PERIPH_BASE)
-        ram_end = RPI_PERIPH_BASE;
-
     for (uint64_t i = 0; i < 512; i++) {
         uint64_t pa = i * BLOCK_2M;
-        if (pa + BLOCK_2M <= ram_end)
+        if (pa + BLOCK_2M <= RPI_PERIPH_BASE && LBIsRAMBlock(pa, ram, ram_count))
             l2_low[i] = pa | NORMAL_BLOCK;
         else if (pa >= RPI_PERIPH_BASE && pa < RPI_PERIPH_END)
             l2_low[i] = pa | DEVICE_BLOCK;
@@ -110,6 +160,20 @@ void LBPagingInitialize(uint64_t ram_end) {
 
     l1_table[0] = (uint64_t)l2_low | PTE_VALID | PTE_TABLE;
     l1_table[1] = (uint64_t)l2_high | PTE_VALID | PTE_TABLE;
+}
+#endif
+
+/*
+ * LBPagingInitialize -- build the identity + direct map and turn on
+ * the MMU with data and instruction caches enabled
+ * @param ram -- SDRAM ranges from the device tree, 2 MiB aligned
+ * @param ram_count -- number of ranges
+ */
+void LBPagingInitialize(memory_region_t* ram, int ram_count) {
+    memset(l0_table, 0, 4096);
+    memset(l1_table, 0, 4096);
+
+    LBPagingBuildMap(ram, ram_count);
 
     /* identity map (TTBR0 half) and direct map (TTBR1 half) share l1 */
     l0_table[pml4_index(0)] = (uint64_t)l1_table | PTE_VALID | PTE_TABLE;
@@ -255,7 +319,7 @@ void LBPagingMap(uint64_t virtual, uint64_t physical){
         return;
     }
 
-    pml1[i1] = ((uint32_t)physical & ~0xFFFULL) | flags;
+    pml1[i1] = (physical & PTE_ADDR_MASK) | flags;
 
     virtual &= ~0xFFFULL;
 

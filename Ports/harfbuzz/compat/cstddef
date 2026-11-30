@@ -1,0 +1,8 @@
+/* Xeneva freestanding C++ shim for HarfBuzz: the C header at global scope
+ * (XEClib's own c++/cstddef wraps it in namespace std) */
+#pragma once
+#include <stddef.h>
+#ifdef __cplusplus
+#undef bool
+#endif
+namespace std { using ::size_t; }

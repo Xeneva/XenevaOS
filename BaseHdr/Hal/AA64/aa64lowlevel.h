@@ -201,4 +201,31 @@ extern int gic_cpu_init();
 extern uint32_t gic_read_intid();
 extern void gic_icc_eoi(uint32_t intid);
 AU_EXTERN AU_EXPORT void _wfi();
+/*
+ * Architecture neutral inline helpers for the shared kernel code
+ * (x86_64: Hal/x86_64/x86_64_lowlevel.h)
+ */
+static inline void au_cpu_relax(void) {
+	__asm__ volatile("yield" ::: "memory");
+}
+static inline void au_smp_mb(void) {
+	__asm__ volatile("dmb ish" ::: "memory");
+}
+static inline uint64_t au_read_counter(void) {
+	uint64_t v;
+	__asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
+	return v;
+}
+static inline uint64_t au_counter_freq(void) {
+	uint64_t f;
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+	return f;
+}
+static inline void au_wait_event(void) {
+	__asm__ volatile("wfi");
+}
+static inline void au_send_event(void) {
+	__asm__ volatile("sev");
+}
+
 #endif

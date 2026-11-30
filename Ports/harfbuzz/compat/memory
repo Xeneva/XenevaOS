@@ -1,0 +1,6 @@
+/* Xeneva freestanding C++ shim for HarfBuzz */
+#pragma once
+#include <new>
+namespace std {
+template <class T> constexpr T* addressof(T& r) noexcept { return __builtin_addressof(r); }
+}

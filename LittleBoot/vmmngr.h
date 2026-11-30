@@ -46,14 +46,21 @@
 
 /* kernel physical direct map, same base XNLDR uses (BaseHdr PHYSICAL_MEM_BASE) */
 #define LB_DIRECT_MAP_BASE 0xFFFF800000000000ULL
+#ifdef __TARGET_BUILD_RPI5__
+/* direct map covers every SDRAM a Pi 5 can have; the peripheral window
+ * above 64 GiB is mapped too, but the kernel reaches MMIO via AuMapMMIO */
+#define LB_DIRECT_MAP_SIZE BCM2712_MAX_RAM
+#else
 /* direct map covers L1[0..1]: SDRAM, peripherals, ARM local peripherals */
 #define LB_DIRECT_MAP_SIZE 0x80000000ULL
+#endif
 
 /*
  * LBPagingInitialize -- build identity + direct map, enable MMU and caches
- * @param ram_end -- end of ARM SDRAM
+ * @param ram -- SDRAM ranges, 2 MiB aligned (LBInitializeMemoryMap)
+ * @param ram_count -- number of ranges
  */
-extern void LBPagingInitialize(uint64_t ram_end);
+extern void LBPagingInitialize(memory_region_t* ram, int ram_count);
 
 /*
  * LBCacheSyncICache -- clean D-cache to PoU and invalidate I-cache

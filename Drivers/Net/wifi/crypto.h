@@ -42,6 +42,9 @@ void wifi_pbkdf2_sha1(const uint8_t* pass, int pass_len, const uint8_t* salt, in
 					  int rounds, uint8_t* out, int out_len);
 void wifi_sha1_prf(const uint8_t* key, int key_len, const char* label,
 				   const uint8_t* data, int data_len, uint8_t* out, int out_len);
+/* AES key wrap / unwrap handle up to this many 8 byte blocks of key data */
+#define WIFI_WRAP_MAX_BLOCKS 32
+
 void wifi_aes_encrypt(const uint8_t key[16], const uint8_t in[16], uint8_t out[16]);
 int wifi_aes_wrap(const uint8_t kek[16], const uint8_t* plain, int plain_len, uint8_t* out);
 int wifi_aes_unwrap(const uint8_t kek[16], const uint8_t* cipher, int cipher_len, uint8_t* out);

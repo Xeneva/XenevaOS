@@ -5,7 +5,7 @@
  */
 
 #include <loader.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/sched.h>
 #include <Mm/kmalloc.h>
 #include <Mm/mmfile.h>
 #include <Mm/pmmngr.h>
@@ -13,7 +13,7 @@
 #include <Drivers/uart.h>
 #include <string.h>
 #include <_null.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 
 #define ELF_MAG0 0x7f
 #define ELFCLASS64 2
@@ -350,7 +350,7 @@ int AuLoadElfImage(AuProcess* proc, AuMMFileBack* fb, size_t image_len, int argc
 	uint64_t entry = eh.e_entry + bias;
 	UARTDebugOut("[elf]: entry %x phdr %x\r\n", entry, phdr_va);
 
-	AA64Thread* thr = AuCreateKthread(AuProcessEntUser, proc->cr3, proc->name);
+	AuThread* thr = AuCreateKthread(AuProcessEntUser, proc->cr3, proc->name);
 	thr->threadType = THREAD_LEVEL_USER;
 	AuUserEntry* uentry = (AuUserEntry*)kmalloc(sizeof(AuUserEntry));
 	memset(uentry, 0, sizeof(AuUserEntry));

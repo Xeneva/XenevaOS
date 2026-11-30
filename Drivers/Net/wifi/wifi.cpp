@@ -37,6 +37,7 @@
 #include <Mm/kmalloc.h>
 #include <Drivers/uart.h>
 #include "crypto.h"
+#include <Cred/group.h>
 
 /* IEEE 802.11-2020 data frame, CCMP (12.5.3), and WPA2-PSK (802.11i). */
 
@@ -815,6 +816,7 @@ static void fill_scan(WifiScanResult* out) {
 		out->bss[i].channel = k_table[i].channel;
 		out->bss[i].rssi = k_table[i].rssi;
 		out->bss[i].rsn = k_table[i].rsn;
+		out->bss[i].security = k_table[i].rsn ? WIFI_SEC_WPA2 : WIFI_SEC_OPEN;
 	}
 }
 
@@ -1022,6 +1024,8 @@ AU_EXTERN AU_EXPORT int AuDriverMain(void) {
 	nic->write = wifi_write;
 	nic->iocontrol = wifi_ioctl;
 	nic->device = ndev;
+	/* opened by normal user apps (the launcher's wi-fi view): world group */
+	nic->gid = AuCredGetGroupID(AURORA_GID_MISC_WORLD);
 	AuAddNetAdapter(nic, "wlan0");
 	AuWifiPortalSetRx(AuWifiDllRx);
 	set_state("idle");

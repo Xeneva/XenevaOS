@@ -1,7 +1,7 @@
 /**
 * BSD 2-Clause License
 *
-* Copyright (c) 2022-2024, Manas Kamal Choudhury
+* Copyright (c) 2022-2026, Manas Kamal Choudhury
 * All rights reserved.
 *
 * Redistribution and use in source and binary forms, with or without
@@ -27,566 +27,664 @@
 *
 **/
 
+/*
+ * NVMe controller bring-up, admin commands and the polled I/O path.
+ *
+ * Bring-up follows the order the specification (section 3.5.1) and Linux
+ * (drivers/nvme/host/core.c nvme_enable_ctrl, pci.c) use:
+ *   disable (CC.EN = 0) and wait for CSTS.RDY = 0 -- the firmware may have
+ *   left the controller running with its own queues;
+ *   program AQA/ASQ/ACQ; write CC without EN, then with EN; wait RDY = 1;
+ *   identify, set the queue count, create the I/O CQ and then the SQ.
+ *
+ * Memory: queues and PRP lists live in uncached (AuMapMMIO) mappings and are
+ * written with aligned 32/64 bit stores. Data buffers are ordinary cacheable
+ * kernel memory: they are cleaned before a write and cleaned+invalidated
+ * before and after a read.
+ */
+
 #include <aurora.h>
 #include <aucon.h>
-#include <Hal/hal.h>
-#include <Hal/x86_64_hal.h>
-#include <Hal/serial.h>
-#include "nvme.h"
+#include <Drivers/uart.h>
+#include <audrv.h>
 #include <pcie.h>
-#include <Mm/kmalloc.h>
-#include <Hal/hal.h>
+#include <string.h>
 #include <Mm/vmmngr.h>
-#include <_null.h>
 #include <Mm/pmmngr.h>
-#include "namespace.h"
-#include <Fs/vdisk.h>
+#include <Hal/lowlevel.h>
+#include "nvme.h"
 
-NVMeDev *nvme;
-/*
-* NVMeOutl -- write 32 bit data to nvme register
-* @param reg -- Register
-* @param value -- value to write
-*/
-void NVMeOutl(int reg, uint32_t value) {
-	volatile uint32_t* mmio = (uint32_t*)(nvme->mmiobase + reg);
-	*mmio = value;
+static NVMeCtrl s_ctrl[NVME_MAX_CTRL];
+static int s_ctrl_count;
+
+/* ---- low level helpers ---- */
+
+static inline uint32_t rd32(NVMeCtrl* c, uint32_t reg) {
+	return *(volatile uint32_t*)(c->mmio + reg);
 }
 
-/*
-* NVMeInl -- read a 32 bit data from nvme register
-* @param reg -- Register
-*/
-uint32_t NVMeInl(int reg) {
-	volatile uint32_t* mmio = (uint32_t*)(nvme->mmiobase + reg);
-	return *mmio;
+static inline void wr32(NVMeCtrl* c, uint32_t reg, uint32_t v) {
+	*(volatile uint32_t*)(c->mmio + reg) = v;
 }
 
-/*
-* NVMeOutW -- write 16 bit data to nvme register
-* @param reg -- Register
-* @param value -- value to write
-*/
-void NVMeOutW(int reg, uint16_t value) {
-	volatile uint16_t* mmio = (uint16_t*)(nvme->mmiobase + reg);
-	*mmio = value;
+/* 64 bit registers as two 32 bit halves, low first: every controller
+ * accepts that, not every interconnect passes a 64 bit MMIO access */
+static inline uint64_t rd64(NVMeCtrl* c, uint32_t reg) {
+	uint32_t lo = rd32(c, reg);
+	uint32_t hi = rd32(c, reg + 4);
+	return ((uint64_t)hi << 32) | lo;
 }
 
-/*
-* NVMeInW -- reads 16 bit data from nvme register
-* @param reg -- Register
-*/
-uint16_t NVMeInW(int reg) {
-	volatile uint16_t* mmio = (uint16_t*)(nvme->mmiobase + reg);
-	return *mmio;
+static inline void wr64(NVMeCtrl* c, uint32_t reg, uint64_t v) {
+	wr32(c, reg, (uint32_t)v);
+	wr32(c, reg + 4, (uint32_t)(v >> 32));
 }
 
-/*
-* NVMeOutB -- writes 8 bit data to nvme register
-* @param reg -- Register
-* @param value -- data to write
-*/
-void NVMeOutB(int reg, uint8_t value) {
+#ifdef ARCH_X64
+/* x86_64: DMA is cache coherent (no cache maintenance), the counter is the
+ * TSC; its frequency comes from the kernel (get_cntfrq_el0) */
+extern "C" uint64_t get_cntfrq_el0();
+static inline void barrier_dsb(void) { __asm__ volatile("mfence" ::: "memory"); }
+static inline void barrier_dmb(void) { __asm__ volatile("mfence" ::: "memory"); }
+static inline void cpu_relax(void) { __asm__ volatile("pause" ::: "memory"); }
 
-	volatile uint8_t* mmio = (uint8_t*)(nvme->mmiobase + reg);
-	*mmio = value;
+static inline uint64_t counter_now(void) {
+	uint32_t lo, hi;
+	__asm__ volatile("lfence; rdtsc" : "=a"(lo), "=d"(hi));
+	return ((uint64_t)hi << 32) | lo;
 }
 
-/*
-* NVMeInB -- reads 8 bit data to nvme register
-* @param reg -- Register
-*/
-uint8_t NVMeInB(int reg) {
-	volatile uint8_t* mmio = (uint8_t*)(nvme->mmiobase + reg);
-	return *mmio;
+static inline uint64_t counter_freq(void) { return get_cntfrq_el0(); }
+
+static inline uint64_t ms_to_ticks(uint64_t ms) { return counter_freq() / 1000 * ms; }
+
+void NVMeCacheClean(const void* p, uint64_t len) {
+	(void)p;
+	(void)len;
+	barrier_dsb();
 }
 
-/*
-* NVMeOutB -- writes 64 bit data to nvme register
-* @param reg -- Register
-* @param value -- data to write
-*/
-void NVMeOutQ(int reg, uint64_t value) {
+void NVMeCacheCleanInvalidate(const void* p, uint64_t len) {
+	(void)p;
+	(void)len;
+	barrier_dsb();
+}
+#else
+static inline void barrier_dsb(void) { __asm__ volatile("dsb sy" ::: "memory"); }
+static inline void barrier_dmb(void) { __asm__ volatile("dmb sy" ::: "memory"); }
+static inline void cpu_relax(void) { __asm__ volatile("yield" ::: "memory"); }
 
-	volatile uint64_t* mmio = (uint64_t*)(nvme->mmiobase + reg); //| (nvme->mmiobase + (reg + 4)) << 32);
-	*mmio = value;
+static inline uint64_t counter_now(void) {
+	uint64_t v;
+	__asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
+	return v;
 }
 
-/*
-* NVMeInB -- reads 8 bit data to nvme register
-* @param reg -- Register
-*/
-uint64_t NVMeInQ(int reg) {
-	volatile uint64_t* mmio = (uint64_t*)(nvme->mmiobase + reg);
-	AuTextOut("Base addr q -> %x \n", mmio);
-	return *mmio;
+static inline uint64_t counter_freq(void) {
+	uint64_t v;
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v));
+	return v;
 }
 
-void NVMeResetController() {
-	uint32_t nvmeCC = NVMeInl(NVME_REGISTER_CC);
-	nvmeCC = (nvmeCC & ~(NVME_CC_EN_MASK)) | NVME_CC_DISABLE;
-	NVMeOutl(NVME_REGISTER_CC, nvmeCC);
+static inline uint64_t ms_to_ticks(uint64_t ms) { return counter_freq() / 1000 * ms; }
+
+static inline uint32_t dcache_line(void) {
+	uint64_t ctr;
+	__asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+	return 4u << ((ctr >> 16) & 0xF);
 }
 
-void NVMeDisable() {
-	uint32_t config = NVMeInl(NVME_REGISTER_CC);
-	config &= ~NVME_CFG_ENABLE;
-	NVMeOutl(NVME_REGISTER_CC, config);
+void NVMeCacheClean(const void* p, uint64_t len) {
+	uint64_t line = dcache_line();
+	uint64_t a = (uint64_t)p & ~(line - 1), end = (uint64_t)p + len;
+	for (; a < end; a += line)
+		__asm__ volatile("dc cvac, %0" ::"r"(a) : "memory");
+	barrier_dsb();
 }
 
-void NVMeEnable() {
-	uint32_t config = NVMeInl(NVME_REGISTER_CC);
-	config |= NVME_CFG_ENABLE;
-	NVMeOutl(NVME_REGISTER_CC, config);
+void NVMeCacheCleanInvalidate(const void* p, uint64_t len) {
+	uint64_t line = dcache_line();
+	uint64_t a = (uint64_t)p & ~(line - 1), end = (uint64_t)p + len;
+	for (; a < end; a += line)
+		__asm__ volatile("dc civac, %0" ::"r"(a) : "memory");
+	barrier_dsb();
+}
+#endif
+
+static inline uint64_t ctrl_lock(NVMeCtrl* c) { return AuAcquireSpinlockIrqSave(c->lock); }
+static inline void ctrl_unlock(NVMeCtrl* c, uint64_t d) { AuReleaseSpinlockIrqRestore(c->lock, d); }
+
+/* one uncached page for a queue, zeroed */
+static bool alloc_queue_page(uint64_t* phys, void** virt) {
+	uint64_t p = AuPmmngrAllocPage(AURORA_PAGE_DMA);
+	if (p == PMM_INVALID_PHYS)
+		return false;
+	volatile uint64_t* v = (volatile uint64_t*)AuMapMMIO(p, 1);
+	for (uint32_t i = 0; i < NVME_PAGE_SIZE / 8; i++)
+		v[i] = 0;
+	*phys = p;
+	*virt = (void*)v;
+	return true;
 }
 
-void NVMeSetMemoryPageSize(uint32_t size) {
-	if (size < nvme->minPageSize)
-		return;
-	if (size > nvme->maxPageSize)
-		return;
+static void queue_init(NVMeCtrl* c, NVMeQueue* q, uint16_t qid, uint16_t depth,
+	uint64_t sq_phys, void* sq, uint64_t cq_phys, void* cq) {
+	q->qid = qid;
+	q->depth = depth;
+	q->sq_phys = sq_phys;
+	q->cq_phys = cq_phys;
+	q->sq = (volatile NVMeSQE*)sq;
+	q->cq = (volatile NVMeCQE*)cq;
+	q->sq_db = (volatile uint32_t*)(c->mmio + NVME_REG_DBS + (2u * qid) * (4u << c->dstrd));
+	q->cq_db = (volatile uint32_t*)(c->mmio + NVME_REG_DBS + (2u * qid + 1) * (4u << c->dstrd));
+	q->sq_tail = 0;
+	q->cq_head = 0;
+	q->phase = 1;
+}
 
-	uint32_t i = 0;
-	while (!(size & 1)){
-		i++;
-		size >>= 1;
+/* copy a command into the SQ with aligned 32 bit stores (Device memory) */
+static void sq_push(NVMeQueue* q, const NVMeSQE* cmd) {
+	volatile uint32_t* d = (volatile uint32_t*)&q->sq[q->sq_tail];
+	const uint32_t* s = (const uint32_t*)cmd;
+	for (int i = 0; i < 16; i++)
+		d[i] = s[i];
+	if (++q->sq_tail == q->depth)
+		q->sq_tail = 0;
+}
+
+static inline void sq_ring(NVMeQueue* q) {
+	barrier_dsb();
+	*q->sq_db = q->sq_tail;
+}
+
+/* next completion if its phase says it is new: cid in *cid, status (phase
+ * bit stripped) in *status */
+static bool cq_peek(NVMeQueue* q, uint16_t* cid, uint16_t* status, uint32_t* result) {
+	volatile uint32_t* e = (volatile uint32_t*)&q->cq[q->cq_head];
+	uint32_t dw3 = e[3];
+	if ((dw3 >> 16 & 1) != q->phase)
+		return false;
+	barrier_dmb();
+	*cid = (uint16_t)dw3;
+	*status = (uint16_t)(dw3 >> 17);
+	if (result)
+		*result = e[0];
+	if (++q->cq_head == q->depth) {
+		q->cq_head = 0;
+		q->phase ^= 1;
 	}
-
-	if (i < 12)
-		return;
-	uint32_t config = NVMeInl(NVME_REGISTER_CC);
-	config = (config & ~NVME_CFG_MPS(NVME_CFG_MPS_MASK)) | NVME_CFG_MPS(i - 12);
-	AuTextOut("Memory page size setuped %d \n", i);
-	NVMeOutl(NVME_REGISTER_CC, config);
+	return true;
 }
 
-void NVMeSetCommandSet(uint8_t set) {
-	uint32_t config = NVMeInl(NVME_REGISTER_CC);
-	config = (config & ~NVME_CFG_CSS(NVME_CFG_CSS_MASK)) | NVME_CFG_CSS(set);
-	NVMeOutl(NVME_REGISTER_CC, config);
-}
+static inline void cq_ring(NVMeQueue* q) { *q->cq_db = q->cq_head; }
 
-void NVMeSetAdminCQSize(uint16_t sz) {
-	uint32_t aqa = NVMeInl(NVME_REGISTER_AQA);
-	aqa = (aqa & ~NVME_AQA_ACQS(NVME_AQA_AQS_MASK)) | NVME_AQA_ACQS(sz - 1);
-	NVMeOutl(NVME_REGISTER_AQA, aqa);
-}
-
-void NVMeSetAdminSQSize(uint16_t sz) {
-	uint32_t aqa = NVMeInl(NVME_REGISTER_AQA);
-	aqa = (aqa & ~NVME_AQA_ASQS(NVME_AQA_AQS_MASK)) | NVME_AQA_ASQS(sz - 1);
-	NVMeOutl(NVME_REGISTER_AQA, aqa);
-}
-
-
-uint32_t NVMeGetSubmissionDoorbell(uint16_t queueID) {
-	uint32_t offset = 0x1000 + (2 * queueID) * (4 << nvme->doorbellStride);
-	return offset;
-}
-
-uint32_t NVMeGetCompletionDoorbell(uint16_t queueID) {
-	uint32_t offset = 0x1000 + (2 * queueID + 1) * (4 << nvme->doorbellStride);
-	return offset;
-}
-
-/*
- * NVMeCreateQueue -- create a new queue
- * @param queueID -- queue id
- * @param cqSize -- completion queue size
- * @param sqSize -- submission queue size
- */
-NVMeQueue* NVMeCreateQueue(uint16_t queueID, uint64_t cqSize, uint64_t sqSize){
-	NVMeQueue* qu = (NVMeQueue*)kmalloc(sizeof(NVMeQueue));
-	memset(qu, 0, sizeof(NVMeQueue));
-	qu->queueId = queueID;
-	qu->cq_size = cqSize;
-	qu->cq_count = (cqSize / sizeof(NVMeCompletion));
-	qu->sq_size = sqSize;
-	qu->sq_count = (sqSize / sizeof(NVMeCommand));
-	qu->nextCommandId = 0;
-	qu->completion_cycle_state = true;
-	qu->sq_tail = 0;
-	qu->cq_head = 0;
-	return qu;
-}
-
-/*
- * NVMeInterrupt -- interrupt handler for NVMe
- */
-void NVMeInterrupt(size_t vector, void* param) {
-	AuDisableInterrupt();
-	AuInterruptEnd(0);
-	AuEnableInterrupt();
-}
-
-/* NVMeGetQueue -- returns a queue specified by queue id
- * @param queueid -- NVMe Queue ID number
- */
-NVMeQueue* NVMeGetQueue(uint16_t queueid) {
-	for (int i = 0; i < nvme->NVMeQueueList->pointer; i++) {
-		NVMeQueue* queue = (NVMeQueue*)list_get_at(nvme->NVMeQueueList, i);
-		if (queue->queueId == queueid)
-			return queue;
-	}
-	return NULL;
-}
-
-long time_diff(timeval *old, timeval *newt){
-	long seconds = newt->tv_sec - old->tv_sec;
-	long micros = newt->tv_usec - old->tv_usec;
-	return seconds * 1000000 + micros;
-}
-
-/*
- * NVMeSubmitCommand -- submits commands and waits for completion data
- * @param queue -- NVMe Queue data structure
- * @param cmd -- NVMe command
- * @param comp -- Completion data structure
- */
-void NVMeSubmitCommand(NVMeQueue *queue, NVMeCommand* cmd, NVMeCompletion* comp) {
-	//atomic lock required 
-	cmd->commandID = queue->nextCommandId++;
-	if (queue->nextCommandId == 0xffff)
-		queue->nextCommandId = 0;
-
-	memcpy(&queue->submissionQueue[queue->sq_tail], cmd, sizeof(NVMeCommand));
-
-	queue->sq_tail = (queue->sq_tail + 1) % queue->sq_count;
-	*raw_offset<volatile uint32_t*>(nvme->mmiobase, queue->nvmeSQDoorbell) = queue->sq_tail;
-
-
-	timeval old;
-	timeval newt;
-	AuGetTimeOfTheDay(&old);
-	while (queue->completion_cycle_state == !queue->completionQueue[queue->cq_head].phaseTag){
-		AuGetTimeOfTheDay(&newt);
-		long val = time_diff(&old, &newt);
-		if (val >= 500000){
-			return;
+static bool wait_ready(NVMeCtrl* c, bool ready) {
+	uint64_t deadline = counter_now() + ms_to_ticks(c->ready_timeout_ms);
+	for (;;) {
+		uint32_t csts = rd32(c, NVME_REG_CSTS);
+		if (csts == 0xFFFFFFFF)
+			return false;   /* device gone */
+		if (((csts & NVME_CSTS_RDY) != 0) == ready)
+			return true;
+		if (counter_now() > deadline) {
+			UARTDebugOut("[nvme%d]: not %s, CSTS=%x \r\n", (uint64_t)c->index,
+				ready ? "ready" : "disabled", (uint64_t)csts);
+			return false;
 		}
+		cpu_relax();
 	}
-	
-	memcpy(comp, &queue->completionQueue[queue->cq_head], sizeof(NVMeCompletion));
-	
-	
-	if (++queue->cq_head >= queue->cq_count){
-		queue->cq_head = 0;
-		queue->completion_cycle_state = !queue->completion_cycle_state;
-	}
-
-	*raw_offset<volatile uint32_t*>(nvme->mmiobase, queue->nvmeCQDoorbell) = queue->cq_head;
-	//atomic lock release
 }
 
-/*
- * NVMeAllocateQueues -- try allocating number of queues
- * @param num -- number of queues needed to allocate
- */
-void NVMeAllocateQueues(uint16_t num) {
-	NVMeQueue* queue = NVMeGetQueue(0);
+/* ---- admin queue (bring-up only, one command at a time) ---- */
 
-	NVMeCommand cmd;
-	memset(&cmd, 0, sizeof(NVMeCommand));
+int NVMeAdminCommand(NVMeCtrl* c, NVMeSQE* cmd, uint32_t* result) {
+	uint64_t d = ctrl_lock(c);
+	uint16_t cid = c->admin_cid++;
+	cmd->cdw0 = (cmd->cdw0 & 0xFFFF) | ((uint32_t)cid << 16);
+	sq_push(&c->admin, cmd);
+	sq_ring(&c->admin);
 
-	cmd.opcode = (AdminCmdSetFeatures & UINT8_MAX);
-	cmd.setFeatures.featureID = (NVMeSetFeatureCommand::FeatureIDNumberOfQueues & UINT8_MAX);
-	cmd.setFeatures.dw11 = (num << 16) | num;
-
-	NVMeCompletion completion;
-	memset(&completion, 0, sizeof(NVMeCompletion));
-	NVMeSubmitCommand(queue, &cmd, &completion);
-
-	if (completion.status > 0)
-		SeTextOut("[NVMe]: status -> %d \r\n", completion.status);
-	
-	nvme->numCQEAllocated = (completion.dw0 >> 16) & 0xffff;
-	nvme->numSQEAllocated = completion.dw0 & 0xffff;
-}
-
-NVMeQueue* NVMeCreateIOQueue(){
-	NVMeQueue* queue = NULL;
-	uint64_t sqPhysBase = (uint64_t)AuPmmngrAllocPage(AURORA_PAGE_NORMAL);
-	uint64_t cqPhysBase = (uint64_t)AuPmmngrAllocPage(AURORA_PAGE_NORMAL);
-
-	uint16_t queueID = nvme->queueAllocatedID;
-
-	NVMeQueue *Admin = NVMeGetQueue(0);
-	queue = NVMeCreateQueue(queueID,( nvme->maxQueueEntries),
-		(nvme->maxQueueEntries));
-	if (!queue)
-		return NULL;
-	NVMeCompletion completion;
-	NVMeCommand command;
-	memset(&completion, 0, sizeof(NVMeCompletion));
-
-	memset(&command, 0, sizeof(NVMeCommand));
-	command.opcode = (AdminCmdCreateIOCompletionQueue & UINT8_MAX);
-	command.createIOCQ.contiguous = 1;
-	command.createIOCQ.queueID = queueID;
-	command.createIOCQ.queueSize = ((queue->cq_size - 1) & UINT16_MAX);
-	command.prp1 = cqPhysBase & UINT64_MAX;
-
-	NVMeSubmitCommand(Admin, &command, &completion);
-
-	if (completion.status > 0) {
-		SeTextOut("[NVMe]: Creating I/O comp QUEUE status %d %x\r\n", completion.status, completion.status);
-		AuPmmngrReleasePage((uint64_t)cqPhysBase);
-		AuPmmngrReleasePage((uint64_t)sqPhysBase);
-		kfree(queue);
-		return NULL;
-		
-	}
-
-	uint64_t sqMMIOBase = (uint64_t)AuMapMMIO(sqPhysBase, 1);
-	uint64_t cqMMIOBase = (uint64_t)AuMapMMIO(cqPhysBase, 1);
-	memset((void*)sqMMIOBase, 0, PAGE_SIZE);
-	memset((void*)cqMMIOBase, 0, PAGE_SIZE);
-	
-
-	memset(&completion, 0, sizeof(NVMeCompletion));
-
-	memset(&command, 0, sizeof(NVMeCommand));
-	command.opcode = (AdminCmdCreateIOSubmissionQueue & UINT8_MAX);
-	command.createIOSQ.contiguous = 1;
-	command.createIOSQ.queueID = queueID;
-	command.createIOSQ.queueSize = ((queue->sq_size - 1) & UINT16_MAX);
-	command.createIOSQ.cqID = queueID;
-	command.prp1 = sqPhysBase & UINT64_MAX;
-
-	NVMeSubmitCommand(Admin, &command, &completion);
-
-	if (completion.status > 0){
-		AuPmmngrReleasePage((uint64_t)sqPhysBase);
-		SeTextOut("[NVMe]: I/O Sq creation failed %d \r\n", completion.status);
-		kfree(queue);
-		return NULL;
-	}
-
-	queue->queueId = queueID;
-	queue->completionPhysBase = cqPhysBase;
-	queue->submissionPhysBase = sqPhysBase;
-	queue->completionMMIOBase = cqMMIOBase;
-	queue->submissionMMIOBase = sqMMIOBase;
-	queue->nvmeCQDoorbell = NVMeGetCompletionDoorbell(queueID);
-	queue->nvmeSQDoorbell = NVMeGetSubmissionDoorbell(queueID);
-	queue->submissionQueue = (NVMeCommand*)queue->submissionMMIOBase;
-	queue->completionQueue = (NVMeCompletion*)queue->completionMMIOBase;
-	queue->cq_count -= 1;
-	queue->sq_count -= 1;
-
-	list_add(nvme->NVMeQueueList, queue);
-	nvme->queueAllocatedID++;
-}
-/*
- * NVMeIdentifyController -- identify controller command
- */
-void NVMeIdentifyController() {
-	uint64_t* controlphys = (uint64_t*)AuPmmngrAllocPage(AURORA_PAGE_NORMAL);
-	memset(controlphys, 0, PAGE_SIZE);
-
-	NVMeCommand iden;
-	memset(&iden,0, sizeof(NVMeCommand));
-	iden.opcode = (AdminCmdIdentify & UINT8_MAX);
-	iden.prp1 = ((uint64_t)controlphys & UINT64_MAX);
-	iden.identify.cns = (NVMeIdentifyCommand::CNSContoller & UINT8_MAX);
-
-	NVMeCompletion comp;
-	NVMeQueue* admin = NVMeGetQueue(0);
-	NVMeSubmitCommand(admin, &iden, &comp);
-
-	NVMeControllerIdentity* ci = (NVMeControllerIdentity*)controlphys;
-	ci->modelNumber[39] = 0;
-	ci->serialNumber[19] = 0;
-	
-	
-	NVMeAllocateQueues(12);
-	
-	for (unsigned i = 0; i < 4; i++){
-		NVMeQueue* queue = NVMeCreateIOQueue();
-		if (!queue)
+	uint64_t deadline = counter_now() + ms_to_ticks(NVME_IO_TIMEOUT_MS);
+	int r = -1;
+	for (;;) {
+		uint16_t got, status;
+		if (cq_peek(&c->admin, &got, &status, result)) {
+			cq_ring(&c->admin);
+			if (got != cid)
+				continue;   /* stale entry from a timed out command */
+			r = status ? -(int)status : 0;
 			break;
-	}
-	
-	for (unsigned i = 0; i < ci->numNamespaces; i++) {
-		uint64_t* physAddr = (uint64_t*)AuPmmngrAllocPage(AURORA_PAGE_NORMAL);
-		memset(physAddr, 0, PAGE_SIZE);
-		
-		NVMeCommand identifyNS;
-		identifyNS.opcode = (AdminCmdIdentify & UINT8_MAX);
-		identifyNS.prp1 = ((uint64_t)physAddr & UINT64_MAX);
-		identifyNS.identify.cns = (NVMeIdentifyCommand::CNSNamespace & UINT8_MAX);
-		identifyNS.nsid = i + 1;
-
-		NVMeCompletion comp;
-		memset(&comp, 0, sizeof(NVMeCompletion));
-		NVMeSubmitCommand(admin, &identifyNS, &comp);
-		
-		if (comp.status > 0) {
-			AuPmmngrReleasePage((uint64_t)physAddr);
-			continue;
 		}
-		NamespaceIdentity *ni = (NamespaceIdentity*)physAddr;
-		NVMeInitialiseNamespace(nvme,ci, ni, i + 1);
-
-		AuPmmngrReleasePage((uint64_t)physAddr);
+		if (counter_now() > deadline) {
+			UARTDebugOut("[nvme%d]: admin opcode %x timed out \r\n", (uint64_t)c->index,
+				(uint64_t)(cmd->cdw0 & 0xFF));
+			c->dead = 1;
+			break;
+		}
+		cpu_relax();
 	}
-
-	AuPmmngrReleasePage((uint64_t)controlphys);
+	ctrl_unlock(c, d);
+	if (r > 0 || r < -1)
+		UARTDebugOut("[nvme%d]: admin opcode %x failed, status %x \r\n", (uint64_t)c->index,
+			(uint64_t)(cmd->cdw0 & 0xFF), (uint64_t)(-r));
+	return r;
 }
-/*
-* NVMeInitialise -- start nvme storage class
-*/
-int NVMeInitialise() {
-	int bus, dev, func = 0;
-	uint64_t device = AuPCIEScanClass(0x01, 0x08, &bus, &dev, &func);
-	if (device == UINT32_MAX) {
-		AuTextOut("[NVMe]: no nvme class found \n");
-		return -1;
+
+static bool identify_controller(NVMeCtrl* c) {
+	NVMeSQE cmd;
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.cdw0 = NVME_ADMIN_IDENTIFY;
+	cmd.prp1 = c->scratch_phys;
+	cmd.cdw10 = NVME_ID_CNS_CTRL;
+	NVMeCacheCleanInvalidate(c->scratch, NVME_PAGE_SIZE);
+	if (NVMeAdminCommand(c, &cmd, NULL))
+		return false;
+	NVMeCacheCleanInvalidate(c->scratch, NVME_PAGE_SIZE);
+
+	const uint8_t* id = c->scratch;
+	/* ASCII, space padded: trim the padding */
+	for (int i = 0; i < 40; i++) c->model[i] = (char)id[NVME_IDC_MN + i];
+	for (int i = 0; i < 20; i++) c->serial[i] = (char)id[NVME_IDC_SN + i];
+	for (int i = 39; i >= 0 && (c->model[i] == ' ' || !c->model[i]); i--) c->model[i] = 0;
+	for (int i = 19; i >= 0 && (c->serial[i] == ' ' || !c->serial[i]); i--) c->serial[i] = 0;
+	c->nn = *(const uint32_t*)(id + NVME_IDC_NN);
+
+	/* MDTS is in units of the minimum page size, 0 = no limit */
+	uint8_t mdts = id[NVME_IDC_MDTS];
+	c->max_xfer = NVME_MAX_XFER;
+	if (mdts) {
+		uint64_t lim = (uint64_t)NVME_PAGE_SIZE << NVME_CAP_MPSMIN(c->cap) << mdts;
+		if (lim < c->max_xfer)
+			c->max_xfer = (uint32_t)lim;
 	}
+	return true;
+}
 
-	uint64_t base32 = AuPCIERead(device, PCI_BAR0, bus, dev, func);
-	base32 &= 0xFFFFFFFC;
-	base32 |= (static_cast<uint64_t>(AuPCIERead(device, PCI_BAR1, bus, dev, func)) & 0xFFFFFFF0) << 32;
+static int create_io_queues(NVMeCtrl* c) {
+	NVMeSQE cmd;
+	uint32_t res = 0;
 
-	// enable bus master and memory space
-	uint64_t command = AuPCIERead(device, PCI_COMMAND, bus, dev, func);
-	command |= (1 << 10);
-	command |= 0x6;
+	/* one submission and one completion queue (0's based counts) */
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.cdw0 = NVME_ADMIN_SET_FEATURES;
+	cmd.cdw10 = NVME_FEAT_NUM_QUEUES;
+	cmd.cdw11 = 0;
+	if (NVMeAdminCommand(c, &cmd, &res))
+		return -1;
+
+	uint16_t depth = NVME_IO_DEPTH;
+	if (depth > NVME_CAP_MQES(c->cap) + 1)
+		depth = (uint16_t)(NVME_CAP_MQES(c->cap) + 1);
+
+	uint64_t sq_phys, cq_phys;
+	void *sq, *cq;
+	if (!alloc_queue_page(&sq_phys, &sq) || !alloc_queue_page(&cq_phys, &cq))
+		return -1;
+	queue_init(c, &c->io, 1, depth, sq_phys, sq, cq_phys, cq);
+
+	/* completion queue first: physically contiguous, polled (IEN = 0) */
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.cdw0 = NVME_ADMIN_CREATE_CQ;
+	cmd.prp1 = cq_phys;
+	cmd.cdw10 = ((uint32_t)(depth - 1) << 16) | 1;
+	cmd.cdw11 = 1;
+	if (NVMeAdminCommand(c, &cmd, NULL))
+		return -1;
+
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.cdw0 = NVME_ADMIN_CREATE_SQ;
+	cmd.prp1 = sq_phys;
+	cmd.cdw10 = ((uint32_t)(depth - 1) << 16) | 1;
+	cmd.cdw11 = (1u << 16) | 1;   /* CQ 1, physically contiguous */
+	if (NVMeAdminCommand(c, &cmd, NULL))
+		return -1;
+
+	/* PRP list room for every command slot */
+	uint32_t pages = (NVME_IO_SLOTS * NVME_PRP_SLOT_BYTES + NVME_PAGE_SIZE - 1) / NVME_PAGE_SIZE;
+	uint64_t prp_phys = AuPmmngrAllocPages(pages, 1, 0, AURORA_PAGE_DMA);
+	if (prp_phys == PMM_INVALID_PHYS)
+		return -1;
+	uint8_t* prp = (uint8_t*)AuMapMMIO(prp_phys, pages);
+	for (uint32_t i = 0; i < NVME_IO_SLOTS; i++) {
+		c->slots[i].busy = 0;
+		c->slots[i].prp_list = (volatile uint64_t*)(prp + i * NVME_PRP_SLOT_BYTES);
+		c->slots[i].prp_phys = prp_phys + (uint64_t)i * NVME_PRP_SLOT_BYTES;
+	}
+	return 0;
+}
+
+static int controller_init(NVMeCtrl* c, AuDriver* drv) {
+	uint64_t device = drv->device;
+	int bus = drv->bus, dev = drv->dev, func = drv->func;
+
+	/* memory space + bus master on, legacy INTx off: completions are polled */
+	uint32_t command = AuPCIERead(device, PCI_COMMAND, bus, dev, func);
+	command |= (1u << 1) | (1u << 2) | (1u << 10);
 	AuPCIEWrite(device, PCI_COMMAND, command, bus, dev, func);
 
-
-	uint64_t nvmemmio = (uint64_t)AuMapMMIO(base32, 16);
-
-	nvme = (NVMeDev*)kmalloc(sizeof(NVMeDev));
-	memset(nvme, 0, sizeof(NVMeDev));
-	nvme->mmiobase = nvmemmio;
-
-
-	uint32_t nvmeVer = NVMeInl(NVME_REGISTER_VS);
-	uint8_t minor = nvmeVer >> 8 & 0xff;
-	uint8_t major = nvmeVer >> 16 & 0xffff;
-
-	nvme->majorVersion = major;
-	nvme->minorVersion = minor;
-
-	uint64_t cap = NVMeInQ(NVME_REGISTER_CAP);
-	AuTextOut("[NVMe]: version %d.%d \n", major, minor);
-
-	uint8_t css = (cap >> 37) & UINT8_MAX;
-	if (css & 0x1)
-		AuTextOut("[NVMe]: only NVMe Command set is supported \n");
-	if ((css >> 6) & 0x1)
-		AuTextOut("[NVMe]: one or more I/O command sets supported \n");
-	if ((css >> 7) & 0x1)
-		AuTextOut("[NVMe]: no I/O command sets are supported \n");
-
-	NVMeResetController();
-
-	uint32_t MaxMemoryPageSz = PAGE_SIZE << NVME_CAP_MPSMAX(cap);
-	uint32_t MinMemoryPageSz = PAGE_SIZE << NVME_CAP_MPSMIN(cap);
-	
-	nvme->minPageSize = MinMemoryPageSz;
-	nvme->maxPageSize = MaxMemoryPageSz;
-
-	uint16_t MaxQueueEntries = NVME_CAP_MQES(cap) + 1;
-	if (MaxQueueEntries <= 0)
-		MaxQueueEntries = UINT16_MAX;
-
-	nvme->maxQueueEntries = MaxQueueEntries;
-	nvme->doorbellStride = NVME_CAP_DSTRD(cap);
-
-	NVMeSetMemoryPageSize(PAGE_SIZE);
-	NVMeSetCommandSet(NVME_CONFIG_COMMAND_SET_NVM);
-
-	uint32_t config = NVMeInl(NVME_REGISTER_CC);
-	config |= NVME_CFG_DEFAULT_IOCQES | NVME_CFG_DEFAULT_IOSQES;
-	NVMeOutl(NVME_REGISTER_CC, config);
-
-	uint64_t adminSQ = (uint64_t)AuPmmngrAllocPage(AURORA_PAGE_NORMAL);
-	memset((void*)adminSQ, 0, PAGE_SIZE);
-	uint64_t adminCQ = (uint64_t)AuPmmngrAllocPage(AURORA_PAGE_NORMAL);
-	memset((void*)adminCQ, 0, PAGE_SIZE);
-
-	uint64_t adminSQMMIOBase = (uint64_t)AuMapMMIO(adminSQ, 1);
-	uint64_t adminCQMMIOBase = (uint64_t)AuMapMMIO(adminCQ, 1);
-	
-	NVMeOutQ(NVME_REGISTER_ASQ, (adminSQ & UINT64_MAX));
-	NVMeOutQ(NVME_REGISTER_ACQ, (adminCQ & UINT64_MAX));
-
-	NVMeSetAdminCQSize(PAGE_SIZE);
-	NVMeSetAdminSQSize(PAGE_SIZE);
-
-	config = NVMeInl(NVME_REGISTER_CC);
-	config |= ((NVME_CC_AMS_ROUNDROBIN & 0x7) << 11);
-	NVMeOutl(NVME_REGISTER_CC, config);
-
-	nvme->NVMeQueueList = initialize_list();
-	
-	/* setup the admin queue data structure */
-	NVMeQueue *adminQe = NVMeCreateQueue(0, PAGE_SIZE-1, PAGE_SIZE-1);
-	adminQe->submissionPhysBase = adminSQ;
-	adminQe->submissionMMIOBase = adminSQMMIOBase;
-	adminQe->completionPhysBase = adminCQ;
-	adminQe->completionMMIOBase = adminCQMMIOBase;
-	adminQe->submissionQueue = (NVMeCommand*)adminQe->submissionMMIOBase;
-	adminQe->completionQueue = (NVMeCompletion*)adminQe->completionMMIOBase;
-	adminQe->nvmeCQDoorbell = NVMeGetCompletionDoorbell(0);
-	adminQe->nvmeSQDoorbell = NVMeGetSubmissionDoorbell(0);
-	
-	list_add(nvme->NVMeQueueList, adminQe);
-
-	nvme->numSQEAllocated = 1;
-	nvme->numCQEAllocated = 1;
-	nvme->queueAllocatedID = 1;
-
-	size_t vector = 77;
-	if (!AuPCIEAllocMSI(device, vector, bus, dev, func)) {
-		AuTextOut("[NVMe]: failed to allocate MSI/MSI-X interrupt \n");
+	uint32_t bar0 = AuPCIERead(device, PCI_BAR0, bus, dev, func);
+	uint64_t base = bar0 & ~0xFULL;
+	if (((bar0 >> 1) & 3) == 2)   /* 64 bit memory BAR */
+		base |= (uint64_t)AuPCIERead(device, PCI_BAR1, bus, dev, func) << 32;
+	if (!base) {
+		UARTDebugOut("[nvme%d]: BAR0 not assigned \r\n", (uint64_t)c->index);
 		return -1;
 	}
-	setvect(vector, NVMeInterrupt);
 
-	/* enable the controller */
-	NVMeEnable();
+	/* registers + the doorbells of queues 0 and 1 */
+	c->mmio = (uint64_t)AuMapMMIO(base, 2);
+	c->cap = rd64(c, NVME_REG_CAP);
+	c->dstrd = NVME_CAP_DSTRD(c->cap);
+	if (NVME_REG_DBS + 4u * (4u << c->dstrd) > 2 * NVME_PAGE_SIZE)
+		c->mmio = (uint64_t)AuMapMMIO(base, (NVME_REG_DBS + 4u * (4u << c->dstrd) + NVME_PAGE_SIZE - 1) / NVME_PAGE_SIZE);
+	c->ready_timeout_ms = (NVME_CAP_TO(c->cap) ? NVME_CAP_TO(c->cap) : 1) * 500;
 
-	/* poll for the ready bit */
-	uint32_t status = NVMeInl(NVME_REGISTER_CSTS);
-	while (!(status & 0x1))
-		status = NVMeInl(NVME_REGISTER_CSTS);
+	uint32_t vs = rd32(c, NVME_REG_VS);
+	UARTDebugOut("[nvme%d]: controller at %x, NVMe %d.%d, MQES %d, DSTRD %d, timeout %d ms \r\n",
+		(uint64_t)c->index, base, (uint64_t)(vs >> 16), (uint64_t)((vs >> 8) & 0xFF),
+		(uint64_t)(NVME_CAP_MQES(c->cap) + 1), (uint64_t)c->dstrd, (uint64_t)c->ready_timeout_ms);
 
-	return 0;
-}
-
-
-
-/*
-* AuDriverUnload -- deattach the driver from
-* aurora system
-*/
-AU_EXTERN AU_EXPORT int AuDriverUnload() {
-
-	return 0;
-}
-
-#define MIN(x,y) ((x > y) ? y : x)
-
-/*
-* AuDriverMain -- Main entry for nvme driver
-*/
-AU_EXTERN AU_EXPORT int AuDriverMain() {
-	AuDisableInterrupt();
-	if (NVMeInitialise() == -1)
+	if (!NVME_CAP_CSS_NVM(c->cap) || NVME_CAP_MPSMIN(c->cap) != 0) {
+		UARTDebugOut("[nvme%d]: needs the NVM command set and 4 KiB pages \r\n", (uint64_t)c->index);
 		return -1;
-	AuEnableInterrupt();
+	}
 
-	AuVFSNode* devfs = AuVFSFind("/dev");
-	/* Add an entry to device file system */
-	char* nvmepath = (char*)kmalloc(32);
-	memset(nvmepath, 0, 32);
-	AuVDiskCreateStorageFile(nvmepath);
-	nvme->nvmedevpath = nvmepath;
-	nvme->devfs = devfs;
+	/* disable: the firmware may have left it running on its own queues */
+	uint32_t cc = rd32(c, NVME_REG_CC);
+	if (cc & NVME_CC_EN)
+		wr32(c, NVME_REG_CC, cc & ~NVME_CC_EN);
+	if (!wait_ready(c, false))
+		return -1;
 
-	NVMeIdentifyController();
+	c->lock = AuCreateSpinlock(false);
+	uint64_t asq_phys, acq_phys;
+	void *asq, *acq;
+	if (!c->lock || !alloc_queue_page(&asq_phys, &asq) || !alloc_queue_page(&acq_phys, &acq))
+		return -1;
+	queue_init(c, &c->admin, 0, NVME_ADMIN_DEPTH, asq_phys, asq, acq_phys, acq);
+
+	c->scratch_phys = AuPmmngrAllocPage(AURORA_PAGE_DMA);
+	if (c->scratch_phys == PMM_INVALID_PHYS)
+		return -1;
+	c->scratch = (uint8_t*)P2V(c->scratch_phys);
+
+	wr32(c, NVME_REG_INTMS, 0xFFFFFFFF);
+	wr32(c, NVME_REG_AQA, ((uint32_t)(NVME_ADMIN_DEPTH - 1) << 16) | (NVME_ADMIN_DEPTH - 1));
+	wr64(c, NVME_REG_ASQ, asq_phys);
+	wr64(c, NVME_REG_ACQ, acq_phys);
+
+	cc = NVME_CC_CSS_NVM | NVME_CC_MPS(12) | NVME_CC_AMS_RR | NVME_CC_SHN_NONE |
+		NVME_CC_IOSQES | NVME_CC_IOCQES;
+	wr32(c, NVME_REG_CC, cc);
+	wr32(c, NVME_REG_CC, cc | NVME_CC_EN);
+	if (!wait_ready(c, true))
+		return -1;
+	if (rd32(c, NVME_REG_CSTS) & NVME_CSTS_CFS) {
+		UARTDebugOut("[nvme%d]: controller fatal status after enable \r\n", (uint64_t)c->index);
+		return -1;
+	}
+
+	if (!identify_controller(c))
+		return -1;
+	UARTDebugOut("[nvme%d]: %s (serial %s), %d namespaces, max transfer %d KiB \r\n",
+		(uint64_t)c->index, c->model, c->serial, (uint64_t)c->nn, (uint64_t)(c->max_xfer >> 10));
+
+	if (create_io_queues(c))
+		return -1;
+	return 0;
+}
+
+/* ---- I/O path ---- */
+
+/* PRP entries for [va, va + len): prp1 may start mid-page, every further
+ * entry is a whole page. More than two pages go through the slot's list */
+static void build_prps(NVMeCmdSlot* slot, uint8_t* va, uint32_t len, NVMeSQE* cmd) {
+	uint64_t first = V2P((uint64_t)va);
+	uint32_t in_first = NVME_PAGE_SIZE - (uint32_t)(first & (NVME_PAGE_SIZE - 1));
+	cmd->prp1 = first;
+	cmd->prp2 = 0;
+	if (len <= in_first)
+		return;
+	uint8_t* next = va + in_first;
+	uint32_t rest = len - in_first;
+	uint32_t pages = (rest + NVME_PAGE_SIZE - 1) / NVME_PAGE_SIZE;
+	if (pages == 1) {
+		cmd->prp2 = V2P((uint64_t)next);
+		return;
+	}
+	for (uint32_t i = 0; i < pages; i++)
+		slot->prp_list[i] = V2P((uint64_t)(next + (uint64_t)i * NVME_PAGE_SIZE));
+	cmd->prp2 = slot->prp_phys;
+}
+
+/* lock held: reap every new completion on the I/O queue */
+static void reap_locked(NVMeCtrl* c) {
+	uint16_t cid, status;
+	bool any = false;
+	while (cq_peek(&c->io, &cid, &status, NULL)) {
+		any = true;
+		if (cid >= NVME_IO_SLOTS || !c->slots[cid].busy)
+			continue;
+		NVMeCmdSlot* s = &c->slots[cid];
+		NVMeRequest* r = &c->reqs[s->req];
+		s->busy = 0;
+		if (r->pending)
+			r->pending--;
+		if (status && !r->status)
+			r->status = status;
+	}
+	if (any)
+		cq_ring(&c->io);
+}
+
+int NVMeSubmitIO(NVMeNamespace* ns, int write, uint64_t lba, uint32_t count, uint8_t* buf, uint32_t* tag) {
+	NVMeCtrl* c = ns->ctrl;
+	if (c->dead || !count || lba + count > ns->blocks || lba + count < lba)
+		return -1;
+	uint64_t len = (uint64_t)count << ns->lba_shift;
+	uint32_t pieces = (uint32_t)((len + c->max_xfer - 1) / c->max_xfer);
+	if (pieces > NVME_IO_SLOTS)
+		return -1;
+
+	/* the device must see what the CPU wrote, and the CPU must not later
+	 * write back stale lines over what the device wrote */
+	if (write)
+		NVMeCacheClean(buf, len);
+	else
+		NVMeCacheCleanInvalidate(buf, len);
+
+	uint64_t d = ctrl_lock(c);
+	reap_locked(c);
+	int ri = -1;
+	for (int i = 0; i < NVME_MAX_REQS; i++)
+		if (!c->reqs[i].busy) {
+			ri = i;
+			break;
+		}
+	uint32_t free_slots = 0;
+	for (int i = 0; i < NVME_IO_SLOTS; i++)
+		if (!c->slots[i].busy)
+			free_slots++;
+	if (ri < 0 || free_slots < pieces) {
+		ctrl_unlock(c, d);
+		return VDISK_IO_BUSY;
+	}
+
+	NVMeRequest* r = &c->reqs[ri];
+	r->busy = 1;
+	r->write = (uint8_t)write;
+	r->pending = (uint16_t)pieces;
+	r->status = 0;
+	r->buf = buf;
+	r->len = len;
+	r->start = counter_now();
+
+	uint32_t blocks_per = c->max_xfer >> ns->lba_shift;
+	uint32_t si = 0;
+	for (uint32_t p = 0; p < pieces; p++) {
+		while (c->slots[si].busy)
+			si++;
+		NVMeCmdSlot* s = &c->slots[si];
+		s->busy = 1;
+		s->req = (uint8_t)ri;
+
+		uint32_t n = count - p * blocks_per;
+		if (n > blocks_per)
+			n = blocks_per;
+		uint64_t slba = lba + (uint64_t)p * blocks_per;
+		NVMeSQE cmd;
+		memset(&cmd, 0, sizeof(cmd));
+		cmd.cdw0 = (write ? NVME_CMD_WRITE : NVME_CMD_READ) | ((uint32_t)si << 16);
+		cmd.nsid = ns->nsid;
+		build_prps(s, buf + ((uint64_t)p * blocks_per << ns->lba_shift), n << ns->lba_shift, &cmd);
+		cmd.cdw10 = (uint32_t)slba;
+		cmd.cdw11 = (uint32_t)(slba >> 32);
+		cmd.cdw12 = n - 1;
+		sq_push(&c->io, &cmd);
+		si++;
+	}
+	sq_ring(&c->io);
+	ctrl_unlock(c, d);
+	*tag = (uint32_t)ri;
+	return 0;
+}
+
+int NVMePollIO(NVMeCtrl* c, uint32_t tag) {
+	if (tag >= NVME_MAX_REQS)
+		return -1;
+	uint64_t d = ctrl_lock(c);
+	NVMeRequest* r = &c->reqs[tag];
+	if (!r->busy) {
+		ctrl_unlock(c, d);
+		return -1;
+	}
+	reap_locked(c);
+	if (r->pending) {
+		bool expired = counter_now() - r->start > ms_to_ticks(NVME_IO_TIMEOUT_MS);
+		if (expired) {
+			/* no abort support: the slots stay claimed, so the queue can
+			 * never reuse a CID the device may still complete */
+			c->dead = 1;
+			r->busy = 0;
+		}
+		ctrl_unlock(c, d);
+		if (expired) {
+			UARTDebugOut("[nvme%d]: I/O timed out, controller disabled \r\n", (uint64_t)c->index);
+			return -1;
+		}
+		return 0;
+	}
+	int status = r->status;
+	uint8_t* buf = r->buf;
+	uint64_t len = r->len;
+	uint8_t write = r->write;
+	r->busy = 0;
+	ctrl_unlock(c, d);
+
+	/* drop lines speculatively fetched while the device was writing */
+	if (!write)
+		NVMeCacheCleanInvalidate(buf, len);
+	if (status) {
+		UARTDebugOut("[nvme%d]: I/O failed, status %x \r\n", (uint64_t)c->index, (uint64_t)status);
+		return -1;
+	}
+	return 1;
+}
+
+/* synchronous read/write in pieces the queue can always take */
+int NVMeSyncIO(NVMeNamespace* ns, int write, uint64_t lba, uint32_t count, uint8_t* buf) {
+	NVMeCtrl* c = ns->ctrl;
+	uint32_t seg = (c->max_xfer >> ns->lba_shift) * 4;
+	uint32_t done = 0;
+	while (done < count) {
+		uint32_t n = count - done < seg ? count - done : seg;
+		uint32_t tag;
+		int r;
+		uint64_t deadline = counter_now() + ms_to_ticks(NVME_IO_TIMEOUT_MS);
+		while ((r = NVMeSubmitIO(ns, write, lba + done, n, buf + ((uint64_t)done << ns->lba_shift), &tag)) == VDISK_IO_BUSY) {
+			/* someone else's requests hold the queue: let them drain */
+			if (counter_now() > deadline)
+				return -1;
+			uint64_t d = ctrl_lock(c);
+			reap_locked(c);
+			ctrl_unlock(c, d);
+			cpu_relax();
+		}
+		if (r < 0)
+			return -1;
+		while ((r = NVMePollIO(c, tag)) == 0)
+			cpu_relax();
+		if (r < 0)
+			return -1;
+		done += n;
+	}
+	return 0;
+}
+
+int NVMeFlush(NVMeNamespace* ns) {
+	NVMeCtrl* c = ns->ctrl;
+	if (c->dead)
+		return -1;
+	/* a flush is a request with one command and no data */
+	uint64_t d = ctrl_lock(c);
+	reap_locked(c);
+	int ri = -1, si = -1;
+	for (int i = 0; i < NVME_MAX_REQS && ri < 0; i++)
+		if (!c->reqs[i].busy)
+			ri = i;
+	for (int i = 0; i < NVME_IO_SLOTS && si < 0; i++)
+		if (!c->slots[i].busy)
+			si = i;
+	if (ri < 0 || si < 0) {
+		ctrl_unlock(c, d);
+		return -1;
+	}
+	NVMeRequest* r = &c->reqs[ri];
+	memset(r, 0, sizeof(*r));
+	r->busy = 1;
+	r->write = 1;
+	r->pending = 1;
+	r->start = counter_now();
+	c->slots[si].busy = 1;
+	c->slots[si].req = (uint8_t)ri;
+	NVMeSQE cmd;
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.cdw0 = NVME_CMD_FLUSH | ((uint32_t)si << 16);
+	cmd.nsid = ns->nsid;
+	sq_push(&c->io, &cmd);
+	sq_ring(&c->io);
+	ctrl_unlock(c, d);
+	int rr;
+	while ((rr = NVMePollIO(c, (uint32_t)ri)) == 0)
+		cpu_relax();
+	return rr < 0 ? -1 : 0;
+}
+
+/* ---- driver entry ---- */
+
+AU_EXTERN AU_EXPORT int AuDriverUnload() {
+	/* hand the controllers back disabled */
+	for (int i = 0; i < s_ctrl_count; i++)
+		if (s_ctrl[i].mmio)
+			wr32(&s_ctrl[i], NVME_REG_CC, rd32(&s_ctrl[i], NVME_REG_CC) & ~NVME_CC_EN);
+	return 0;
+}
+
+AU_EXTERN AU_EXPORT int AuDriverMain(AuDriver* drv) {
+	if (s_ctrl_count >= NVME_MAX_CTRL) {
+		UARTDebugOut("[nvme]: controller limit reached, device ignored \r\n");
+		return 0;
+	}
+	NVMeCtrl* c = &s_ctrl[s_ctrl_count];
+	memset(c, 0, sizeof(*c));
+	c->index = s_ctrl_count;
+
+	if (controller_init(c, drv)) {
+		UARTDebugOut("[nvme%d]: initialisation failed \r\n", (uint64_t)c->index);
+		c->dead = 1;
+		return -1;
+	}
+	s_ctrl_count++;
+	NVMeScanNamespaces(c);
 	return 0;
 }

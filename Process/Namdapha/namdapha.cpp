@@ -76,7 +76,14 @@ NamdaphaButton* gobutton;
 NamdaphaTime _time;
 list_t* sectList;
 
+/* task area scrolling */
+NamdaphaButton* scrollprev;
+NamdaphaButton* scrollnext;
+int task_scroll; /* index of the first visible app button */
+int task_fit;	 /* app buttons visible at once */
+
 extern void GoMenuThread();
+void NamdaphaPaint(ChWindow* win);
 /*
  * NamdaphaChangeFocus -- changes a focus of window
  * @param button -- window's button
@@ -149,6 +156,161 @@ void NamdaphaTimeButtonPaint(NamdaphaButton* button, ChWindow* win) {
 				   WHITE);
 }
 
+/* the app buttons: everything in button_list except the fixed ones */
+static bool NamdaphaIsTask(NamdaphaButton* b) {
+	return b && b != gobutton && b != timebutton && b != scrollprev && b != scrollnext;
+}
+
+static int NamdaphaTaskCount() {
+	int n = 0;
+	for (int i = 0; i < button_list->pointer; i++)
+		if (NamdaphaIsTask((NamdaphaButton*)list_get_at(button_list, i)))
+			n++;
+	return n;
+}
+
+/* index of an app button among the app buttons, -1 if none */
+static int NamdaphaTaskIndex(NamdaphaButton* b) {
+	int n = 0;
+	for (int i = 0; i < button_list->pointer; i++) {
+		NamdaphaButton* nb = (NamdaphaButton*)list_get_at(button_list, i);
+		if (!NamdaphaIsTask(nb))
+			continue;
+		if (nb == b)
+			return n;
+		n++;
+	}
+	return -1;
+}
+
+#ifdef NAMDAPHA_VERTICAL
+#define NM_TASK_PAD	 NAMDAPHA_BUTTON_YPAD
+#define NM_TASK_STEP (NAMDAPHA_BUTTON_HEIGHT + NAMDAPHA_BUTTON_YPAD)
+#else
+#define NM_TASK_PAD	 NAMDAPHA_BUTTON_XPAD
+#define NM_TASK_STEP (NAMDAPHA_BUTTON_WIDTH + NAMDAPHA_BUTTON_XPAD)
+#endif
+
+/* position along the bar */
+static void NamdaphaPlace(NamdaphaButton* b, int pos) {
+#ifdef NAMDAPHA_VERTICAL
+	b->y = pos;
+#else
+	b->x = pos;
+#endif
+}
+
+/*
+ * NamdaphaLayoutTasks -- place the app buttons between the Go button and
+ * the clock. If they don't all fit, the prev / next arrows take the two
+ * ends and the buttons scroll a whole button at a time; the ones scrolled
+ * out are hidden (not painted, not hit tested).
+ * @param reveal -- app button index to bring into view, -1 for none
+ */
+void NamdaphaLayoutTasks(int reveal) {
+	int a0, a1;
+#ifdef NAMDAPHA_VERTICAL
+	a0 = timebutton->y + timebutton->h + NAMDAPHA_BUTTON_YPAD;
+	a1 = win->info->height - NAMDAPHA_BUTTON_YPAD;
+#else
+	a0 = gobutton->x + gobutton->w + NAMDAPHA_BUTTON_XPAD;
+	a1 = timebutton->x - NAMDAPHA_BUTTON_XPAD;
+#endif
+	int n = NamdaphaTaskCount();
+	int fit = (a1 - a0 + NM_TASK_PAD) / NM_TASK_STEP;
+	bool overflow = n > fit;
+	int start = a0;
+	if (overflow) {
+		int in0 = a0 + NAMDAPHA_SCROLL_ARROW_W + NAMDAPHA_SCROLL_ARROW_PAD;
+		int in1 = a1 - NAMDAPHA_SCROLL_ARROW_W - NAMDAPHA_SCROLL_ARROW_PAD;
+		fit = (in1 - in0 + NM_TASK_PAD) / NM_TASK_STEP;
+		if (fit < 1)
+			fit = 1;
+		/* centre the visible run between the arrows */
+		start = in0 + ((in1 - in0) - (fit * NM_TASK_STEP - NM_TASK_PAD)) / 2;
+		NamdaphaPlace(scrollprev, a0);
+		NamdaphaPlace(scrollnext, a1 - NAMDAPHA_SCROLL_ARROW_W);
+	} else {
+		fit = n;
+	}
+	if (reveal >= 0) {
+		if (reveal < task_scroll)
+			task_scroll = reveal;
+		else if (reveal >= task_scroll + fit)
+			task_scroll = reveal - fit + 1;
+	}
+	if (task_scroll > n - fit)
+		task_scroll = n - fit;
+	if (task_scroll < 0)
+		task_scroll = 0;
+	task_fit = fit;
+	scrollprev->hidden = !overflow;
+	scrollnext->hidden = !overflow;
+
+	int k = 0;
+	for (int i = 0; i < button_list->pointer; i++) {
+		NamdaphaButton* b = (NamdaphaButton*)list_get_at(button_list, i);
+		if (!NamdaphaIsTask(b))
+			continue;
+		bool visible = k >= task_scroll && k < task_scroll + fit;
+		b->hidden = !visible;
+		if (visible) {
+			NamdaphaPlace(b, start + (k - task_scroll) * NM_TASK_STEP);
+		} else {
+			b->hover = false;
+			b->clicked = false;
+		}
+		k++;
+	}
+}
+
+/* scroll the task area by delta buttons, repainting if it moved */
+static void NamdaphaScrollTasks(int delta) {
+	if (scrollprev->hidden)
+		return;
+	int old = task_scroll;
+	task_scroll += delta;
+	NamdaphaLayoutTasks(-1);
+	if (task_scroll != old)
+		NamdaphaPaint(win);
+}
+
+static void NamdaphaScrollPrevAction(NamdaphaButton* button, ChWindow* win) {
+	NamdaphaScrollTasks(-(task_fit > 1 ? task_fit - 1 : 1));
+}
+
+static void NamdaphaScrollNextAction(NamdaphaButton* button, ChWindow* win) {
+	NamdaphaScrollTasks(task_fit > 1 ? task_fit - 1 : 1);
+}
+
+/* the prev / next arrows */
+static void NamdaphaArrowPaint(NamdaphaButton* b, ChWindow* win) {
+	int dir = b == scrollprev ? -1 : 1;
+	bool enabled = dir < 0 ? task_scroll > 0 : task_scroll + task_fit < NamdaphaTaskCount();
+#ifdef NAMDAPHA_VERTICAL
+	bool vertical = true;
+#else
+	bool vertical = false;
+#endif
+	if (NmGamusa()) {
+		NmGmArrowPaint(b, win, dir, vertical, enabled);
+		return;
+	}
+	ChDrawRect(win->canv, b->x, b->y, b->w, b->h, enabled && b->hover ? NAMDAPHA_COLOR_LIGHT : NAMDAPHA_COLOR_DARK);
+	uint32_t col = enabled ? WHITE : GRAY;
+	int cx = b->x + b->w / 2, cy = b->y + b->h / 2;
+	for (int k = 0; k <= 6; k++) {
+		int along = dir * 3 - dir * k;
+		if (vertical) {
+			ChDrawRect(win->canv, cx - k - 1, cy + along - 1, 2, 2, col);
+			ChDrawRect(win->canv, cx + k - 1, cy + along - 1, 2, 2, col);
+		} else {
+			ChDrawRect(win->canv, cx + along - 1, cy - k - 1, 2, 2, col);
+			ChDrawRect(win->canv, cx + along - 1, cy + k - 1, 2, 2, col);
+		}
+	}
+}
+
 /*
  * NamdaphaMouseHandler -- handles mouse events
  * @param win -- Pointer to Chitralekha Window
@@ -158,8 +320,16 @@ void NamdaphaTimeButtonPaint(NamdaphaButton* button, ChWindow* win) {
  * @param scroll -- scroll information
  */
 void NamdaphaMouseHandler(ChWindow* win, int x, int y, int button, int scroll) {
+	/* the wheel scrolls the task area; it must not reach the buttons,
+	 * whose handler treats any non-zero button as a press */
+	if (button == DEODHAI_MOUSE_MSG_SCROLL_UP || button == DEODHAI_MOUSE_MSG_SCROLL_DOWN) {
+		NamdaphaScrollTasks(button == DEODHAI_MOUSE_MSG_SCROLL_UP ? -1 : 1);
+		return;
+	}
 	for (int i = 0; i < button_list->pointer; i++) {
 		NamdaphaButton* widget = (NamdaphaButton*)list_get_at(button_list, i);
+		if (widget->hidden)
+			continue;
 		if (x > win->info->x + widget->x && x < (win->info->x + widget->x + widget->w) &&
 			(y > win->info->y + widget->y && y < (win->info->y + widget->y + widget->h))) {
 			widget->hover = true;
@@ -194,7 +364,7 @@ void NamdaphaPaint(ChWindow* win) {
 		NmGmPaintBar(win);
 		for (int i = 0; i < button_list->pointer; i++) {
 			NamdaphaButton* button = (NamdaphaButton*)list_get_at(button_list, i);
-			if (button->drawNamdaphaButton)
+			if (!button->hidden && button->drawNamdaphaButton)
 				button->drawNamdaphaButton(button, win);
 		}
 		ChWindowUpdate(win, 0, 0, win->info->width, win->info->height, 1, 0);
@@ -206,7 +376,7 @@ void NamdaphaPaint(ChWindow* win) {
 	ChDrawVerticalLine(win->canv, win->info->width - 2, 0, win->info->height, NAMDAPHA_COLOR_LIGHT);
 	for (int i = 0; i < button_list->pointer; i++) {
 		NamdaphaButton* button = (NamdaphaButton*)list_get_at(button_list, i);
-		if (button->drawNamdaphaButton)
+		if (!button->hidden && button->drawNamdaphaButton)
 			button->drawNamdaphaButton(button, win);
 	}
 
@@ -243,11 +413,22 @@ void NamdaphaHandleMessage(PostEvent* e) {
 		/*handle timer message code */
 	case TIMER_MESSAGE_CODE: {
 		/* the same clock start-up used (wall time + zone), and the date
-		 * follows it past midnight */
+		 * follows it past midnight. Read every second so the minute flips
+		 * on time (a minute timer counts from when the bar started, up to
+		 * 59 s late) and ntpd's periodic NTP correction (Process/Ntpd)
+		 * shows at once; repaint only
+		 * when what the clock shows changes */
 		int hour, min, sec;
 		NamdaphaGetWallTime(&hour, &min, &sec, TZ_SEC_IST_INDIA);
 		uint32_t year, month, day;
 		NamdaphaGetYMD(&year, &month, &day, TZ_SEC_IST_INDIA);
+		bool changed = hour != _time.hour || min != _time.minute || (int)day != _time.day ||
+					   (int)month != _time.month || (int)year != _time.year;
+		_time.second = sec;
+		if (!changed) {
+			memset(e, 0, sizeof(PostEvent));
+			break;
+		}
 		_time.hour = hour;
 		_time.minute = min;
 		_time.second = sec;
@@ -362,13 +543,8 @@ void NamdaphaHandleMessage(PostEvent* e) {
 		nbutton->winHandle = e->dword2;
 
 		list_add(button_list, nbutton);
-
-		//NamdaphaPaint(win);
-#ifdef NAMDAPHA_VERTICAL
-		nbutton_y_loc += nbutton->h + NAMDAPHA_BUTTON_YPAD;
-#elif NAMDAPHA_HORIZONTAL
-		nbutton_x_loc += nbutton->w + NAMDAPHA_BUTTON_XPAD;
-#endif
+		/* the new window's button is focused: scroll it into view */
+		NamdaphaLayoutTasks(NamdaphaTaskIndex(nbutton));
 	skip:
 		NamdaphaPaint(win);
 		memset(e, 0, sizeof(PostEvent));
@@ -381,6 +557,8 @@ void NamdaphaHandleMessage(PostEvent* e) {
 			nb->focused = false;
 			if (nb->ownerId == e->dword) {
 				nb->focused = true;
+				if (NamdaphaIsTask(nb))
+					NamdaphaLayoutTasks(NamdaphaTaskIndex(nb));
 			}
 		}
 		NamdaphaPaint(win);
@@ -394,40 +572,16 @@ void NamdaphaHandleMessage(PostEvent* e) {
 		int ownerId = e->dword;
 		int handle = e->dword2;
 		NamdaphaButton* destroyable = NULL;
-		int index = 0;
 		for (int i = 0; i < button_list->pointer; i++) {
 			NamdaphaButton* nb = (NamdaphaButton*)list_get_at(button_list, i);
-			if (nb->ownerId == ownerId) {
+			if (NamdaphaIsTask(nb) && nb->ownerId == ownerId) {
 				destroyable = nb;
 				list_remove(button_list, i);
-				index = i;
-				/* if this index is the last of the list */
-				if (index == button_list->pointer) {
-#ifdef NAMDAPHA_VERTICAL
-					nbutton_y_loc = nb->y;
-#else
-					nbutton_x_loc = nb->x;
-#endif
-
-					break;
-				}
+				break;
 			}
 		}
 
 		if (destroyable) {
-			int pos_y = destroyable->y;
-			int pos_x = destroyable->x;
-			for (int i = index; i < button_list->pointer; i++) {
-				NamdaphaButton* nb = (NamdaphaButton*)list_get_at(button_list, i);
-				nb->y = pos_y;
-				nb->x = pos_x;
-#ifdef NAMDAPHA_VERTICAL
-				nbutton_y_loc = (nb->y + nb->h) + NAMDAPHA_BUTTON_YPAD;
-#else
-				nbutton_x_loc = (nb->x + nb->w) + NAMDAPHA_BUTTON_XPAD;
-				pos_x = nbutton_x_loc;
-#endif
-			}
 			/* the default icon lives as long as the bar; others go with
 			 * their last button */
 			if (destroyable->nmbuttoninfo && destroyable->nmbuttoninfo != defaultappico)
@@ -436,16 +590,8 @@ void NamdaphaHandleMessage(PostEvent* e) {
 			free(destroyable->title);
 			free(destroyable);
 		}
-
-#ifdef NAMDAPHA_VERTICAL
-		if (nbutton_y_loc <= (timebutton->y + timebutton->h)) {
-			nbutton_y_loc = (timebutton->y + timebutton->h) + NAMDAPHA_BUTTON_YPAD;
-		}
-#else
-		if (nbutton_x_loc <= (gobutton->x + gobutton->w)) {
-			nbutton_x_loc = (gobutton->x + gobutton->w) + NAMDAPHA_BUTTON_XPAD;
-		}
-#endif
+		/* close the gap; a scrolled bar slides back as buttons go */
+		NamdaphaLayoutTasks(-1);
 
 		NamdaphaPaint(win);
 		memset(e, 0, sizeof(PostEvent));
@@ -572,8 +718,9 @@ int main(int argc, char* arv[]) {
 	list_add(windowList, win);
 
 	int threadID = _KeGetThreadID();
-	/* Minute timer keeps the clock button advancing past boot time. --axiss */
-	_KeCreateTimer(threadID, _KE_TIMER_UNDIFINED_MAXCOUNT, _KE_TIMER_UPDATE_ORDER_MINUTE);
+	/* a second timer keeps the clock on the minute: the handler repaints
+	 * only when the shown time changes */
+	_KeCreateTimer(threadID, _KE_TIMER_UNDIFINED_MAXCOUNT, _KE_TIMER_UPDATE_ORDER_SECOND);
 	_KeStartTimer(threadID);
 	memset(&_time, 0, sizeof(NamdaphaTime));
 	uint32_t year, day, month;
@@ -620,9 +767,21 @@ int main(int argc, char* arv[]) {
 	list_add(button_list, timebutton);
 #ifdef NAMDAPHA_VERTICAL
 	nbutton_y_loc = timebutton->y + timebutton->h + NAMDAPHA_BUTTON_YPAD;
+	scrollprev = NmCreateButton(nbutton_x_loc, 0, NAMDAPHA_BUTTON_WIDTH, NAMDAPHA_SCROLL_ARROW_W, (char*)"prev");
+	scrollnext = NmCreateButton(nbutton_x_loc, 0, NAMDAPHA_BUTTON_WIDTH, NAMDAPHA_SCROLL_ARROW_W, (char*)"next");
 #elif NAMDAPHA_HORIZONTAL
 	nbutton_x_loc = gobutton->x + gobutton->w + NAMDAPHA_BUTTON_XPAD;
+	scrollprev = NmCreateButton(0, nbutton_y_loc, NAMDAPHA_SCROLL_ARROW_W, NAMDAPHA_BUTTON_HEIGHT, (char*)"prev");
+	scrollnext = NmCreateButton(0, nbutton_y_loc, NAMDAPHA_SCROLL_ARROW_W, NAMDAPHA_BUTTON_HEIGHT, (char*)"next");
 #endif
+	/* task area scroll arrows, shown only when the app buttons overflow */
+	scrollprev->drawNamdaphaButton = NamdaphaArrowPaint;
+	scrollprev->actionHandler = NamdaphaScrollPrevAction;
+	scrollnext->drawNamdaphaButton = NamdaphaArrowPaint;
+	scrollnext->actionHandler = NamdaphaScrollNextAction;
+	list_add(button_list, scrollprev);
+	list_add(button_list, scrollnext);
+	NamdaphaLayoutTasks(-1);
 
 	win->info->alpha = 0;
 	win->info->alphaValue = 0.3f;

@@ -26,7 +26,7 @@
 #include <Mm/vmmngr.h>
 #include <Mm/pmmngr.h>
 #include <Drivers/uart.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 #include <netsrv.h>
 #include <timer.h>
 #include <string.h>
@@ -47,7 +47,7 @@ static struct {
 } np;
 
 static inline void np_barrier(void) {
-	__asm__ volatile("dmb ish" ::: "memory");
+	au_smp_mb();
 }
 
 /* Kernel addresses live in the upper half. Check the range without adding
@@ -172,7 +172,7 @@ static void np_detach(void) {
 	np.nic = np.alias = NULL;
 	uint64_t t0 = AuGetCurrentMS();
 	while (np.inflight > 0 && AuGetCurrentMS() - t0 < 200)
-		__asm__ volatile("yield");
+		au_cpu_relax();
 	np.hdr = NULL;
 	np.txslots = np.rxslots = NULL;
 	np.owner = NULL;

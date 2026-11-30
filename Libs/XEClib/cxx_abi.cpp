@@ -52,7 +52,11 @@ int __CxxFrameHandler3(void) {
  * runtime decides to terminate. Halt the core. */
 void __std_terminate(void) {
 	for (;;) {
+#ifdef ARCH_X64
+		__asm__ volatile("pause");
+#else
 		__asm__ volatile("wfi");
+#endif
 	}
 }
 

@@ -37,12 +37,14 @@
 #include <Fs/Dev/devfs.h>
 #include <Mm/kmalloc.h>
 #include <Mm/vmmngr.h>
-#include <Hal/AA64/sched.h>
-#include <Hal/AA64/aa64cpu.h>
+#include <Hal/sched.h>
+#include <Hal/cpu.h>
+#include <Hal/lowlevel.h>
 #include <Sound/sound.h>
 #include <Drivers/uart.h>
 #include <pcie.h>
 #include <Bt/bt.h>
+#include <Cred/group.h>
 #include "crypto.h"
 #include "h4.h"
 #include "parse.h"
@@ -51,7 +53,13 @@
 #include "avdtp.h"
 
 extern uint64_t AA64GetPhysicalTimerCount(void);
-extern uint64_t cpuFrequency;
+
+/* microseconds from the generic timer; cpuFrequency counts 100 us units,
+ * not 1 us, so it is not used for timing here */
+static uint64_t bt_now_us(void) {
+	uint64_t cnt = au_read_counter(), frq = au_counter_freq();
+	return (cnt / frq) * 1000000ull + ((cnt % frq) * 1000000ull) / frq;
+}
 /* Set true only in AuSchedulerStart. AuBtInitialize runs before that. */
 extern bool _scheduler_initialized;
 
@@ -133,6 +141,49 @@ static int h4_on;
 #define BT_UART1_PHYS 0u
 #endif
 static volatile uint32_t* bt_uart;
+/* the H4 UART's register model: a PL011 (Pi 3, QEMU) or a 16550 with
+ * 32-bit registers, reg-shift 2 (Pi 5 "brcm,bcm7271-uart") */
+static int bt_uart_ns16550;
+static int bt_uart_tx_room;
+#define NS_RBR 0       /* word index: RX buffer / TX holding        */
+#define NS_LSR 5       /* line status                               */
+#define NS_LSR_DR 0x01
+#define NS_LSR_THRE 0x20
+#define NS_TX_CHUNK 16 /* bytes that fit once THRE says the FIFO is empty */
+
+static inline int bt_uart_rx_empty(void) {
+	if (bt_uart_ns16550)
+		return !(bt_uart[NS_LSR] & NS_LSR_DR);
+	return (bt_uart[UART_FR / 4] & UART_FR_RXFE) != 0;
+}
+
+static inline uint8_t bt_uart_rx_byte(void) {
+	if (bt_uart_ns16550)
+		return (uint8_t)(bt_uart[NS_RBR] & 0xff);
+	return (uint8_t)(bt_uart[UART_DR / 4] & 0xff);
+}
+
+static inline int bt_uart_tx_full(void) {
+	if (bt_uart_ns16550) {
+		if (bt_uart_tx_room > 0)
+			return 0;
+		if (bt_uart[NS_LSR] & NS_LSR_THRE) {
+			bt_uart_tx_room = NS_TX_CHUNK;
+			return 0;
+		}
+		return 1;
+	}
+	return (bt_uart[UART_FR / 4] & UART_FR_TXFF) != 0;
+}
+
+static inline void bt_uart_tx_byte(uint8_t b) {
+	if (bt_uart_ns16550) {
+		bt_uart_tx_room--;
+		bt_uart[NS_RBR] = b;
+		return;
+	}
+	bt_uart[UART_DR / 4] = b;
+}
 static int have_h4uart;
 /* RX parked while an H4 frame is being written. Dispatching it inline
  * would transmit a second frame through the same PL011 in the middle of
@@ -162,6 +213,7 @@ static char peer_name[64];
 static BtScanEnt scans[BT_MAX_SCAN];
 static int nscan;
 static uint8_t scan_psrm[BT_MAX_SCAN];
+static uint8_t scan_major[BT_MAX_SCAN];
 static uint16_t scan_clk[BT_MAX_SCAN];
 static int inq_done;
 static int pair_bredr;
@@ -298,6 +350,15 @@ static BtInfo job_buf;
 static volatile int job_done;
 static int job_status;
 static int bt_started;
+/* bumped on every byte or packet received; bthost backs off while it stays put */
+static volatile uint32_t rx_seen;
+/* Set by board drivers without a console: bthost pairs and reconnects a
+ * headset by itself (auto_tick). */
+static int auto_audio;
+static uint64_t auto_next_ms;
+static uint64_t auto_conn_ms;
+static int auto_tries;
+static BtInfo auto_info;
 static uint8_t snoop[8192];
 static uint32_t snoop_len;
 
@@ -311,6 +372,160 @@ static void on_acl(const uint8_t* acl, uint16_t len);
 static int l2cap_send(uint16_t cid, const uint8_t* data, uint16_t len);
 static void poll_usb(void);
 static int perform(int code, BtInfo* info);
+static void a2dp_card_drop(void);
+
+/* ---- Maibra over Bluetooth (Process/maibrad, Docs/Development/Maibra.md) ----
+ * Another Xeneva device advertises a manufacturer data entry (test company
+ * id 0xFFFF, "MB", version 1, its Maibra name); a passive LE scan keeps the
+ * ones heard recently, with a smoothed RSSI. Transfers run over one classic
+ * L2CAP channel on PSM 0x1001 (our end is CID 0x0050): maibrad connects to
+ * a device it found, or the other device connects to us. Bytes go through
+ * two rings: maibrad fills the TX ring and empties the RX ring from its own
+ * thread (BT_MBR_SEND/RECV), bthost moves them to and from the controller.
+ * No pairing and no encryption: a demo link between devices one owns. */
+#define MBR_BT_PSM 0x1001
+#define MBR_BT_CID 0x0050
+#define MBR_BT_RING 65536
+#define MBR_BT_EXPIRE_MS 10000
+#define MBR_BT_MTU 672
+#define MBR_BT_SDU_MAX 1000 /* l2cap_send packs at most this much */
+
+typedef struct {
+	uint8_t used;
+	uint8_t addr[6];
+	int16_t rssi;
+	uint64_t last_ms;
+	char name[BT_MBR_NAME];
+} MbrNb;
+
+static int mbr_on;
+static char mbr_name[BT_MBR_NAME];
+static MbrNb mbr_nb[BT_MBR_MAX_PEERS];
+static volatile uint32_t mbr_state; /* BT_MBR_ST_* */
+static volatile uint32_t mbr_dir;
+static volatile uint32_t mbr_gen;
+static uint16_t mbr_rem;
+static uint16_t mbr_tx_mtu = MBR_BT_MTU;
+static uint8_t mbr_peer[6];
+static int mbr_link; /* the ACL link is with a Maibra device */
+static int mbr_conf_id;
+static int mbr_conf_ok;
+static int mbr_peer_conf;
+static uint8_t mbr_rx[MBR_BT_RING];
+static volatile uint32_t mbr_rx_head, mbr_rx_tail;
+static uint8_t mbr_tx[MBR_BT_RING];
+static volatile uint32_t mbr_tx_head, mbr_tx_tail;
+static uint32_t mbr_rx_drops;
+
+static uint64_t bt_now_ms(void);
+static void addr_str(const uint8_t* a, char* o, int n);
+static void l2cap_bredr_close(uint16_t rem, uint16_t loc);
+static int mbr_do_enable(BtInfo* info);
+static int mbr_do_connect(BtInfo* info);
+static int mbr_do_close(void);
+static void mbr_pump(void);
+static void mbr_scan_start(void);
+static int mbr_ioctl(int code, void* arg);
+
+static int mbr_known(const uint8_t* a);
+
+/* another Xeneva device or a Raspberry Pi: a Maibra peer, never a headset
+ * for auto audio (Xeneva advertises the Audio/Video device class, so an
+ * inquiry for headsets finds it). Addresses are little-endian: the OUI is
+ * a[5] a[4] a[3]. */
+static int not_a_headset(const uint8_t* a, const char* name) {
+	static const uint8_t oui[][3] = {
+		{0xB8, 0x27, 0xEB}, {0xD8, 0x3A, 0xDD}, {0x2C, 0xCF, 0x67}, {0xDC, 0xA6, 0x32}, {0xE4, 0x5F, 0x01}};
+	unsigned i;
+	if (mbr_known(a) >= 0)
+		return 1;
+	for (i = 0; i < sizeof oui / sizeof oui[0]; i++)
+		if (a[5] == oui[i][0] && a[4] == oui[i][1] && a[3] == oui[i][2])
+			return 1;
+	if (name && !strncmp(name, "XenevaOS", 8))
+		return 1;
+	return 0;
+}
+
+static int mbr_known(const uint8_t* a) {
+	int i;
+	for (i = 0; i < BT_MBR_MAX_PEERS; i++)
+		if (mbr_nb[i].used && !memcmp(mbr_nb[i].addr, a, 6))
+			return i;
+	return -1;
+}
+
+static void mbr_rings_reset(void) {
+	mbr_rx_head = mbr_rx_tail = 0;
+	mbr_tx_head = mbr_tx_tail = 0;
+	mbr_rx_drops = 0;
+}
+
+/* an SDU from the peer: whole or not at all (bthost thread) */
+static void mbr_rx_push(const uint8_t* p, uint16_t n) {
+	uint32_t used = mbr_rx_head - mbr_rx_tail;
+	uint32_t i;
+	if (n > MBR_BT_RING - used) {
+		if (!mbr_rx_drops)
+			UARTDebugOut("[bt]: maibra rx ring full, dropping\r\n");
+		mbr_rx_drops += n;
+		return;
+	}
+	for (i = 0; i < n; i++)
+		mbr_rx[(mbr_rx_head + i) & (MBR_BT_RING - 1)] = p[i];
+	au_smp_mb();
+	mbr_rx_head += n;
+}
+
+/* an LE advertising report: keep it if it is a Maibra device */
+static void mbr_adv_seen(const uint8_t* addr, const uint8_t* ad, int len, int8_t rssi) {
+	int off = 0;
+	if (!mbr_on || !memcmp(addr, bd, 6))
+		return;
+	while (off + 1 < len) {
+		uint8_t l = ad[off];
+		const uint8_t* v;
+		int vl, i, nl;
+		if (l == 0 || off + 1 + l > len)
+			return;
+		v = ad + off + 2;
+		vl = l - 1;
+		if (ad[off + 1] == 0xFF && vl >= 5 && v[0] == 0xFF && v[1] == 0xFF && v[2] == 'M' &&
+			v[3] == 'B' && v[4] == 1) {
+			i = mbr_known(addr);
+			if (i < 0) {
+				int oldest = 0;
+				for (i = 0; i < BT_MBR_MAX_PEERS; i++) {
+					if (!mbr_nb[i].used)
+						break;
+					if (mbr_nb[i].last_ms < mbr_nb[oldest].last_ms)
+						oldest = i;
+				}
+				if (i == BT_MBR_MAX_PEERS)
+					i = oldest;
+				memset(&mbr_nb[i], 0, sizeof mbr_nb[i]);
+				mbr_nb[i].used = 1;
+				memcpy(mbr_nb[i].addr, addr, 6);
+				mbr_nb[i].rssi = rssi;
+				nl = vl - 5 < BT_MBR_NAME - 1 ? vl - 5 : BT_MBR_NAME - 1;
+				memcpy(mbr_nb[i].name, v + 5, (size_t)nl);
+				{
+					char ab[24];
+					addr_str(addr, ab, sizeof ab);
+					UARTDebugOut("[bt]: maibra device '%s' at %s, rssi %d\r\n", mbr_nb[i].name, ab, rssi);
+				}
+			} else {
+				mbr_nb[i].rssi = (int16_t)((mbr_nb[i].rssi * 3 + rssi) / 4);
+				nl = vl - 5 < BT_MBR_NAME - 1 ? vl - 5 : BT_MBR_NAME - 1;
+				memset(mbr_nb[i].name, 0, BT_MBR_NAME);
+				memcpy(mbr_nb[i].name, v + 5, (size_t)nl);
+			}
+			mbr_nb[i].last_ms = bt_now_ms();
+			return;
+		}
+		off += 1 + l;
+	}
+}
 
 /* Pure kernel threads have no exception frame to resume from: their live
  * ELR_EL1/SPSR_EL1 still hold whichever user thread the CPU last left.
@@ -321,7 +536,7 @@ static int perform(int code, BtInfo* info);
  * through a syscall do have a valid frame, so they keep the ordinary
  * cooperative yield. */
 static void bt_sleep(uint32_t ms) {
-	AA64Thread* thr = AuGetCurrentThread();
+	AuThread* thr = AuGetCurrentThread();
 	if (!_scheduler_initialized || !thr || thr == AuGetIdleThread())
 		return;
 	if (ms == 0)
@@ -329,7 +544,7 @@ static void bt_sleep(uint32_t ms) {
 	AuSleepThread(thr, ms);
 	if (!(thr->threadType & THREAD_LEVEL_USER)) {
 		while (thr->state == THREAD_STATE_SLEEP)
-			__asm__ volatile("wfi");
+			au_wait_event();
 		return;
 	}
 	AuScheduleNext();
@@ -344,15 +559,11 @@ static void bt_sleep(uint32_t ms) {
  * before the controller has answered. */
 static void spin_ms(uint32_t ms) {
 	uint64_t start;
-	uint64_t need;
 	if (ms == 0)
 		return;
 	if (!_scheduler_initialized) {
-		start = AA64GetPhysicalTimerCount();
-		/* AA64GetPhysicalTimerCount()/cpuFrequency is microseconds. */
-		need = cpuFrequency ? (uint64_t)ms * 1000ull * cpuFrequency
-							: (uint64_t)ms * 50000ull;
-		while (AA64GetPhysicalTimerCount() - start < need)
+		start = bt_now_us();
+		while (bt_now_us() - start < (uint64_t)ms * 1000ull)
 			;
 		return;
 	}
@@ -589,10 +800,9 @@ static void bt_uart_init_hw(void) {
 static void bt_uart_hold_rx(void) {
 	if (!bt_uart)
 		return;
-	while (!(bt_uart[UART_FR / 4] & UART_FR_RXFE) &&
+	while (!bt_uart_rx_empty() &&
 		   uart_rx_hold_n < (int)sizeof uart_rx_hold) {
-		uart_rx_hold[uart_rx_hold_n++] =
-			(uint8_t)(bt_uart[UART_DR / 4] & 0xff);
+		uart_rx_hold[uart_rx_hold_n++] = bt_uart_rx_byte();
 	}
 }
 
@@ -600,6 +810,20 @@ static void bt_uart_hold_rx(void) {
  * inside on_acl, and that wait has to keep reading or the completion
  * event never lands. A second cursor would reorder the bytes still
  * sitting in uart_rx_hold. */
+/* Mid-frame with an empty FIFO: RTS held the controller, the rest follows
+ * within a few byte times. Finish the frame now instead of one 16-byte
+ * FIFO per bthost wake. */
+#define BT_RX_GAP_US 300
+
+static int bt_uart_wait_rx(void) {
+	uint64_t start = bt_now_us();
+	while (bt_uart_rx_empty()) {
+		if (bt_now_us() - start > BT_RX_GAP_US)
+			return 0;
+	}
+	return 1;
+}
+
 static void bt_uart_feed(void) {
 	int outer;
 	if (!bt_uart || uart_tx_depth)
@@ -612,10 +836,11 @@ static void bt_uart_feed(void) {
 		uint16_t olen = 0;
 		if (uart_hold_rd < uart_rx_hold_n)
 			b = uart_rx_hold[uart_hold_rd++];
-		else if (!(bt_uart[UART_FR / 4] & UART_FR_RXFE))
-			b = (uint8_t)(bt_uart[UART_DR / 4] & 0xff);
+		else if (!bt_uart_rx_empty() || (h4.kind && bt_uart_wait_rx()))
+			b = bt_uart_rx_byte();
 		else
 			break;
+		rx_seen++;
 		if (!bt_h4_feed(&h4, &b, 1, &kind, h4_rx, &olen, sizeof h4_rx))
 			continue;
 		if (kind == H4_EVT) {
@@ -643,14 +868,14 @@ static void bt_uart_tx_bytes(const uint8_t* d, uint16_t n) {
 		 * turns a 700-byte media packet into most of a second. */
 		int spins = 0;
 		for (i = 0; i < n; i++) {
-			while (bt_uart[UART_FR / 4] & UART_FR_TXFF) {
+			while (bt_uart_tx_full()) {
 				bt_uart_hold_rx();
 				if (_scheduler_initialized && ++spins >= 256) {
 					spins = 0;
 					bt_sleep(1);
 				}
 			}
-			bt_uart[UART_DR / 4] = d[i];
+			bt_uart_tx_byte(d[i]);
 		}
 	}
 	uart_tx_depth--;
@@ -722,11 +947,13 @@ static void poll_usb(void) {
 		return;
 	n = usb.intr(usb.ctx, buf, sizeof buf);
 	if (n > 0) {
+		rx_seen++;
 		snoop_add(1, buf, (uint16_t)n);
 		on_event(buf, (uint16_t)n);
 	}
 	n = usb.bulk_in(usb.ctx, buf, sizeof buf);
 	if (n > 0) {
+		rx_seen++;
 		snoop_add(1, buf, (uint16_t)n);
 		on_acl(buf, (uint16_t)n);
 	}
@@ -1170,6 +1397,21 @@ static void on_l2cap_sig(const uint8_t* p, uint16_t len) {
 		}
 		return;
 	}
+	/* our configuration of an inbound Maibra channel */
+	if (p[0] == L2CAP_CONF_RSP && mbr_state == BT_MBR_ST_OPENING && mbr_dir == BT_MBR_DIR_IN &&
+		p[1] == (uint8_t)mbr_conf_id) {
+		mbr_conf_ok = !l2cap_parse_conf_rsp(p, len, (uint8_t)mbr_conf_id, MBR_BT_CID);
+		if (!mbr_conf_ok) {
+			UARTDebugOut("[bt]: maibra channel config refused\r\n");
+			l2cap_bredr_close(mbr_rem, MBR_BT_CID);
+			mbr_state = BT_MBR_ST_IDLE;
+		} else if (mbr_peer_conf) {
+			mbr_gen++;
+			mbr_state = BT_MBR_ST_OPEN;
+			UARTDebugOut("[bt]: maibra channel open (inbound, mtu %d)\r\n", mbr_tx_mtu);
+		}
+		return;
+	}
 	if (p[0] == L2CAP_CONN_RSP && p[1] == (uint8_t)l2_sig_id && !l2_sig_done) {
 		int res = l2cap_conn_rsp_result(p, len, (uint8_t)l2_sig_id, &l2_sig_dcid);
 		if (res == L2CAP_CONN_PENDING) {
@@ -1205,13 +1447,16 @@ static void on_l2cap_sig(const uint8_t* p, uint16_t len) {
 		 * and silently drops everything we send — the ULT WEAR SDP
 		 * timeout. The old code only accepted the two AVDTP SCIDs, so
 		 * the SDP channel never completed configuration. */
+		uint16_t rcid;
 		if (dst != a2dp_sig_loc && dst != a2dp_media_loc && dst != sdp_loc &&
-			dst != avrcp_loc)
+			dst != avrcp_loc && dst != MBR_BT_CID)
 			return;
 		if (!l2cap_parse_conf_req_mtu(p, len, &omtu)) {
 			l2_peer_mtu = omtu;
 			if (dst == a2dp_media_loc && omtu)
 				a2dp_media_mtu = omtu;
+			if (dst == MBR_BT_CID && omtu)
+				mbr_tx_mtu = omtu < MBR_BT_SDU_MAX ? omtu : MBR_BT_SDU_MAX;
 		}
 		/* dst is our SCID (the request is addressed to us). The Source
 		 * CID in the response is the requester's CID, which is the peer
@@ -1221,24 +1466,67 @@ static void on_l2cap_sig(const uint8_t* p, uint16_t len) {
 		 * AVDTP. The capture showed us answering with 0x40 while their
 		 * endpoint was 0x41. Echo their MTU: Success plus a different
 		 * value (672 against their 895) is not an accept. */
-		if (!l2_sig_dcid)
+		/* an inbound Maibra channel answers with the CID from its own
+		 * connection request; everything else is the channel being opened */
+		rcid = (dst == MBR_BT_CID && mbr_dir == BT_MBR_DIR_IN) ? mbr_rem : l2_sig_dcid;
+		if (!rcid)
 			return;
 		if (omtu)
-			n = l2cap_build_conf_rsp_mtu(rsp, p[1], l2_sig_dcid, omtu);
+			n = l2cap_build_conf_rsp_mtu(rsp, p[1], rcid, omtu);
 		else {
 			rsp[0] = L2CAP_CONF_RSP;
 			rsp[1] = p[1];
 			rsp[2] = 6;
 			rsp[3] = 0;
-			rsp[4] = (uint8_t)l2_sig_dcid;
-			rsp[5] = (uint8_t)(l2_sig_dcid >> 8);
+			rsp[4] = (uint8_t)rcid;
+			rsp[5] = (uint8_t)(rcid >> 8);
 			rsp[6] = rsp[7] = rsp[8] = rsp[9] = 0;
 			n = 10;
 		}
 		l2cap_send(L2CAP_CID_SIGNAL, rsp, (uint16_t)n);
+		if (dst == MBR_BT_CID && mbr_dir == BT_MBR_DIR_IN && mbr_state == BT_MBR_ST_OPENING) {
+			mbr_peer_conf = 1;
+			if (mbr_conf_ok) {
+				mbr_gen++;
+				mbr_state = BT_MBR_ST_OPEN;
+				UARTDebugOut("[bt]: maibra channel open (inbound, mtu %d)\r\n", mbr_tx_mtu);
+			}
+			return;
+		}
 		l2_peer_conf = 1;
 		UARTDebugOut("[bt]: a2dp l2cap peer config, accepted (mtu=%d rsp_cid=%d)\r\n",
 					 omtu, l2_sig_dcid);
+	} else if (p[0] == L2CAP_CONN_REQ && len >= 8 && mbr_on && mbr_link &&
+			   mbr_state == BT_MBR_ST_IDLE && (uint16_t)(p[4] | (p[5] << 8)) == MBR_BT_PSM) {
+		/* a Maibra device opening its transfer channel: accept, then
+		 * configure our direction (MTU) */
+		uint8_t req[16];
+		int rl;
+		mbr_rem = (uint16_t)(p[6] | (p[7] << 8));
+		mbr_rings_reset();
+		mbr_dir = BT_MBR_DIR_IN;
+		mbr_tx_mtu = MBR_BT_MTU;
+		mbr_conf_ok = 0;
+		mbr_peer_conf = 0;
+		memcpy(mbr_peer, peer, 6);
+		mbr_state = BT_MBR_ST_OPENING;
+		rsp[0] = L2CAP_CONN_RSP;
+		rsp[1] = p[1];
+		rsp[2] = 8;
+		rsp[3] = 0;
+		rsp[4] = (uint8_t)MBR_BT_CID;
+		rsp[5] = (uint8_t)(MBR_BT_CID >> 8);
+		rsp[6] = (uint8_t)mbr_rem;
+		rsp[7] = (uint8_t)(mbr_rem >> 8);
+		rsp[8] = rsp[9] = rsp[10] = rsp[11] = 0;
+		l2cap_send(L2CAP_CID_SIGNAL, rsp, 12);
+		l2_next_id++;
+		if (l2_next_id == 0)
+			l2_next_id = 1;
+		mbr_conf_id = l2_next_id;
+		rl = l2cap_build_conf_req(req, (uint8_t)mbr_conf_id, mbr_rem, MBR_BT_MTU);
+		l2cap_send(L2CAP_CID_SIGNAL, req, (uint16_t)rl);
+		UARTDebugOut("[bt]: maibra channel request accepted (their cid %d)\r\n", mbr_rem);
 	} else if (p[0] == L2CAP_CONN_REQ) {
 		/* We only initiate; refuse inbound channels cleanly. */
 		rsp[0] = L2CAP_CONN_RSP;
@@ -1288,6 +1576,7 @@ static void on_l2cap_sig(const uint8_t* p, uint16_t len) {
 			a2dp_pkt_frames = 0;
 			a2dp_state = 0;
 			a2dp_on = 0;
+			a2dp_card_drop();
 		}
 		if (dst == sdp_loc || src == sdp_loc) {
 			sdp_rem = 0;
@@ -1295,6 +1584,10 @@ static void on_l2cap_sig(const uint8_t* p, uint16_t len) {
 		}
 		if (dst == avrcp_loc || src == avrcp_loc)
 			avrcp_rem = 0;
+		if (dst == MBR_BT_CID && mbr_state != BT_MBR_ST_IDLE) {
+			mbr_state = BT_MBR_ST_IDLE;
+			UARTDebugOut("[bt]: maibra channel closed by the other device\r\n");
+		}
 	} else if (p[0] == 0x07 && len >= 8) {
 		/* Disconnect response to our close: just log it. The channel is
 		 * already torn down locally; the old code logged "unhandled"
@@ -1669,6 +1962,8 @@ static void on_acl(const uint8_t* acl, uint16_t len) {
 			bt_hex("avctp-rx", pdu, plen > 48 ? 48 : (int)plen);
 		} else if (sdp_loc && cid == sdp_loc) {
 			on_sdp_rsp(pdu, plen);
+		} else if (cid == MBR_BT_CID && mbr_state != BT_MBR_ST_IDLE) {
+			mbr_rx_push(pdu, plen);
 		} else {
 			UARTDebugOut("[bt]: acl inbound cid=%d len=%d (unclaimed)\r\n", cid,
 						 plen);
@@ -1727,6 +2022,7 @@ static void on_event(const uint8_t* ev, uint16_t len) {
 			memcpy(peer, ev + 5, 6);
 			peer_type = BT_ADDR_BREDR;
 			connected = 1;
+			mbr_link = mbr_on && mbr_known(peer) >= 0;
 		} else {
 			char ab[24];
 			addr_str(ev + 5, ab, sizeof ab);
@@ -1734,12 +2030,35 @@ static void on_event(const uint8_t* ev, uint16_t len) {
 						 conn_status, ab);
 			connected = 0;
 		}
+	} else if (ev[0] == 0x04 && len >= 12) {
+		/* another Maibra device connecting for a transfer */
+		if (mbr_on && !connected && ev[11] == 1 && mbr_known(ev + 2) >= 0) {
+			uint8_t acc[7];
+			char ab[24];
+			memcpy(acc, ev + 2, 6);
+			acc[6] = 0x01;
+			addr_str(ev + 2, ab, sizeof ab);
+			UARTDebugOut("[bt]: maibra: accepting the link from %s\r\n", ab);
+			hci_send_now(0x0409, acc, 7);
+		}
+		/* a bonded headset paging us after power on: take the ACL link,
+		 * auto_tick secures it and starts A2DP */
+		else if (auto_audio && !connected && ev[11] == 1 && !not_a_headset(ev + 2, NULL)) {
+			uint8_t acc[7];
+			char ab[24];
+			memcpy(acc, ev + 2, 6);
+			acc[6] = 0x01;
+			addr_str(ev + 2, ab, sizeof ab);
+			UARTDebugOut("[bt]: accepting connection from %s\r\n", ab);
+			hci_send_now(0x0409, acc, 7);
+		}
 	} else if (ev[0] == 0x05) {
 		connected = 0;
 		encrypted = 0;
 		handle = 0;
 		a2dp_state = 0;
 		a2dp_on = 0;
+		a2dp_card_drop();
 		a2dp_sig_rem = 0;
 		a2dp_media_rem = 0;
 		a2dp_media_mtu = 0;
@@ -1749,6 +2068,10 @@ static void on_event(const uint8_t* ev, uint16_t len) {
 		avrcp_rem = 0;
 		av_asm_on = 0;
 		av_asm_n = 0;
+		if (mbr_state != BT_MBR_ST_IDLE)
+			UARTDebugOut("[bt]: maibra channel gone with the link\r\n");
+		mbr_state = BT_MBR_ST_IDLE;
+		mbr_link = 0;
 		UARTDebugOut("[bt]: disconnected\r\n");
 	} else if (ev[0] == 0x06 && len >= 5) {
 		/* Authentication Complete (BREDR legacy auth after HCI_AUTH_REQ).
@@ -1822,6 +2145,11 @@ static void on_event(const uint8_t* ev, uint16_t len) {
 			elen = 240;
 		bt_ad_name(eir, elen, name, BT_NAME_LEN);
 		scan_add(ev + 3, BT_ADDR_BREDR, (int8_t)ev[16], name, ev[9], get16(ev + 14));
+		{
+			int si = scan_find(ev + 3);
+			if (si >= 0)
+				scan_major[si] = (uint8_t)(ev[12] & 0x1f);
+		}
 	} else if (ev[0] == 0x31 && len >= 8) {
 		uint8_t rep[9];
 		memcpy(rep, ev + 2, 6);
@@ -1876,6 +2204,8 @@ static void on_event(const uint8_t* ev, uint16_t len) {
 					if (off + 9 + elen < (int)len - 3) {
 						bt_ad_name(r + off + 9, elen, nm, BT_NAME_LEN);
 						rssi = (int8_t)r[off + 9 + elen];
+						if (r[off + 1] == 0)
+							mbr_adv_seen(r + off + 2, r + off + 9, elen, rssi);
 					}
 					scan_add(r + off + 2, r[off + 1], rssi, nm, 0, 0);
 				}
@@ -2036,6 +2366,8 @@ static int do_scan(BtInfo* info) {
 			}
 		}
 	}
+	if (mbr_on)
+		mbr_scan_start();
 	copy_info(info);
 	return BT_OK;
 }
@@ -2165,31 +2497,26 @@ static int do_connect(BtInfo* info) {
 	return connected ? BT_OK : BT_ERR;
 }
 
-static int do_pair_bredr(BtInfo* info) {
+static void bond_drop(const uint8_t* addr, uint8_t type) {
+	int idx = bond_find(addr, type);
+	int i;
+	char ab[24];
+	if (idx < 0)
+		return;
+	addr_str(addr, ab, sizeof ab);
+	for (i = idx; i + 1 < nbonds; i++)
+		bonds[i] = bonds[i + 1];
+	nbonds--;
+	memset(&bonds[nbonds], 0, sizeof bonds[nbonds]);
+	bond_dirty = 1;
+	UARTDebugOut("[bt]: forgot bond %s\r\n", ab);
+}
+
+/* HCI auth + encryption on the BREDR link: replies the stored link key
+ * if there is one, otherwise runs SSP Just Works. */
+static int bredr_secure(void) {
 	uint8_t p[2];
 	int spins = 0;
-	if (!connected || !handle) {
-		UARTDebugOut("[bt]: pair bredr failed: not connected (conn=%d handle=%d); run btctl connect first\r\n",
-					 connected, handle);
-		return BT_ERR;
-	}
-	/* Fresh pairing every time: drop any stale bond first. A familiar
-	 * BD_ADDR with a foreign key wedges some headsets (legacy fallback,
-	 * silent services); the new bond is stored on success. */
-	{
-		int idx = bond_find(peer, peer_type);
-		if (idx >= 0) {
-			int i;
-			char ab[24];
-			addr_str(peer, ab, sizeof ab);
-			for (i = idx; i + 1 < nbonds; i++)
-				bonds[i] = bonds[i + 1];
-			nbonds--;
-			memset(&bonds[nbonds], 0, sizeof bonds[nbonds]);
-			bond_dirty = 1;
-			UARTDebugOut("[bt]: pair: forgot stale bond %s, pairing fresh\r\n", ab);
-		}
-	}
 	UARTDebugOut("[bt]: pair bredr start handle=%d\r\n", handle);
 	pair_bredr = 1;
 	smp_on = 0;
@@ -2210,7 +2537,6 @@ static int do_pair_bredr(BtInfo* info) {
 		spin_ms(5);
 	}
 	pair_bredr = 0;
-	copy_info(info);
 	if (pair_fail) {
 		UARTDebugOut("[bt]: pair bredr failed: controller rejected pairing\r\n");
 		return BT_ERR;
@@ -2221,6 +2547,21 @@ static int do_pair_bredr(BtInfo* info) {
 	}
 	UARTDebugOut("[bt]: pair bredr ok enc=%d\r\n", encrypted);
 	return BT_OK;
+}
+
+static int do_pair_bredr(BtInfo* info) {
+	int st;
+	if (!connected || !handle) {
+		UARTDebugOut("[bt]: pair bredr failed: not connected (conn=%d handle=%d); run btctl connect first\r\n",
+					 connected, handle);
+		return BT_ERR;
+	}
+	/* Fresh pairing every time: a familiar BD_ADDR with a foreign key
+	 * wedges some headsets. The new bond is stored on success. */
+	bond_drop(peer, peer_type);
+	st = bredr_secure();
+	copy_info(info);
+	return st;
 }
 
 static int do_pair(BtInfo* info) {
@@ -2369,6 +2710,16 @@ static int bredr_a2dp_ctl(void* d, int c) {
 	return 0;
 }
 
+/* Unregister bredr0 once the stream is gone so /dev/sound falls back to
+ * the local card. */
+static void a2dp_card_drop(void) {
+	if (card2_id < 0)
+		return;
+	AuSoundUnregisterCard(&a2dp_card);
+	card2_id = -1;
+	UARTDebugOut("[bt]: a2dp stopped, bredr0 removed\r\n");
+}
+
 /* Set while a write is inside l2cap_send, which yields. Deodhai and
  * btctl both land here; a second entry would share a2dp_acc. */
 static int a2dp_writing;
@@ -2403,8 +2754,8 @@ static int a2dp_send_pkt(void) {
 	/* 128 samples per SBC frame. Sleep until the sample clock catches
 	 * the packets already queued, so a fast write cannot run ahead of
 	 * the 200 ms ACL flush timeout. */
-	if (_scheduler_initialized && cpuFrequency) {
-		uint64_t now = AA64GetPhysicalTimerCount() / cpuFrequency;
+	if (_scheduler_initialized) {
+		uint64_t now = bt_now_us();
 		uint32_t hz = (a2dp_freq >= 40000) ? (uint32_t)a2dp_freq : 48000;
 		if (!a2dp_frames || !a2dp_t0)
 			a2dp_t0 = now;
@@ -2718,6 +3069,8 @@ sdp_done_ok:
 	UARTDebugOut("[bt]: a2dp START\r\n");
 	if (avdtp_round(cmd, 3, AVDTP_START))
 		goto fail;
+	/* a re-run must not register the same card twice */
+	a2dp_card_drop();
 	memset(&a2dp_card, 0, sizeof a2dp_card);
 	memcpy(a2dp_card.name, "bredr0", 7);
 	a2dp_card.write = bredr_a2dp_write;
@@ -2905,6 +3258,127 @@ static int do_audio(BtInfo* info) {
 	return BT_OK;
 }
 
+#define AUTO_RETRY_MS 10000
+#define AUTO_SETTLE_MS 1500
+#define AUTO_MAX_TRIES 3
+#define AUTO_MAJOR_AV 0x04
+
+static uint64_t bt_now_ms(void) {
+	return bt_now_us() / 1000;
+}
+
+static int auto_bond(void) {
+	int i;
+	for (i = nbonds - 1; i >= 0; i--) {
+		if (bonds[i].type == BT_ADDR_BREDR && !not_a_headset(bonds[i].addr, NULL))
+			return i;
+	}
+	return -1;
+}
+
+/* Classic inquiry, returns the scan index of the first Audio/Video device
+ * (a headset in pairing mode), -1 if none answered. */
+static int auto_inquiry(void) {
+	uint8_t mode = 2;
+	uint8_t inq[5];
+	int i, spins = 0;
+	nscan = 0;
+	memset(scan_major, 0, sizeof scan_major);
+	hci(HCI_WRITE_INQ_MODE, &mode, 1, NULL, NULL);
+	inq[0] = 0x33;
+	inq[1] = 0x8b;
+	inq[2] = 0x9e;
+	inq[3] = 0x04;
+	inq[4] = 0;
+	inq_done = 0;
+	if (hci(HCI_INQUIRY, inq, 5, NULL, NULL))
+		return -1;
+	while (!inq_done && spins++ < 140) {
+		poll_usb();
+		spin_ms(50);
+	}
+	for (i = 0; i < nscan; i++) {
+		if (scans[i].addr_type == BT_ADDR_BREDR && scan_major[i] == AUTO_MAJOR_AV &&
+			!not_a_headset(scans[i].addr, scans[i].name))
+			return i;
+	}
+	return -1;
+}
+
+static void auto_link_up(void) {
+	int had_bond = bond_find(peer, BT_ADDR_BREDR) >= 0;
+	if (!encrypted && bredr_secure() != BT_OK) {
+		/* the headset lost or replaced our key: pair fresh next time */
+		if (had_bond)
+			bond_drop(peer, BT_ADDR_BREDR);
+	} else if (do_a2dp(NULL) == BT_OK) {
+		auto_tries = 0;
+		UARTDebugOut("[bt]: auto audio: streaming to %s\r\n", peer_name[0] ? peer_name : "headset");
+		return;
+	}
+	bond_flush();
+	if (++auto_tries >= AUTO_MAX_TRIES) {
+		uint8_t p[3];
+		auto_tries = 0;
+		put16(p, handle);
+		p[2] = 0x13;
+		hci(HCI_DISCONNECT, p, 3, NULL, NULL);
+		UARTDebugOut("[bt]: auto audio: giving up on this link\r\n");
+	}
+}
+
+/* Runs on bthost between jobs: keep a headset streaming without btctl. */
+static void auto_tick(void) {
+	uint64_t now;
+	int i;
+	if (!auto_audio)
+		return;
+	/* a Maibra link is not a headset */
+	if (mbr_link || mbr_state != BT_MBR_ST_IDLE)
+		return;
+	now = bt_now_ms();
+	if (a2dp_on) {
+		auto_next_ms = now + AUTO_RETRY_MS;
+		return;
+	}
+	if (connected) {
+		if (peer_type != BT_ADDR_BREDR || not_a_headset(peer, NULL))
+			return;
+		if (!auto_conn_ms)
+			auto_conn_ms = now;
+		if (now - auto_conn_ms < AUTO_SETTLE_MS || now < auto_next_ms)
+			return;
+		auto_link_up();
+		bond_flush();
+		auto_next_ms = bt_now_ms() + AUTO_RETRY_MS;
+		return;
+	}
+	auto_conn_ms = 0;
+	if (now < auto_next_ms)
+		return;
+	/* with Maibra on, only reconnect a bonded headset: a blind inquiry
+	 * holds this thread (and every transfer) for seconds */
+	if (mbr_on && auto_bond() < 0) {
+		auto_next_ms = now + AUTO_RETRY_MS;
+		return;
+	}
+	memset(&auto_info, 0, sizeof auto_info);
+	i = auto_bond();
+	if (i >= 0) {
+		memcpy(auto_info.peer, bonds[i].addr, 6);
+	} else {
+		i = auto_inquiry();
+		if (i >= 0) {
+			memcpy(auto_info.peer, scans[i].addr, 6);
+			memcpy(peer_name, scans[i].name, BT_NAME_LEN);
+			UARTDebugOut("[bt]: auto audio: found headset %s\r\n", scans[i].name);
+		}
+	}
+	if (i >= 0 && do_connect_bredr(&auto_info) == BT_OK)
+		auto_conn_ms = bt_now_ms() - AUTO_SETTLE_MS;
+	auto_next_ms = bt_now_ms() + (connected ? 0 : AUTO_RETRY_MS);
+}
+
 static int perform(int code, BtInfo* info) {
 	int st = BT_ERR;
 	switch (code) {
@@ -2928,6 +3402,7 @@ static int perform(int code, BtInfo* info) {
 		}
 		a2dp_state = 0;
 		a2dp_on = 0;
+		a2dp_card_drop();
 		l2cap_bredr_close(avrcp_rem, avrcp_loc);
 		l2cap_bredr_close(a2dp_media_rem, a2dp_media_loc);
 		l2cap_bredr_close(a2dp_sig_rem, a2dp_sig_loc);
@@ -2995,10 +3470,22 @@ static int perform(int code, BtInfo* info) {
 		}
 		break;
 	}
+	case BT_MBR_ENABLE:
+		st = mbr_do_enable(info);
+		break;
+	case BT_MBR_CONNECT:
+		st = mbr_do_connect(info);
+		break;
+	case BT_MBR_CLOSE:
+		st = mbr_do_close();
+		break;
 	default:
 		st = BT_ERR;
 		break;
 	}
+	/* the Maibra ops are frequent and log their own lines */
+	if (code >= BT_MBR_ENABLE && code <= BT_MBR_RECV)
+		return st;
 	/* Serial mirror: btctl stdout goes to the framebuffer console in TERM
 	 * runs, so the QEMU stdio term only sees UART output. Per-stage
 	 * detail is logged inside do_connect/pair/audio; this is the summary. */
@@ -3063,7 +3550,15 @@ static int perform(int code, BtInfo* info) {
 	return st;
 }
 
+/* 10 ms while traffic flows, 20 ms on an idle link, 100 ms with no link */
+static uint32_t bt_poll_ms(uint32_t quiet) {
+	if (job || a2dp_on || quiet < 10 || mbr_state != BT_MBR_ST_IDLE)
+		return 10;
+	return connected ? 20 : 100;
+}
+
 static void bt_thread(uint64_t arg) {
+	uint32_t quiet = 0;
 	(void)arg;
 	for (;;) {
 		if (job && !job_done) {
@@ -3074,14 +3569,19 @@ static void bt_thread(uint64_t arg) {
 			 * Do not point job_info at the caller's BtInfo or switch TTBR0
 			 * to the caller's table: do_scan yields, and the scheduler
 			 * reloads this thread's root table before copy_info runs. */
-			__asm__ volatile("dmb ish" ::: "memory");
+			au_smp_mb();
 			job_done = 1;
+			quiet = 0;
 		} else {
+			uint32_t seen = rx_seen;
 			poll_usb();
+			mbr_pump();
+			auto_tick();
+			quiet = (rx_seen != seen) ? 0 : quiet + 1;
 		}
 		/* bt_sleep waits for the tick here, which also keeps the loop
 		 * from re-linking an already-sleeping thread before it runs. */
-		bt_sleep(10);
+		bt_sleep(bt_poll_ms(quiet));
 	}
 }
 
@@ -3099,7 +3599,7 @@ static int submit(int code, BtInfo* info) {
 	job_info = &job_buf;
 	job_done = 0;
 	job_status = BT_ERR;
-	__asm__ volatile("dmb ish" ::: "memory");
+	au_smp_mb();
 	job = code;
 	/* A2DP can spend several seconds in SDP plus the AVDTP handshake.
 	 * 800 * 20 ms (16 s) expired before that finished and btctl exited
@@ -3107,7 +3607,7 @@ static int submit(int code, BtInfo* info) {
 	while (!job_done && spins++ < 3000)
 		bt_sleep(20);
 	st = job_done ? job_status : BT_ERR;
-	__asm__ volatile("dmb ish" ::: "memory");
+	au_smp_mb();
 	memcpy(info, &job_buf, sizeof job_buf);
 	if (!job_done && info->msg[0] == 0)
 		memcpy(info->msg, "timed out", 10);
@@ -3145,6 +3645,8 @@ static size_t bt_read(AuVFSNode* fs, AuVFSNode* file, uint64_t* buffer, uint32_t
 
 static int bt_ioctl(AuVFSNode* node, int code, void* arg) {
 	(void)node;
+	if (code >= BT_MBR_ENABLE && code <= BT_MBR_RECV)
+		return mbr_ioctl(code, arg);
 	return submit(code, (BtInfo*)arg);
 }
 
@@ -3161,6 +3663,10 @@ static void publish_dev(void) {
 	node->flags = FS_FLAG_DEVICE;
 	node->read = bt_read;
 	node->iocontrol = bt_ioctl;
+	/* system services (maibrad) reach the controller; root (btctl from a
+	 * root shell) always can. gid 0 matched nobody but root. */
+	node->uid = 0;
+	node->gid = AuCredGetGroupID(AURORA_GID_MISC_DAEMONS);
 	AuDevFSAddFile(dev, "/bt0", node);
 	UARTDebugOut("[bt]: /dev/bt0 ready\r\n");
 }
@@ -3231,6 +3737,297 @@ static void make_discoverable(void) {
 		if (hci(LE_SET_ADV_EN, p, 1, NULL, NULL) == 0)
 			UARTDebugOut("[bt]: LE advertising as \"%s\"\r\n", local_name);
 	}
+}
+
+/* ---- Maibra over Bluetooth: bthost side ---- */
+
+/* advertising data: flags, the device name (shortened to fit), Maibra */
+static void mbr_adv_update(void) {
+	uint8_t p[32];
+	int o = 1, nl = 0, an = 0, max_an;
+	while (nl < BT_MBR_NAME - 1 && mbr_name[nl])
+		nl++;
+	if (nl > 12)
+		nl = 12;
+	while (an < BT_LOCAL_NAME_MAX - 1 && local_name[an])
+		an++;
+	/* 31 = flags 3 + name 2 + an + Maibra 7 + nl */
+	max_an = 31 - 3 - 2 - 7 - nl;
+	memset(p, 0, sizeof p);
+	p[o++] = 2;
+	p[o++] = 0x01;
+	p[o++] = 0x1A;
+	if (an) {
+		uint8_t type = 0x09;
+		if (an > max_an) {
+			an = max_an;
+			type = 0x08;
+		}
+		p[o++] = (uint8_t)(an + 1);
+		p[o++] = type;
+		memcpy(p + o, local_name, (size_t)an);
+		o += an;
+	}
+	p[o++] = (uint8_t)(6 + nl);
+	p[o++] = 0xFF;
+	p[o++] = 0xFF;
+	p[o++] = 0xFF;
+	p[o++] = 'M';
+	p[o++] = 'B';
+	p[o++] = 1;
+	memcpy(p + o, mbr_name, (size_t)nl);
+	o += nl;
+	p[0] = (uint8_t)(o - 1);
+	if (hci(LE_SET_ADV_DATA, p, 32, NULL, NULL))
+		UARTDebugOut("[bt]: WARN maibra advertising data rejected\r\n");
+	p[0] = 1;
+	hci(LE_SET_ADV_EN, p, 1, NULL, NULL);
+}
+
+/* passive LE scan, duplicates reported (the RSSI keeps moving). 11.25 ms
+ * every 160 ms: the radio also has to page scan (or this device cannot be
+ * connected to) and share time with Wi-Fi on the same chip */
+static void mbr_scan_start(void) {
+	uint8_t par[7];
+	uint8_t en[2];
+	par[0] = 0x00;
+	put16(par + 1, 0x0100);
+	put16(par + 3, 0x0012);
+	par[5] = 0;
+	par[6] = 0;
+	en[0] = 0;
+	en[1] = 0;
+	hci(LE_SET_SCAN_EN, en, 2, NULL, NULL);
+	if (hci(LE_SET_SCAN_PAR, par, 7, NULL, NULL)) {
+		UARTDebugOut("[bt]: WARN maibra scan parameters rejected\r\n");
+		return;
+	}
+	en[0] = 1;
+	if (hci(LE_SET_SCAN_EN, en, 2, NULL, NULL))
+		UARTDebugOut("[bt]: WARN maibra scan rejected\r\n");
+}
+
+static void mbr_scan_stop(void) {
+	uint8_t en[2] = {0, 0};
+	hci(LE_SET_SCAN_EN, en, 2, NULL, NULL);
+}
+
+static int mbr_do_enable(BtInfo* info) {
+	memset(mbr_name, 0, sizeof mbr_name);
+	memcpy(mbr_name, info->peer_name, BT_MBR_NAME - 1);
+	mbr_on = 1;
+	mbr_adv_update();
+	mbr_scan_start();
+	UARTDebugOut("[bt]: maibra on: advertising as '%s', scanning\r\n", mbr_name);
+	return BT_OK;
+}
+
+static void mbr_drop_link(void) {
+	uint8_t p[3];
+	if (!connected || !mbr_link || a2dp_on)
+		return;
+	put16(p, handle);
+	p[2] = 0x13;
+	hci(HCI_DISCONNECT, p, 3, NULL, NULL);
+}
+
+static int mbr_do_connect(BtInfo* info) {
+	uint16_t rem = 0;
+	char ab[24];
+	addr_str(info->peer, ab, sizeof ab);
+	if (!mbr_on) {
+		memcpy(info->msg, "maibra off", 11);
+		return BT_ERR;
+	}
+	if (mbr_state != BT_MBR_ST_IDLE) {
+		memcpy(info->msg, "channel busy", 13);
+		return BT_ERR;
+	}
+	if (connected && memcmp(peer, info->peer, 6)) {
+		UARTDebugOut("[bt]: maibra connect %s: the link is in use\r\n", ab);
+		memcpy(info->msg, "link busy", 10);
+		return BT_ERR;
+	}
+	if (!connected) {
+		int ok;
+		/* the page gets the radio to itself */
+		mbr_scan_stop();
+		ok = do_connect_bredr(info) == BT_OK;
+		mbr_scan_start();
+		if (!ok) {
+			memcpy(info->msg, "page failed", 12);
+			return BT_ERR;
+		}
+	}
+	mbr_link = 1;
+	mbr_rings_reset();
+	mbr_rem = 0;
+	mbr_tx_mtu = MBR_BT_MTU;
+	mbr_dir = BT_MBR_DIR_OUT;
+	memcpy(mbr_peer, info->peer, 6);
+	mbr_state = BT_MBR_ST_OPENING;
+	if (l2cap_bredr_open(MBR_BT_PSM, MBR_BT_CID, &rem)) {
+		UARTDebugOut("[bt]: maibra connect %s: channel refused\r\n", ab);
+		mbr_state = BT_MBR_ST_IDLE;
+		mbr_drop_link();
+		memcpy(info->msg, "channel refused", 16);
+		return BT_ERR;
+	}
+	mbr_rem = rem;
+	mbr_gen++;
+	mbr_state = BT_MBR_ST_OPEN;
+	UARTDebugOut("[bt]: maibra channel to %s open (mtu %d)\r\n", ab, mbr_tx_mtu);
+	return BT_OK;
+}
+
+/* move queued bytes to the controller, a few SDUs per bthost round */
+static void mbr_pump(void) {
+	int budget = 16;
+	uint8_t chunk[MBR_BT_SDU_MAX];
+	if (mbr_state != BT_MBR_ST_OPEN || !connected)
+		return;
+	while (budget-- > 0) {
+		uint32_t avail = mbr_tx_head - mbr_tx_tail;
+		uint32_t n, i;
+		if (!avail)
+			return;
+		n = avail > mbr_tx_mtu ? mbr_tx_mtu : avail;
+		for (i = 0; i < n; i++)
+			chunk[i] = mbr_tx[(mbr_tx_tail + i) & (MBR_BT_RING - 1)];
+		if (l2cap_send(mbr_rem, chunk, (uint16_t)n)) {
+			UARTDebugOut("[bt]: maibra send stalled (no ACL credits)\r\n");
+			return;
+		}
+		au_smp_mb();
+		mbr_tx_tail += n;
+	}
+}
+
+static int mbr_do_close(void) {
+	int spins = 0;
+	int was_out = mbr_dir == BT_MBR_DIR_OUT;
+	/* what is still queued goes out first */
+	while (mbr_state == BT_MBR_ST_OPEN && mbr_tx_head != mbr_tx_tail && spins++ < 400) {
+		mbr_pump();
+		poll_usb();
+		spin_ms(5);
+	}
+	if (mbr_state != BT_MBR_ST_IDLE) {
+		l2cap_bredr_close(mbr_rem, MBR_BT_CID);
+		mbr_state = BT_MBR_ST_IDLE;
+		UARTDebugOut("[bt]: maibra channel closed\r\n");
+	}
+	/* the side that connected also hangs up the link */
+	if (was_out)
+		mbr_drop_link();
+	return BT_OK;
+}
+
+/* /dev/bt0 Maibra ioctls, on the caller's thread (arg is its pointer) */
+static int mbr_ioctl(int code, void* arg) {
+	switch (code) {
+	case BT_MBR_ENABLE:
+	case BT_MBR_CONNECT:
+	case BT_MBR_CLOSE: {
+		BtMbrCtl* u = (BtMbrCtl*)arg;
+		static BtInfo info;
+		int st;
+		/* /dev/bt0 appears inside identity(), before bthost runs: HCI
+		 * from this thread would race the bring-up */
+		if (!bt_started) {
+			if (u)
+				memcpy(u->msg, "starting", 9);
+			return -1;
+		}
+		memset(&info, 0, sizeof info);
+		if (u) {
+			memcpy(info.peer, u->addr, 6);
+			memcpy(info.peer_name, u->name, BT_MBR_NAME);
+			info.peer_name[BT_MBR_NAME - 1] = 0;
+		}
+		st = submit(code, &info);
+		if (u) {
+			u->status = st;
+			memcpy(u->msg, info.msg, sizeof u->msg);
+			u->msg[sizeof u->msg - 1] = 0;
+		}
+		return st == BT_OK ? 0 : -1;
+	}
+	case BT_MBR_PEERS: {
+		BtMbrPeers* u = (BtMbrPeers*)arg;
+		uint64_t now = bt_now_ms();
+		int i;
+		if (!u)
+			return -1;
+		memset(u, 0, sizeof *u);
+		for (i = 0; i < BT_MBR_MAX_PEERS; i++) {
+			BtMbrPeer* o;
+			if (!mbr_nb[i].used || now - mbr_nb[i].last_ms > MBR_BT_EXPIRE_MS)
+				continue;
+			o = &u->peers[u->count++];
+			memcpy(o->addr, mbr_nb[i].addr, 6);
+			o->rssi = (int8_t)mbr_nb[i].rssi;
+			o->age_ms = (uint32_t)(now - mbr_nb[i].last_ms);
+			memcpy(o->name, mbr_nb[i].name, BT_MBR_NAME);
+		}
+		return 0;
+	}
+	case BT_MBR_STATUS: {
+		BtMbrStatus* u = (BtMbrStatus*)arg;
+		if (!u)
+			return -1;
+		u->state = mbr_state;
+		u->dir = mbr_dir;
+		u->gen = mbr_gen;
+		memcpy(u->peer, mbr_peer, 6);
+		u->mtu = mbr_tx_mtu;
+		return 0;
+	}
+	case BT_MBR_SEND: {
+		BtMbrIo* u = (BtMbrIo*)arg;
+		uint32_t space, n, i;
+		const uint8_t* src;
+		if (!u)
+			return -1;
+		u->done = 0;
+		u->closed = (u->gen != mbr_gen || mbr_state != BT_MBR_ST_OPEN);
+		if (u->closed)
+			return 0;
+		space = MBR_BT_RING - (mbr_tx_head - mbr_tx_tail);
+		n = u->len < space ? u->len : space;
+		src = (const uint8_t*)u->buf;
+		for (i = 0; i < n; i++)
+			mbr_tx[(mbr_tx_head + i) & (MBR_BT_RING - 1)] = src[i];
+		au_smp_mb();
+		mbr_tx_head += n;
+		u->done = n;
+		return 0;
+	}
+	case BT_MBR_RECV: {
+		BtMbrIo* u = (BtMbrIo*)arg;
+		uint32_t avail, n, i;
+		uint8_t* dst;
+		if (!u)
+			return -1;
+		u->done = 0;
+		if (u->gen != mbr_gen) {
+			u->closed = 1;
+			return 0;
+		}
+		avail = mbr_rx_head - mbr_rx_tail;
+		n = u->len < avail ? u->len : avail;
+		dst = (uint8_t*)u->buf;
+		for (i = 0; i < n; i++)
+			dst[i] = mbr_rx[(mbr_rx_tail + i) & (MBR_BT_RING - 1)];
+		au_smp_mb();
+		mbr_rx_tail += n;
+		u->done = n;
+		/* closed only once everything that came is read */
+		u->closed = !n && mbr_state == BT_MBR_ST_IDLE;
+		return 0;
+	}
+	}
+	return -1;
 }
 
 static void identity(void) {
@@ -3375,7 +4172,7 @@ static void snoop_open(void) {
 }
 
 void AuBtUsbReady(const AuBtUsbOps* ops) {
-	AA64Thread* thr;
+	AuThread* thr;
 	if (!ops)
 		return;
 	usb = *ops;
@@ -3406,19 +4203,27 @@ void AuBtSetLocalName(const char* name) {
 	local_name[i] = 0;
 }
 
+void AuBtSetAutoAudio(int on) {
+	auto_audio = on ? 1 : 0;
+	auto_next_ms = 0;
+	auto_tries = 0;
+}
+
 /* Board drivers (Drivers/Bt/RPI) program a PL011, load the controller
  * firmware and pass the UART here. Same polled H4 path as the QEMU
  * UART1 bridge; the driver turns on RTS/CTS so the 16-byte RX FIFO
  * holds off the controller between polls. */
-int AuBtH4UartReady(volatile uint32_t* pl011) {
-	AA64Thread* thr;
-	if (!pl011)
+static int bt_h4_attach(volatile uint32_t* regs, int ns16550) {
+	AuThread* thr;
+	if (!regs)
 		return -1;
 	if (have_usb || have_h4uart) {
 		UARTDebugOut("[bt]: H4 UART refused, a transport is already attached\r\n");
 		return -1;
 	}
-	bt_uart = pl011;
+	bt_uart_ns16550 = ns16550;
+	bt_uart_tx_room = 0;
+	bt_uart = regs;
 	uart_rx_hold_n = 0;
 	uart_hold_rd = 0;
 	uart_tx_depth = 0;
@@ -3435,6 +4240,17 @@ int AuBtH4UartReady(volatile uint32_t* pl011) {
 	return 0;
 }
 
+int AuBtH4UartReady(volatile uint32_t* pl011) {
+	return bt_h4_attach(pl011, 0);
+}
+
+/* Pi 5: the Bluetooth UART is a 16550 (brcm,bcm7271-uart, 32-bit
+ * registers 4 bytes apart), programmed and flow-controlled by the driver
+ * (auto RTS/CTS) */
+int AuBtH4UartReadyNs16550(volatile uint32_t* regs) {
+	return bt_h4_attach(regs, 1);
+}
+
 void AuBtInitialize(void) {
 	bt_h4_reset(&h4);
 #ifdef __TARGET_BOARD_QEMU_VIRT__
@@ -3447,7 +4263,7 @@ void AuBtInitialize(void) {
 			bt_h4_reset(&h4);
 			have_h4uart = 1;
 			if (!hci(HCI_RESET, NULL, 0, NULL, NULL)) {
-				AA64Thread* thr;
+				AuThread* thr;
 				UARTDebugOut("[bt]: H4 UART1 bridge detected, using host adapter\r\n");
 				identity();
 				thr = AuCreateKthread(bt_thread, AuGetRootPageTable(), "bthost");

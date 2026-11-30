@@ -1,6 +1,7 @@
 .extern __bss_start
 .extern __bss_size
 .extern __image_size
+.extern __text_offset
 
 .section .text.boot, "ax"
 .global _start
@@ -10,12 +11,13 @@
  * the file. image_size tells the loader (Pi firmware / QEMU) how much memory
  * LittleBoot really occupies, so the DTB and initramfs are not placed inside
  * .bss -- which start.s zeroes below. text_offset pins the load address to
- * 0x80000, the address linker.ld links LittleBoot at.
+ * the address linker.ld links LittleBoot at (LB_LOAD_ADDR, from the
+ * Makefile), 0x80000 on both the Pi 3 and the Pi 5.
  */
 _start:
    b _real_start                 // code0: branch over the header
    .word 0                       // code1
-   .quad 0x80000                 // text_offset
+   .quad __text_offset           // text_offset (load address within its 2 MiB block)
    .quad __image_size            // image_size (file + .bss), little endian
    .quad 0x2                     // flags: LE, 4K pages, 2MB-aligned base near DRAM start
    .quad 0                       // res2

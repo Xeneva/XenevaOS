@@ -39,8 +39,8 @@
 #include <aucon.h>
 #include <Fs/vfs.h>
 #include <pe.h>
-#include <Hal/AA64/sched.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/sched.h>
+#include <Hal/lowlevel.h>
 #include <ftmngr.h>
 #include <Mm/mmfile.h>
 #include <_null.h>
@@ -79,7 +79,7 @@ void testFunc(uint64_t x0, uint64_t x1) {
 */
 void AuProcessEntUser(uint64_t rcx) {
 	mask_irqs();
-	AA64Thread* t = AuGetCurrentThread();
+	AuThread* t = AuGetCurrentThread();
 	t->start_time_us = AuGetCurrentUS();
 	AuUserEntry* uentry = t->uentry;
 	uentry->rsp -= 32;
@@ -168,12 +168,18 @@ void AuProcessEntUser(uint64_t rcx) {
 void AuProcessEntSubThread(uint64_t rcx) {
 	(void)rcx;
 	mask_irqs();
-	AA64Thread* t = AuGetCurrentThread();
+	AuThread* t = AuGetCurrentThread();
 	t->start_time_us = AuGetCurrentUS();
 	AuUserEntry* uentry = t->uentry;
 	/* leaving the kernel for EL0 */
 	AuBKLReleaseAll();
+#ifdef ARCH_X64
+	/* MS x64 ABI: a thread function starts as if called, rsp % 16 == 8,
+	 * with 32 bytes of home space above the (absent) return address */
+	aa64_enter_user((uentry->rsp & ~0xFULL) - 40, uentry->entrypoint, uentry->argvaddr);
+#else
 	aa64_enter_user(uentry->rsp, uentry->entrypoint, uentry->argvaddr);
+#endif
 }
 
 /**
@@ -270,9 +276,102 @@ void AuLoaderMapExecFromCache(AuProcess* proc,
 
 extern bool setStk();
 
+/*
+ * Exec loading is serialised. Every load stages the image in the single
+ * _ldr_scratchBuffer and keeps its NT and section headers there while it
+ * maps the sections, and it yields the CPU (and the BKL) while it reads
+ * and maps. A second load running in one of those gaps used to overwrite
+ * the first one's headers, so the first process was mapped from the other
+ * image's section table and was left with unmapped pages of its own.
+ * A yield releases the BKL, so the lock is a sleeping one: waiters yield
+ * until the owner is done. It is recursive because a dynamically linked
+ * program loads /xeldr.exe from inside its own load.
+ */
+#define LOADER_FREE ((AuThread*)0)
+#define cpu_relax_loader() __asm__ volatile("" ::: "memory")
+#define LOADER_NO_THREAD ((AuThread*)1)
+static AuThread* s_ldr_owner = LOADER_FREE;
+static uint64_t s_ldr_owner_id;
+static int s_ldr_depth;
+
+/**
+ * @brief AuLoaderOwnerAlive -- whether the thread holding the loader
+ * lock is still known to the scheduler
+ * @param id -- thread id of the owner
+ * @return true when the thread is on the ready, sleep or block list
+ */
+static bool AuLoaderOwnerAlive(uint64_t id) {
+	return AuThreadFindByID(id) || AuThreadFindByIDSleepList(id) || AuThreadFindByIDBlockList(id);
+}
+
+/**
+ * @brief AuLoaderLock -- take the exec loader lock, yielding while
+ * another thread holds it
+ */
+static void AuLoaderLock(void) {
+	AuThread* me = AuGetCurrentThread();
+	if (!me)
+		me = LOADER_NO_THREAD;
+	if (__atomic_load_n(&s_ldr_owner, __ATOMIC_ACQUIRE) == me) {
+		s_ldr_depth++;
+		return;
+	}
+	int misses = 0;
+	for (;;) {
+		AuThread* expected = LOADER_FREE;
+		if (__atomic_compare_exchange_n(&s_ldr_owner, &expected, me, false, __ATOMIC_ACQUIRE,
+										__ATOMIC_RELAXED))
+			break;
+		/* an owner killed inside its load never comes back to unlock */
+		uint64_t id = __atomic_load_n(&s_ldr_owner_id, __ATOMIC_RELAXED);
+		if (id && !AuLoaderOwnerAlive(id)) {
+			if (++misses >= 3) {
+				UARTDebugOut("[loader]: owner thread %d is gone, taking the loader lock \r\n", id);
+				__atomic_compare_exchange_n(&s_ldr_owner, &expected, LOADER_FREE, false,
+											__ATOMIC_RELEASE, __ATOMIC_RELAXED);
+				misses = 0;
+				continue;
+			}
+		} else {
+			misses = 0;
+		}
+		if (AuSchedYieldMs(1) < 0)
+			cpu_relax_loader();
+	}
+	__atomic_store_n(&s_ldr_owner_id, (me == LOADER_NO_THREAD) ? 0 : me->thread_id, __ATOMIC_RELAXED);
+	s_ldr_depth = 1;
+}
+
+/**
+ * @brief AuLoaderUnlock -- drop one level of the exec loader lock
+ */
+static void AuLoaderUnlock(void) {
+	if (--s_ldr_depth > 0)
+		return;
+	__atomic_store_n(&s_ldr_owner_id, 0, __ATOMIC_RELAXED);
+	__atomic_store_n(&s_ldr_owner, LOADER_FREE, __ATOMIC_RELEASE);
+}
+
+/**
+ * @brief AuLoaderThreadGone -- release the exec loader lock if a thread
+ * that is being freed still holds it
+ * @param thr -- the thread being freed
+ */
+void AuLoaderThreadGone(AuThread* thr) {
+	if (thr && __atomic_load_n(&s_ldr_owner, __ATOMIC_ACQUIRE) == thr) {
+		UARTDebugOut("[loader]: thread %d freed while loading, releasing the loader lock \r\n",
+					 thr->thread_id);
+		s_ldr_depth = 0;
+		__atomic_store_n(&s_ldr_owner_id, 0, __ATOMIC_RELAXED);
+		__atomic_store_n(&s_ldr_owner, LOADER_FREE, __ATOMIC_RELEASE);
+	}
+}
+
+static int AuLoadExecToProcessLocked(AuProcess* proc, char* filename, int argc, char** argv);
+
 /**
  * @brief AuLoadExecToProcess -- loads an executable to the
- * process
+ * process, one load at a time
  * @param proc -- pointer to process data structure
  * @param filename -- executable file name
  * @param argc -- number of arguments
@@ -280,6 +379,22 @@ extern bool setStk();
  * @return 0 on success -1 on failure
  */
 int AuLoadExecToProcess(AuProcess* proc, char* filename, int argc, char** argv) {
+	AuLoaderLock();
+	int rc = AuLoadExecToProcessLocked(proc, filename, argc, argv);
+	AuLoaderUnlock();
+	return rc;
+}
+
+/**
+ * @brief AuLoadExecToProcessLocked -- loads an executable to the
+ * process, called with the loader lock held
+ * @param proc -- pointer to process data structure
+ * @param filename -- executable file name
+ * @param argc -- number of arguments
+ * @param argv -- array of argument in strings
+ * @return 0 on success -1 on failure
+ */
+static int AuLoadExecToProcessLocked(AuProcess* proc, char* filename, int argc, char** argv) {
 	/* verify the filename, it can only be '.exe' file no '.dll' or other */
 #ifdef __KERNEL_PROFILER_ON__
 	PROFILE_START("AuLoadExecToProcess");
@@ -470,7 +585,19 @@ int AuLoadExecToProcess(AuProcess* proc, char* filename, int argc, char** argv) 
 		}
 	}
 	if (is_elf) {
-		int elf_rc = AuLoadElfImage(proc, fb, scratch_bytes, argc, argv);
+		/* Linux programs expect argv[0] to name the program itself (the PE
+		 * path below does the same for its loader). AuLoadElfImage copies
+		 * the strings and frees only the array it is given */
+		char** eargv = (char**)kmalloc((size_t)(argc + 1) * sizeof(char*));
+		int elf_rc = -1;
+		if (eargv) {
+			eargv[0] = filename;
+			for (int i = 0; i < argc; i++)
+				eargv[1 + i] = argv[i];
+			if (argc > 0 && argv)
+				kfree(argv);
+			elf_rc = AuLoadElfImage(proc, fb, scratch_bytes, argc + 1, eargv);
+		}
 #ifdef __KERNEL_PROFILER_ON__
 		PROFILE_END("AuLoadExecToProcess");
 #endif
@@ -560,7 +687,7 @@ int AuLoadExecToProcess(AuProcess* proc, char* filename, int argc, char** argv) 
 
 	AuLoaderMapExecFromCache(proc, fb, nt, secthdr, _image_base_);
 
-	AA64Thread* thr = AuCreateKthread(AuProcessEntUser, cr3, proc->name);
+	AuThread* thr = AuCreateKthread(AuProcessEntUser, cr3, proc->name);
 	thr->threadType = THREAD_LEVEL_USER;
 	AuUserEntry* uentry = (AuUserEntry*)kmalloc(sizeof(AuUserEntry));
 	memset(uentry, 0, sizeof(AuUserEntry));

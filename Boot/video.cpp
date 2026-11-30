@@ -136,6 +136,9 @@ EFI_STATUS XEInitialiseGraphics(EFI_GRAPHICS_OUTPUT_PROTOCOL* GraphicsOutput) {
 void XEPutPixel(size_t x, size_t y, uint32_t col) {
 
 	uint32_t* framebuffer = fbinfo.phyaddr;
+	/* nothing to draw on before XEInitialiseGraphics */
+	if (!framebuffer)
+		return;
 
 	uint32_t* pixelloc = raw_offset<uint32_t*>(framebuffer, (fbinfo.pixelsPerLine * y + x) * (bpp / 8));
 	size_t pixel = ((RED(col) << low_set_bit(fbinfo.redmask)) & fbinfo.redmask) | 
@@ -185,7 +188,23 @@ void XEGraphicsPutC(char str) {
  * XEGraphicsPuts -- put string on the screen
  * @param str -- string to put
  */
+/* the loader's text also goes to COM1, for headless runs */
+static void XESerialPutc(char c) {
+	for (int i = 0; i < 100000; i++) {
+		uint8_t lsr;
+		__asm__ volatile("inb %1, %0" : "=a"(lsr) : "Nd"((uint16_t)0x3FD));
+		if (lsr & 0x20)
+			break;
+	}
+	__asm__ volatile("outb %0, %1" ::"a"((uint8_t)c), "Nd"((uint16_t)0x3F8));
+}
+
 void XEGraphicsPuts(const char* str){
+	for (const char* s = str; *s; s++) {
+		if (*s == '\n')
+			XESerialPutc('\r');
+		XESerialPutc(*s);
+	}
 
 	while (*str){
 		if (*str == '\n') {

@@ -41,8 +41,14 @@ extern void usb_hid_attach(usb_device_t* dev, usb_interface_desc_t* intf,
 						   usb_endpoint_desc_t* ep, uint16_t report_len);
 
 /*
- * usb_hid_start -- arm the kernel timer that starts the polling thread
- * once the scheduler runs
+ * usb_hid_detach -- the device left: release its keys and buttons and stop
+ * polling it
+ */
+extern void usb_hid_detach(usb_device_t* dev);
+
+/*
+ * usb_hid_start -- arm the kernel timer that starts the USB poll thread
+ * (HID, MIDI and hub ports) once the scheduler runs
  */
 extern void usb_hid_start();
 

@@ -25,7 +25,7 @@
 * au_request_page -- request contiguous 4k virtual pages
 * @param pages -- number of pages needs to be mapped
 */
-void* xe_request_page(int pages);
+void* xe_request_page(intptr_t bytes);
 /*
 * au_free_page -- frees up pages, note that pages
 * are needed to be 4k and contiguous
@@ -57,7 +57,11 @@ static MLOCK_T malloc_global_mutex = 0;
 static inline int xe_malloc_lock(MLOCK_T* lock) {
 	while (__atomic_exchange_n(lock, 1, __ATOMIC_ACQUIRE)) {
 		while (__atomic_load_n(lock, __ATOMIC_RELAXED))
+#ifdef ARCH_X64
+			__asm__ __volatile__("pause");
+#else
 			__asm__ __volatile__("yield");
+#endif
 	}
 	return 0;
 }
@@ -6202,17 +6206,28 @@ int mspace_mallopt(int param_number, int value) {
 * au_request_page -- request contiguous 4k virtual pages
 * @param pages -- number of pages needs to be mapped
 */
-void* xe_request_page(int pages) {
-    /*size_t size = static_cast<size_t>(pages) * 4096;
-    _KePrint("XE_Request_page sz : %d - size : %d \r\n", pages, size);*/
+/* end of the last region MORECORE handed out: dlmalloc asks MORECORE(0)
+ * for it right after growing. Called with dlmalloc's lock held */
+static char* xe_brk;
 
-    // don't worry, _KeGetProcessHeapMem will convert req_sz to
-    // number of pages, dlmalloc uses morecore to allocate pages
-    // that's why it passes bytes not pages
-
-    size_t req_sz = (pages + 4095);
-    uint64_t* p = (uint64_t*)_KeGetProcessHeapMem(req_sz);
-    return p;
+/*
+ * xe_request_page -- dlmalloc's MORECORE: bytes > 0 grows the heap, 0
+ * returns the current end, < 0 would shrink it. Shrinking is refused
+ * (MFAIL): the kernel's heap call takes an unsigned size, and a negative
+ * one used to reach it as a request for all of memory. dlmalloc treats the
+ * refusal as "nothing released" and keeps the space for reuse.
+ */
+void* xe_request_page(intptr_t bytes) {
+    if (bytes < 0)
+        return (void*)~(uintptr_t)0;
+    if (bytes == 0)
+        return xe_brk ? xe_brk : (void*)~(uintptr_t)0;
+    size_t req_sz = ((size_t)bytes + 4095) & ~(size_t)4095;
+    uint64_t p = _KeGetProcessHeapMem(req_sz);
+    if (p == 0 || p == (uint64_t)-1)
+        return (void*)~(uintptr_t)0;
+    xe_brk = (char*)p + req_sz;
+    return (void*)p;
 }
 
 /*

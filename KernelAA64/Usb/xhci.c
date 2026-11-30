@@ -36,10 +36,10 @@ extern bool AuIsPCIeInitialized(void);
 #include <_null.h>
 #include <Mm/pmmngr.h>
 #include <Mm/vmmngr.h>
-#include <Hal/AA64/aa64lowlevel.h>
-#include <Hal/AA64/aa64cpu.h>
-#include <Hal/AA64/gic.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/lowlevel.h>
+#include <Hal/cpu.h>
+#include <Hal/irqctl.h>
+#include <Hal/sched.h>
 #include <Drivers/uart.h>
 #include <Fs/Dev/devinput.h>
 #include <Fs/Dev/devfs.h>
@@ -47,6 +47,8 @@ extern bool AuIsPCIeInitialized(void);
 #include <Cred/group.h>
 #include <Fs/vdisk.h>
 #include <Mm/kmalloc.h>
+#include <Drivers/usb_video_host.h>
+#include <bordoisila_io.h>
 
 #define RING_N 256
 #define TRB_LINK 6
@@ -438,11 +440,11 @@ static void spin_ms(uint32_t ms) {
 }
 
 static inline uint32_t rd(uint32_t off) {
-	return mmio[off / 4];
+	return bordoisila_rd32(mmio, off);
 }
 static inline void wr(uint32_t off, uint32_t v) {
-	mmio[off / 4] = v;
-	dsb_ish();
+	bordoisila_wr32(mmio, off, v);
+	bordoisila_dsb_ish();
 }
 
 static void inv(void* p, size_t n) {
@@ -636,10 +638,15 @@ static int take_match(int want_cmd, uint64_t trb_phys, uint8_t slot, uint8_t dci
 	return 0;
 }
 
+/* USB video streams take their own events (see vstream_event) */
+static int vstream_event(const Trb* ev);
+
 static void drain(void) {
 	Trb ev;
 	while (event_pop(&ev)) {
 		uint32_t type = (ev.w3 >> 10) & 0x3f;
+		if (type == TRB_EVENT_XFER && vstream_event(&ev))
+			continue;
 		if (type == TRB_EVENT_XFER || type == TRB_EVENT_CMD)
 			stash(ev);
 	}
@@ -3775,8 +3782,492 @@ typedef struct {
 	int (*probe)(UsbDev* d, const uint8_t* desc, int len, uint8_t cfgval);
 } UsbClassDriver;
 
+/* ------------------------------ USB video ------------------------------ */
+
+/* Cameras are enumerated and configured here, and driven by the UVC class
+ * driver loaded as uvc.dll (Drivers/USB/usb-uvc) through AuUsbVideoGetHost:
+ * this file keeps the configuration descriptor and runs the isochronous or
+ * bulk stream; the class driver negotiates the format and cuts frames out
+ * of the transfers.
+ *
+ * A stream is one ring with one TRB per transfer (TD), TD i at TRB i and
+ * the link TRB after the last. Every TD stays queued: a reaped TD is
+ * written again for the controller's next pass, and the cycle bit stops
+ * the controller at a TD that was not reaped yet. Stream events are taken
+ * off the event ring by drain() itself (vstream_event), so a camera
+ * completing 8000 transfers a second never fills the pend[] stash the
+ * other drivers' waits match against. No thread: the reader of
+ * /dev/videoN reaps from its own read(). */
+
+#define VIDEO_CLASS 0x0e
+#define VIDEO_SC_CONTROL 0x01
+#define XHCI_MAX_VIDEO 2
+#define VSTREAM_TDS 128
+#define VSTREAM_BUDGET (512u * 1024u) /* data buffer bytes per stream */
+#define VSTREAM_MAX_TD (64u * 1024u)
+#define TRB_CC_SUCCESS 1
+#define TRB_CC_SHORT 13
+#define TRB_CC_MISSED_SERVICE 23
+
+typedef struct {
+	UsbDev* dev;
+	uint8_t* cfg;
+	uint64_t cfg_phys;
+	uint16_t cfg_len;
+} VideoDev;
+
+typedef struct {
+	int used;
+	int sink; /* closed: late events of its endpoint are dropped */
+	UsbDev* dev;
+	uint32_t dci;
+	uint8_t iface;
+	uint8_t bulk;
+	uint32_t td_len;
+	uint32_t ntd;
+	uint32_t tbc;
+	uint32_t tlbpc;
+	Trb* trbs;
+	uint64_t ring_phys;
+	uint64_t blocks[VSTREAM_TDS];
+	uint32_t nblocks;
+	uint32_t block_pages;
+	uint8_t* va[VSTREAM_TDS];
+	uint64_t phys[VSTREAM_TDS];
+	uint32_t len[VSTREAM_TDS];
+	uint8_t cc[VSTREAM_TDS];
+	uint8_t done[VSTREAM_TDS];
+	uint32_t ndone;
+	uint32_t evq;  /* next TD expected to complete */
+	uint32_t head; /* next TD to reap and queue again */
+	uint32_t pcs;
+	uint32_t lost;
+	uint32_t lost_seen;
+} VideoStream;
+
+static VideoDev video_devs[XHCI_MAX_VIDEO];
+static VideoStream vstreams[XHCI_MAX_VIDEO];
+
+/* a transfer event of a stream endpoint, recorded per TD.  Called from
+ * drain() with usb_lock held.  Returns 1 when the event was taken. */
+static int vstream_event(const Trb* ev) {
+	uint8_t slot = (uint8_t)((ev->w3 >> 24) & 0xff);
+	uint8_t ep = (uint8_t)((ev->w3 >> 16) & 0x1f);
+	int k;
+	for (k = 0; k < XHCI_MAX_VIDEO; k++) {
+		VideoStream* s = &vstreams[k];
+		uint64_t ptr;
+		uint32_t i, ahead, residual;
+		if ((!s->used && !s->sink) || !s->dev || s->dev->slot != slot || s->dci != ep)
+			continue;
+		if (!s->used)
+			return 1;
+		ptr = ((uint64_t)ev->w0 | ((uint64_t)ev->w1 << 32)) & ~0xfull;
+		if (ptr < s->ring_phys || ptr >= s->ring_phys + (uint64_t)s->ntd * 16) {
+			/* overrun, underrun, a missed service without a TRB */
+			s->lost++;
+			return 1;
+		}
+		i = (uint32_t)((ptr - s->ring_phys) / 16);
+		ahead = (i + s->ntd - s->evq) % s->ntd;
+		if (ahead >= s->ntd - s->ndone)
+			return 1; /* stale */
+		/* TDs complete in order: the ones before i were skipped */
+		while (s->evq != i) {
+			s->len[s->evq] = 0;
+			s->cc[s->evq] = TRB_CC_MISSED_SERVICE;
+			s->done[s->evq] = 1;
+			s->ndone++;
+			s->evq = (s->evq + 1) % s->ntd;
+		}
+		residual = ev->w2 & 0xffffffu;
+		s->len[i] = residual <= s->td_len ? s->td_len - residual : 0;
+		s->cc[i] = (uint8_t)((ev->w2 >> 24) & 0xff);
+		s->done[i] = 1;
+		s->ndone++;
+		s->evq = (i + 1) % s->ntd;
+		return 1;
+	}
+	return 0;
+}
+
+/* forget a camera that went away (dev_disconnect) */
+static void video_forget(UsbDev* d) {
+	int k;
+	usb_lock();
+	for (k = 0; k < XHCI_MAX_VIDEO; k++) {
+		if (vstreams[k].dev == d) {
+			vstreams[k].used = 0;
+			vstreams[k].sink = 0;
+			vstreams[k].dev = NULL;
+		}
+		if (video_devs[k].dev == d)
+			video_devs[k].dev = NULL;
+	}
+	usb_unlock();
+}
+
+static int vhost_control(void* ctx, uint8_t bm, uint8_t req, uint16_t val, uint16_t idx,
+						 void* data, uint16_t len) {
+	UsbDev* d = (UsbDev*)ctx;
+	if (ctrl(d, bm, req, val, idx, (uint8_t*)data, len, (bm & 0x80) != 0))
+		return -5;
+	return len;
+}
+
+/* write TD i for the current producer pass */
+static void vstream_queue(VideoStream* s, uint32_t i) {
+	Trb* t = &s->trbs[i];
+	uint32_t ctl = (1u << 5) | (1u << 2); /* IOC, ISP */
+	if (s->bulk)
+		ctl |= TRB_NORMAL << 10;
+	else
+		ctl |= (TRB_ISOCH << 10) | (1u << 31) | (s->tbc << 7) | (s->tlbpc << 16);
+	t->w0 = (uint32_t)s->phys[i];
+	t->w1 = (uint32_t)(s->phys[i] >> 32);
+	t->w2 = s->td_len;
+	dsb_ish();
+	t->w3 = ctl | s->pcs;
+	clean(t, sizeof *t);
+}
+
+/* the link TRB after the last TD, for the current producer pass */
+static void vstream_link(VideoStream* s) {
+	Trb* l = &s->trbs[s->ntd];
+	l->w0 = (uint32_t)s->ring_phys;
+	l->w1 = (uint32_t)(s->ring_phys >> 32);
+	l->w2 = 0;
+	dsb_ish();
+	l->w3 = (TRB_LINK << 10) | (1u << 1) | s->pcs;
+	clean(l, sizeof *l);
+}
+
+static void vstream_free_buffers(VideoStream* s) {
+	uint32_t i;
+	for (i = 0; i < s->nblocks; i++) {
+		if (s->block_pages > 1)
+			AuPmmngrReleasePages(s->blocks[i]);
+		else
+			AuPmmngrReleasePage(s->blocks[i]);
+	}
+	s->nblocks = 0;
+	s->block_pages = 0;
+}
+
+/* ntd buffers of td_len bytes, contiguous per TD; kept for the next
+ * stream when the layout fits */
+static int vstream_buffers(VideoStream* s) {
+	uint32_t stride = (s->td_len + 63) & ~63u;
+	uint32_t block_pages = stride <= PAGE_SIZE ? 1 : (stride + PAGE_SIZE - 1) / PAGE_SIZE;
+	uint32_t per_block = block_pages == 1 ? PAGE_SIZE / stride : 1;
+	uint32_t nblocks = (s->ntd + per_block - 1) / per_block;
+	uint32_t i;
+	if (s->block_pages != block_pages || s->nblocks < nblocks) {
+		vstream_free_buffers(s);
+		for (i = 0; i < nblocks; i++) {
+			uint64_t p;
+			if (!dma_pages(block_pages, &p)) {
+				s->nblocks = i;
+				s->block_pages = block_pages;
+				return -1;
+			}
+			s->blocks[i] = p;
+		}
+		s->nblocks = nblocks;
+		s->block_pages = block_pages;
+	}
+	for (i = 0; i < s->ntd; i++) {
+		uint64_t p = s->blocks[i / per_block] + (uint64_t)(i % per_block) * stride;
+		s->phys[i] = p;
+		s->va[i] = (uint8_t*)P2V(p);
+	}
+	return 0;
+}
+
+/* Configure Endpoint: add the stream's endpoint, or drop it */
+static int vstream_configure(VideoStream* s, const uint8_t* epd, int drop) {
+	UsbDev* d = s->dev;
+	uint32_t* icc = (uint32_t*)d->in_ctx;
+	uint32_t* sc = (uint32_t*)(d->in_ctx + 32);
+	uint32_t entries = (sc[0] >> 27) & 0x1fu;
+	int code = 0;
+	uint64_t cmd;
+
+	memset(icc, 0, 32);
+	if (drop) {
+		icc[0] = 1u << s->dci;
+		icc[1] = 1u;
+	} else {
+		uint16_t wmps = (uint16_t)(epd[4] | (epd[5] << 8));
+		uint16_t mps = wmps & 0x7ff;
+		uint32_t interval = epd[6] ? (uint32_t)epd[6] - 1u : 0;
+		uint32_t pkt;
+		EpComp comp;
+		Ring r;
+		memset(&comp, 0, sizeof comp);
+		if (!s->bulk) {
+			if (d->speed == 1)
+				interval += 3; /* frames to microframes */
+			if (d->speed >= 4) {
+				uint32_t packets = (s->td_len + 1023) / 1024;
+				comp.burst = (uint8_t)((packets > 16 ? 16 : packets) - 1);
+				comp.mult = (uint8_t)((packets + 15) / 16 - 1);
+				if (comp.mult > 2)
+					comp.mult = 2;
+			} else {
+				comp.burst = (uint8_t)((wmps >> 11) & 3);
+			}
+			comp.bytes = (uint16_t)(s->td_len > 0xffff ? 0xffff : s->td_len);
+			if (interval > 15)
+				interval = 15;
+		}
+		memset(&r, 0, sizeof r);
+		r.v = s->trbs;
+		r.phys = s->ring_phys;
+		r.cycle = 1;
+		r.dci = (uint8_t)s->dci;
+		ep_init(d->in_ctx + 32 + ctx_sz * s->dci, &r, s->bulk ? 6u : 5u, mps,
+				s->bulk ? 0 : interval, s->td_len, s->bulk ? NULL : &comp);
+		pkt = s->bulk ? 1 : (s->td_len + mps - 1) / (mps ? mps : 1u);
+		s->tbc = pkt ? (pkt - 1) / ((uint32_t)comp.burst + 1) : 0;
+		s->tlbpc = pkt ? (pkt - 1) % ((uint32_t)comp.burst + 1) : 0;
+		icc[1] = 1u | (1u << s->dci);
+		if (s->dci > entries)
+			entries = s->dci;
+	}
+	sc[0] = (sc[0] & ~(0x1fu << 27)) | (entries << 27);
+	clean(d->in_ctx, PAGE_SIZE);
+	usb_lock();
+	cmd = ring_push(&cmdring, (uint32_t)d->in_phys, (uint32_t)(d->in_phys >> 32), 0,
+					(TRB_CFG_EP << 10) | ((uint32_t)d->slot << 24));
+	door(0, 0);
+	if (wait_cmd(cmd, NULL, &code) || code != 1) {
+		usb_unlock();
+		UARTDebugOut("[xhci]: video endpoint %s, completion %d\r\n", drop ? "drop" : "add",
+					 code);
+		return -1;
+	}
+	usb_unlock();
+	return 0;
+}
+
+static void vhost_stream_close(void* sp) {
+	VideoStream* s = (VideoStream*)sp;
+	if (!s || !s->used)
+		return;
+	if (!s->bulk)
+		ctrl(s->dev, 0x01, 11 /* SET_INTERFACE */, 0, s->iface, NULL, 0, 0);
+	vstream_configure(s, NULL, 1);
+	usb_lock();
+	s->used = 0;
+	s->sink = 1;
+	usb_unlock();
+	/* the ring page and the buffers stay for the next stream */
+}
+
+static void* vhost_stream_open(void* ctx, uint8_t iface, uint8_t alt, const uint8_t* epd,
+							   uint32_t xfer_len) {
+	UsbDev* d = (UsbDev*)ctx;
+	uint8_t addr = epd[2];
+	uint8_t type = epd[3] & 3;
+	uint16_t wmps = (uint16_t)(epd[4] | (epd[5] << 8));
+	uint32_t mps = wmps & 0x7ffu;
+	uint32_t stride, i;
+	VideoStream* s = NULL;
+	int k;
+
+	if (!d || d->state != XDEV_READY || !(addr & 0x80) || (type != 1 && type != 2) || !mps)
+		return NULL;
+	for (k = 0; k < XHCI_MAX_VIDEO && !s; k++)
+		if (!vstreams[k].used)
+			s = &vstreams[k];
+	if (!s)
+		return NULL;
+
+	usb_lock();
+	s->sink = 0;
+	usb_unlock();
+	s->dev = d;
+	s->dci = (uint32_t)dci_for(addr);
+	s->iface = iface;
+	s->bulk = (type == 2);
+	if (s->bulk)
+		s->td_len = xfer_len ? xfer_len : PAGE_SIZE;
+	else if (d->speed >= 4)
+		s->td_len = xfer_len ? xfer_len : mps;
+	else
+		s->td_len = mps * (1u + ((wmps >> 11) & 3u));
+	if (!s->td_len || s->td_len > VSTREAM_MAX_TD)
+		return NULL;
+	stride = (s->td_len + 63) & ~63u;
+	s->ntd = VSTREAM_BUDGET / (stride <= PAGE_SIZE ? stride : ((stride + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)));
+	if (s->ntd > VSTREAM_TDS)
+		s->ntd = VSTREAM_TDS;
+	if (s->ntd < 4)
+		s->ntd = 4;
+	if (!s->trbs) {
+		s->trbs = (Trb*)dma_page(&s->ring_phys);
+		if (!s->trbs)
+			return NULL;
+	}
+	if (vstream_buffers(s)) {
+		UARTDebugOut("[xhci]: no memory for a %d x %d byte video stream\r\n", (int)s->ntd,
+					 (int)s->td_len);
+		return NULL;
+	}
+
+	/* every TD queued for the first pass, then the link */
+	s->pcs = 1;
+	for (i = 0; i < s->ntd; i++) {
+		s->done[i] = 0;
+		vstream_queue(s, i);
+	}
+	vstream_link(s);
+	s->pcs = 0;
+	s->head = 0;
+	s->evq = 0;
+	s->ndone = 0;
+	s->lost = 0;
+	s->lost_seen = 0;
+
+	/* endpoint first, then the alternate setting (xHCI 4.6.6.1) */
+	if (vstream_configure(s, epd, 0))
+		return NULL;
+	usb_lock();
+	s->used = 1;
+	usb_unlock();
+	if (ctrl(d, 0x01, 11 /* SET_INTERFACE */, alt, iface, NULL, 0, 0)) {
+		UARTDebugOut("[xhci]: SET_INTERFACE %d alt %d failed\r\n", iface, alt);
+		vhost_stream_close(s);
+		return NULL;
+	}
+	door(d->slot, s->dci);
+	UARTDebugOut("[xhci]: video stream slot %d dci %d: %d %s TDs of %d bytes\r\n", d->slot,
+				 (int)s->dci, (int)s->ntd, s->bulk ? "bulk" : "isoch", (int)s->td_len);
+	return s;
+}
+
+static int vhost_stream_reap(void* sp, AuUsbVideoPacketFn fn, void* arg) {
+	VideoStream* s = (VideoStream*)sp;
+	int consumed = 0;
+	if (!s || !s->used || !s->dev)
+		return -19;
+	usb_lock();
+	drain();
+	usb_unlock();
+	if (s->lost != s->lost_seen) {
+		s->lost_seen = s->lost;
+		fn(arg, NULL, 0, -5);
+	}
+	while (consumed < (int)s->ntd) {
+		uint32_t i = s->head;
+		uint32_t len;
+		uint8_t cc;
+		int r;
+		usb_lock();
+		if (!s->used || !s->done[i]) {
+			usb_unlock();
+			break;
+		}
+		len = s->len[i];
+		cc = s->cc[i];
+		usb_unlock();
+		if (cc == TRB_CC_SUCCESS || cc == TRB_CC_SHORT) {
+			inv(s->va[i], len);
+			r = fn(arg, s->va[i], len, 0);
+		} else {
+			r = fn(arg, NULL, 0, -5);
+		}
+		if (r == 2) /* keep it for the next reap */
+			break;
+		usb_lock();
+		s->done[i] = 0;
+		s->ndone--;
+		vstream_queue(s, i);
+		s->head = i + 1;
+		if (s->head == s->ntd) {
+			vstream_link(s);
+			s->pcs ^= 1;
+			s->head = 0;
+		}
+		usb_unlock();
+		consumed++;
+		if (r == 1)
+			break;
+	}
+	if (consumed && s->used)
+		door(s->dev->slot, s->dci);
+	return consumed;
+}
+
+/* A video function: configure the device and keep its configuration
+ * descriptor for uvc.dll.  The whole device is taken, so its other
+ * interfaces (a microphone, a snapshot button) stay unclaimed. */
+static int claim_video(UsbDev* d, const uint8_t* desc, int len, uint8_t cfgval) {
+	VideoDev* v = NULL;
+	int i = 0, found = 0, k;
+
+	while (i + 2 <= len) {
+		uint8_t l = desc[i];
+		if (l < 2 || i + l > len)
+			break;
+		if (desc[i + 1] == 4 && l >= 9 && desc[i + 5] == VIDEO_CLASS &&
+			desc[i + 6] == VIDEO_SC_CONTROL)
+			found = 1;
+		i += l;
+	}
+	if (!found)
+		return 0;
+	for (k = 0; k < XHCI_MAX_VIDEO && !v; k++)
+		if (!video_devs[k].dev)
+			v = &video_devs[k];
+	if (!v) {
+		UARTDebugOut("[xhci]: no room for another camera\r\n");
+		return 0;
+	}
+	if (!v->cfg) {
+		v->cfg = (uint8_t*)dma_page(&v->cfg_phys);
+		if (!v->cfg)
+			return -1;
+	}
+	if (ctrl(d, 0x00, 9, cfgval, 0, NULL, 0, 0))
+		return -1;
+	v->cfg_len = (uint16_t)(len > PAGE_SIZE ? PAGE_SIZE : len);
+	memcpy(v->cfg, desc, v->cfg_len);
+	v->dev = d;
+	UARTDebugOut("[xhci]: camera %x:%x on slot %d, for uvc.dll\r\n", d->vid, d->pid, d->slot);
+	return 1;
+}
+
+/**
+ * @brief AuUsbVideoGetHost -- the index'th camera, for uvc.dll
+ */
+int AuUsbVideoGetHost(int index, AuUsbVideoHost* out) {
+	VideoDev* v;
+	if (index < 0 || index >= XHCI_MAX_VIDEO || !out)
+		return -1;
+	v = &video_devs[index];
+	if (!v->dev || v->dev->state != XDEV_READY)
+		return -1;
+	memset(out, 0, sizeof *out);
+	out->ctx = v->dev;
+	out->vendor = v->dev->vid;
+	out->product = v->dev->pid;
+	out->speed = v->dev->speed;
+	out->cfg = v->cfg;
+	out->cfg_len = v->cfg_len;
+	out->max_iso = v->dev->speed >= 4 ? VSTREAM_MAX_TD : 3072;
+	out->control = vhost_control;
+	out->stream_open = vhost_stream_open;
+	out->stream_reap = vhost_stream_reap;
+	out->stream_close = vhost_stream_close;
+	return 0;
+}
+
 static const UsbClassDriver usb_classes[] = {
 	{ "hub", claim_hub },
+	/* before hid: a camera's snapshot button is a HID interface */
+	{ "video", claim_video },
 	{ "hid", claim_hid },
 	{ "bt", claim_bt },
 	{ "serial", claim_serial },
@@ -3985,6 +4476,7 @@ static void dev_disconnect(UsbDev* d) {
 
 	if (was_bt)
 		AuBtUsbDetach();
+	video_forget(d);
 
 	while (__atomic_load_n(&d->refs, __ATOMIC_ACQUIRE) != 0)
 		spin_ms(1);
@@ -4945,8 +5437,14 @@ static void xhci_hid_thread(uint64_t arg) {
 		 * (stale for an EL1 kernel thread) and resumes via
 		 * aa64_restore_sp() on a later tick. The first eret after that
 		 * returns to the stale ELR. The normal tick path captures a
-		 * complete exception frame instead. */
-		AuSleepThread(AuGetCurrentThread(), 8);
+		 * complete exception frame instead. Wait here until that tick
+		 * has switched away: looping on meanwhile would sleep a thread
+		 * that already is on the sleep list (a fast core gets through
+		 * the scan well within one tick). */
+		AuThread* self = AuGetCurrentThread();
+		AuSleepThread(self, 8);
+		while (*(volatile uint8_t*)&self->state == THREAD_STATE_SLEEP)
+			au_wait_event();
 	}
 }
 
@@ -5065,7 +5563,7 @@ void AuXhciInitialize(void) {
  * Creating them afterwards is what keeps the poll threads alive.
  */
 void AuXhciStartPolling(void) {
-	AA64Thread* hid;
+	AuThread* hid;
 	if (polling_started || !xhci_initialized)
 		return;
 	polling_started = 1;

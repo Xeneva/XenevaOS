@@ -1,7 +1,7 @@
 /**
 * BSD 2-Clause License
 *
-* Copyright (c) 2022-2024, Manas Kamal Choudhury
+* Copyright (c) 2022-2026, Manas Kamal Choudhury
 * All rights reserved.
 *
 * Redistribution and use in source and binary forms, with or without
@@ -30,362 +30,202 @@
 #ifndef __NVME_H__
 #define __NVME_H__
 
+/*
+ * NVMe host driver for AArch64 (PCIe, NVM command set).
+ *
+ * Polled operation: completion queues are created without interrupts and
+ * reaped by whoever waits on them, so I/O never needs an IRQ on the core
+ * that issued it (the LLM loader runs on an isolated core). One admin
+ * queue pair plus one I/O queue pair per controller; several commands may
+ * be in flight on the I/O queue at once.
+ *
+ * Register and structure layouts follow the NVM Express Base
+ * Specification 2.0 (cross-checked with Linux include/linux/nvme.h).
+ */
+
 #include <stdint.h>
-#include <list.h>
-#include <Fs/vfs.h>
 #include <aurora.h>
+#include <Fs/vdisk.h>
+#include <Sync/spinlock.h>
 
-#pragma pack(push,1)
-typedef struct _nvme_identify_cmd_ {
-	enum {
-		CNSNamespace = 0,
-		CNSContoller = 1,
-		CNSNamespaceList = 2,
-	};
-#pragma pack(push,1)
-	struct {
-		uint32_t cns : 8;
-		uint32_t reserved : 8;
-		uint32_t cntID : 16;
-	};
-#pragma pack(pop)
-	uint32_t nvmSetID;
-}NVMeIdentifyCommand;
-#pragma pack(pop)
+/* ---- controller registers (BAR0) ---- */
+#define NVME_REG_CAP    0x00   /* capabilities, 64 bit */
+#define NVME_REG_VS     0x08   /* version */
+#define NVME_REG_INTMS  0x0C   /* interrupt mask set */
+#define NVME_REG_INTMC  0x10   /* interrupt mask clear */
+#define NVME_REG_CC     0x14   /* controller configuration */
+#define NVME_REG_CSTS   0x1C   /* controller status */
+#define NVME_REG_AQA    0x24   /* admin queue attributes */
+#define NVME_REG_ASQ    0x28   /* admin submission queue base, 64 bit */
+#define NVME_REG_ACQ    0x30   /* admin completion queue base, 64 bit */
+#define NVME_REG_DBS    0x1000 /* doorbells */
 
-#pragma pack(push,1)
-typedef struct _nvme_create_io_comp_queue_cmd_ {
-#pragma pack(push,1)
-	struct {
-		uint32_t queueID : 16;
-		uint32_t queueSize : 16;
-	};
-#pragma pack(pop)
+#define NVME_CAP_MQES(c)    ((uint32_t)((c) & 0xFFFF))        /* max queue entries - 1 */
+#define NVME_CAP_TO(c)      ((uint32_t)(((c) >> 24) & 0xFF))  /* ready timeout, 500 ms units */
+#define NVME_CAP_DSTRD(c)   ((uint32_t)(((c) >> 32) & 0xF))   /* doorbell stride, 4 << n bytes */
+#define NVME_CAP_CSS_NVM(c) ((((c) >> 37) & 1) != 0)
+#define NVME_CAP_MPSMIN(c)  ((uint32_t)(((c) >> 48) & 0xF))
 
-#pragma pack(push,1)
-	struct {
-		uint32_t contiguous : 1;
-		uint32_t intEnable : 1;
-		uint32_t reserved : 14;
-		uint32_t intVector : 16;
-	};
-#pragma pack(pop)
-}NVMeCreateIOCompletionQueueCommand;
-#pragma pack(pop)
+#define NVME_CC_EN          (1u << 0)
+#define NVME_CC_CSS_NVM     (0u << 4)
+#define NVME_CC_MPS(shift)  ((uint32_t)((shift) - 12) << 7)
+#define NVME_CC_AMS_RR      (0u << 11)
+#define NVME_CC_SHN_NONE    (0u << 14)
+#define NVME_CC_IOSQES      (6u << 16)   /* 64 byte submission entries */
+#define NVME_CC_IOCQES      (4u << 20)   /* 16 byte completion entries */
 
-#pragma pack(push,1)
-typedef struct _nvme_create_io_sub_queue_{
-#pragma pack(push,1)
-	struct {
-		uint32_t queueID : 16;
-		uint32_t queueSize : 16;
-	};
-#pragma pack(pop)
+#define NVME_CSTS_RDY       (1u << 0)
+#define NVME_CSTS_CFS       (1u << 1)
 
-#pragma pack(push,1)
-	struct {
-		uint32_t contiguous : 1;
-		uint32_t priority : 2;
-		uint32_t reserved : 13;
-		uint32_t cqID : 16;
-	};
-#pragma pack(pop)
-}NVMeCreateIOSubmissionQueueCommand;
-#pragma pack(pop)
+/* ---- commands ---- */
+enum {
+	NVME_ADMIN_DELETE_SQ = 0x00,
+	NVME_ADMIN_CREATE_SQ = 0x01,
+	NVME_ADMIN_DELETE_CQ = 0x04,
+	NVME_ADMIN_CREATE_CQ = 0x05,
+	NVME_ADMIN_IDENTIFY = 0x06,
+	NVME_ADMIN_SET_FEATURES = 0x09,
+};
 
-#pragma pack(push,1)
-typedef struct _nvme_delete_io_queue_cmd_ {
-	uint32_t queueID;
-}NVMeDeleteIOQueueCommand;
-#pragma pack(pop)
+enum {
+	NVME_CMD_FLUSH = 0x00,
+	NVME_CMD_WRITE = 0x01,
+	NVME_CMD_READ = 0x02,
+};
 
-#pragma pack(push,1)
-typedef struct _nvme_set_features_cmd_ {
-	enum{
-		FeatureIDNumberOfQueues = 0x7,
-	};
-#pragma pack(push,1)
-	struct {
-		uint32_t featureID : 8;
-		uint32_t reserved : 23;
-		uint32_t save : 1;
-	};
-#pragma pack(pop)
-	uint32_t dw11;
-	uint32_t dw12;
-	uint32_t dw13;
-}NVMeSetFeatureCommand;
-#pragma pack(pop)
+#define NVME_ID_CNS_NS          0x00
+#define NVME_ID_CNS_CTRL        0x01
+#define NVME_ID_CNS_NS_ACTIVE   0x02
+#define NVME_FEAT_NUM_QUEUES    0x07
 
-#pragma pack(push,1)
-typedef struct _NVMeReadCommand_ {
-	uint64_t startLBA;
-#pragma pack(push,1)
-	struct {
-		uint32_t blockNum : 16;
-		uint32_t reserved : 10;
-		uint32_t prInfo : 4;
-		uint32_t forceUnitAccess : 1;
-		uint32_t limitedRetry : 1;
-	};
-}NVMeReadCommand;
-#pragma pack(pop)
-
-#pragma pack(push,1)
-typedef struct _NVMeWriteCommand_ {
-	uint64_t startLBA;
-#pragma pack(push,1)
-	struct {
-		uint32_t blockNum : 16;
-		uint32_t reserved2 : 4;
-		uint32_t directiveType : 4;
-		uint32_t reserved : 2;
-		uint32_t prInfo : 4;
-		uint32_t forceUnitAccess : 1;
-		uint32_t limitedRetry : 1;
-	};
-#pragma pack(pop)
-}NVMeWriteCommand;
-#pragma pack(pop)
-
-
-#pragma pack(push,1)
-typedef struct _nvme_cmd_ {
-#pragma pack(push,1)
-	struct {
-		uint32_t opcode : 8;
-		uint32_t fuse : 2;
-		uint32_t reserved : 4;
-		uint32_t psdt : 2;
-		uint32_t commandID : 16;
-	};
-#pragma pack(pop)
+/* submission queue entry (64 bytes) */
+typedef struct _nvme_sqe_ {
+	uint32_t cdw0;      /* opcode [7:0], fuse [9:8], psdt [15:14], cid [31:16] */
 	uint32_t nsid;
-	uint64_t resv;
-	uint64_t metadataPtr;
+	uint32_t cdw2;
+	uint32_t cdw3;
+	uint64_t mptr;
 	uint64_t prp1;
 	uint64_t prp2;
-	union {
-		struct{
-			uint32_t cmdDwords[6];
-		};
-		NVMeIdentifyCommand identify;
-		NVMeCreateIOCompletionQueueCommand createIOCQ;
-		NVMeCreateIOSubmissionQueueCommand createIOSQ;
-		NVMeDeleteIOQueueCommand deleteIOQ;
-		NVMeSetFeatureCommand setFeatures;
-		NVMeReadCommand read;
-		NVMeWriteCommand write;
-	};
-}NVMeCommand;
-#pragma pack(pop)
+	uint32_t cdw10;
+	uint32_t cdw11;
+	uint32_t cdw12;
+	uint32_t cdw13;
+	uint32_t cdw14;
+	uint32_t cdw15;
+} NVMeSQE;
 
-#pragma pack(push,1)
-typedef struct _nvme_completion_ {
-	uint32_t dw0;
-	uint32_t reserved;
-#pragma pack(push,1)
-	struct {
-		uint32_t sqHead : 16;
-		uint32_t sqID : 16;
-	};
-#pragma pack(pop)
+/* completion queue entry (16 bytes) */
+typedef struct _nvme_cqe_ {
+	uint32_t result;
+	uint32_t rsvd;
+	uint16_t sq_head;
+	uint16_t sq_id;
+	uint16_t cid;
+	uint16_t status;    /* phase [0], status code [8:1], status code type [11:9] */
+} NVMeCQE;
 
-#pragma pack(push,1)
-	struct {
-		uint32_t commandID : 16;
-		uint32_t phaseTag : 1;
-		uint32_t status : 15;
-	};
-#pragma pack(pop)
-}NVMeCompletion;
-#pragma pack(pop)
+static_assert(sizeof(NVMeSQE) == 64, "NVMe SQE layout");
+static_assert(sizeof(NVMeCQE) == 16, "NVMe CQE layout");
 
-enum AdminCommands {
-	AdminCmdDeleteIOSubmissionQueue = 0x0,
-	AdminCmdCreateIOSubmissionQueue = 0x1,
-	AdminCmdGetLogPage = 0x2,
-	AdminCmdDeleteIOCompletionQueue = 0x4,
-	AdminCmdCreateIOCompletionQueue = 0x5,
-	AdminCmdIdentify = 0x6,
-	AdminCmdSetFeatures = 0x9,
-};
+/* identify controller / namespace offsets used here */
+#define NVME_IDC_SN       4      /* serial number, 20 ASCII bytes */
+#define NVME_IDC_MN       24     /* model number, 40 ASCII bytes */
+#define NVME_IDC_MDTS     77     /* max data transfer, 2^n min pages */
+#define NVME_IDC_NN       516    /* number of namespaces */
+#define NVME_IDNS_NSZE    0      /* namespace size in blocks, 64 bit */
+#define NVME_IDNS_FLBAS   26     /* formatted LBA size index */
+#define NVME_IDNS_LBAF    128    /* LBA format table, 32 bit entries */
 
-
-typedef volatile struct _controller_identity_ {
-	uint16_t vendorID;
-	uint16_t subsystemVendorID;
-	int8_t serialNumber[20];
-	int8_t modelNumber[40];
-	int8_t firmwareRevision[8];
-	uint8_t recommendedArbitrationBurst;
-	uint8_t ieee[3];
-	uint8_t cmic;
-	uint8_t maximumDataTransferSize;
-	uint16_t controllerID;
-	uint32_t version;
-	uint32_t rtd3ResumeLatency;
-	uint32_t rtd3EntryLatency;
-	uint32_t oaes;
-	uint32_t controllerAttributes;
-	uint16_t rrls;
-	uint8_t reserved[9];
-	uint8_t controllerType;
-	uint8_t fGUID[16];
-	uint16_t crdt[3];
-	uint8_t reserved2[122];
-	uint16_t oacs;
-	uint8_t acl;
-	uint8_t aerl;
-	uint8_t firmwareUpdates;
-	uint8_t logPageAttributes;
-	uint8_t errorLogPageEntries;
-	uint8_t numberOfPowerStates;
-	uint8_t apsta;
-	uint16_t wcTemp;
-	uint16_t ccTemp;
-	uint16_t mtfa;
-	uint32_t hostMemoryBufferPreferredSize;
-	uint32_t hostMemoryBufferMinimumSize;
-	uint8_t unused[232];
-	uint8_t sqEntrySize;
-	uint8_t cqEntrySize;
-	uint16_t maxCmd;
-	uint32_t numNamespaces;
-	uint8_t unused2[248];
-	int8_t name[256];
-	uint8_t unused3[3072];
-}NVMeControllerIdentity;
-//static_assert(sizeof(NVMeControllerIdentity) == 4096,"NVMe packing error !");
-
-union NVMeLBAFormat{
-	uint32_t dw;
-#pragma pack(push,1)
-	struct {
-		uint32_t metadataSize : 16;
-		uint32_t lbaDataSize : 8;
-		uint32_t relativePerformance : 2;
-		uint32_t reserved : 6;
-	};
-#pragma pack(pop)
-};
-
-#pragma pack(push,1)
-typedef struct _namespace_id_ {
-	uint64_t namespaceSize;
-	uint64_t nsCap;
-	uint64_t nsUse;
-	uint8_t nsFeat;
-	uint8_t numLBAFormat;
-	uint8_t fmtLBASize;
-	uint8_t unused[101];
-	NVMeLBAFormat lbaFormat[16];
-	uint8_t reserved[192];
-	uint8_t vendor[3712];
-}NamespaceIdentity;
-#pragma pack(pop)
+/* ---- driver limits ---- */
+#define NVME_MAX_CTRL       2
+#define NVME_MAX_NS         4
+#define NVME_ADMIN_DEPTH    32
+#define NVME_IO_DEPTH       64
+#define NVME_IO_SLOTS       (NVME_IO_DEPTH - 1)   /* commands in flight */
+#define NVME_MAX_REQS       16                     /* SubmitRead requests in flight */
+#define NVME_MAX_XFER       (128u * 1024u)         /* per command, MDTS may lower it */
+#define NVME_PRP_SLOT_BYTES 512                    /* PRP list room per command */
+#define NVME_IO_TIMEOUT_MS  5000
+#define NVME_PAGE_SIZE      4096u
 
 typedef struct _nvme_queue_ {
-	uint16_t queueId;
-	uint64_t completionMMIOBase;
-	uint64_t submissionMMIOBase;
-	uint64_t completionPhysBase;
-	uint64_t submissionPhysBase;
-
-	NVMeCompletion* completionQueue;
-	NVMeCommand* submissionQueue;
-
-	uint32_t nvmeCQDoorbell;
-	uint32_t nvmeSQDoorbell;
-
-	uint16_t cq_size;
-	uint16_t sq_size;
-	uint16_t cq_count;
-	uint16_t sq_count;
+	uint16_t qid;
+	uint16_t depth;
+	volatile NVMeSQE* sq;   /* uncached mapping */
+	volatile NVMeCQE* cq;   /* uncached mapping */
+	uint64_t sq_phys;
+	uint64_t cq_phys;
+	volatile uint32_t* sq_db;
+	volatile uint32_t* cq_db;
 	uint16_t sq_tail;
 	uint16_t cq_head;
-	bool completion_cycle_state;
-	uint16_t nextCommandId;
-}NVMeQueue;
+	uint8_t phase;
+} NVMeQueue;
 
-typedef struct _nvme_dev_ {
-	char* nvmedevpath;
-	AuVFSNode* devfs;
-	uint64_t mmiobase;
-	uint8_t majorVersion;
-	uint8_t minorVersion;
-	uint16_t maxQueueEntries;
-	uint32_t minPageSize;
-	uint32_t maxPageSize;
-	list_t* NVMeQueueList;
-	uint32_t doorbellStride;
-	uint16_t numCQEAllocated;
-	uint16_t numSQEAllocated;
-	uint16_t queueAllocatedID;
-}NVMeDev;
+/* one command in flight on the I/O queue; cid == slot index */
+typedef struct _nvme_cmd_slot_ {
+	uint8_t busy;
+	uint8_t req;
+	volatile uint64_t* prp_list;
+	uint64_t prp_phys;
+} NVMeCmdSlot;
 
-#define NVME_REGISTER_CAP 0x00
-#define NVME_REGISTER_VS  0x08 //version
-#define NVME_REGISTER_INTMS 0x0C //interrupt mask set
-#define NVME_REGISTER_INTMC 0x10 //interrupt mask clear
-#define NVME_REGISTER_CC 0x14  //controller configuration
-#define NVME_REGISTER_CSTS 0x1C //controller status
-#define NVME_REGISTER_AQA 0x24 //Admin queue attributes
-#define NVME_REGISTER_ASQ 0x28 //Admin submission queue
-#define NVME_REGISTER_ACQ 0x30 //Admin completion queue
+/* one read/write request: may span several commands (MDTS split) */
+typedef struct _nvme_request_ {
+	uint8_t busy;
+	uint8_t write;
+	uint16_t pending;    /* commands not completed yet */
+	int status;          /* 0, or the first failing completion status */
+	uint8_t* buf;
+	uint64_t len;
+	uint64_t start;      /* counter ticks at submit, for the timeout */
+} NVMeRequest;
 
-#define NVME_CC_DISABLE   0
-#define NVME_CC_EN        0x1
-#define NVME_CC_EN_MASK   0x1
-#define NVME_CC_CSNVME    0x0
-#define NVME_CC_CSS_MASK  0x70
-#define NVME_CC_MPS_MASK  0x780
-#define NVME_CC_MPS_SHIFT 7
-#define NVME_CC_AMS_ROUNDROBIN  0
-#define NVME_CC_AMS_WIGHTED     (1<<11)
-#define NVME_CC_AMS_MASK        (0x7 << 11)
+struct _nvme_ctrl_;
 
-#define NVME_CAP_MPS_MASK 0xfU
-#define NVME_CAP_MPSMAX(x) ((x >> 52) & NVME_CAP_MPS_MASK)
-#define NVME_CAP_MPSMIN(x) ((x >> 48) & NVME_CAP_MPS_MASK)
+typedef struct _nvme_ns_ {
+	struct _nvme_ctrl_* ctrl;
+	uint32_t nsid;
+	uint32_t lba_shift;
+	uint64_t blocks;
+	AuVDisk* vdisk;
+} NVMeNamespace;
 
-#define NVME_CAP_MQES_MASK 0xffffU
-#define NVME_CAP_MQES(x) ((x) & NVME_CAP_MQES_MASK)
+typedef struct _nvme_ctrl_ {
+	int index;
+	uint64_t mmio;
+	uint64_t cap;
+	uint32_t dstrd;
+	uint32_t ready_timeout_ms;
+	uint32_t max_xfer;
+	uint32_t nn;
+	uint8_t dead;
+	char model[41];
+	char serial[21];
+	NVMeQueue admin;
+	NVMeQueue io;
+	uint16_t admin_cid;
+	NVMeCmdSlot slots[NVME_IO_SLOTS];
+	NVMeRequest reqs[NVME_MAX_REQS];
+	Spinlock* lock;
+	uint8_t* scratch;        /* one page for identify data (cacheable) */
+	uint64_t scratch_phys;
+	NVMeNamespace ns[NVME_MAX_NS];
+	int ns_count;
+} NVMeCtrl;
 
-#define NVME_CFG_MPS_MASK 0xfUL
-#define NVME_CFG_MPS(x)  (((x) & NVME_CFG_MPS_MASK) << 7)
-#define NVME_CFG_CSS_MASK 0x7
-#define NVME_CFG_CSS(x) (((x) & NVME_CFG_CSS_MASK) << 4)
-#define NVME_CFG_ENABLE (1<<0)
+/* nvme.cpp */
+extern int NVMeAdminCommand(NVMeCtrl* c, NVMeSQE* cmd, uint32_t* result);
+extern int NVMeSubmitIO(NVMeNamespace* ns, int write, uint64_t lba, uint32_t count,
+	uint8_t* buf, uint32_t* tag);
+extern int NVMePollIO(NVMeCtrl* c, uint32_t tag);
+extern int NVMeSyncIO(NVMeNamespace* ns, int write, uint64_t lba, uint32_t count, uint8_t* buf);
+extern int NVMeFlush(NVMeNamespace* ns);
+extern void NVMeCacheClean(const void* p, uint64_t len);
+extern void NVMeCacheCleanInvalidate(const void* p, uint64_t len);
 
-#define NVME_CONFIG_COMMAND_SET_NVM 0x0
-#define NVME_CONFIG_COMMAND_ALL_SUPPORTED_IO 0x6
-#define NVME_CONFIG_COMMAND_SET_ADMIN_ONLY 0x7
-
-#define NVME_CFG_DEFAULT_IOCQES (4<<20)
-#define NVME_CFG_DEFAULT_IOSQES (6<<16)
-
-#define NVME_AQA_AQS_MASK 0xfffU
-#define NVME_AQA_ACQS(x) (((x) & NVME_AQA_AQS_MASK) << 16)
-#define NVME_AQA_ASQS(x) (((x) & NVME_AQA_AQS_MASK) << 0)
-
-#define NVME_CAP_DSTRD_MASK 0xfU
-#define NVME_CAP_DSTRD(x) (((x) >> 32) & NVME_CAP_DSTRD_MASK)
-
-#define NVME_NSSR_RESET_VALUE 0x4e564d65
-
-
-/* NVMeGetQueue -- returns a queue specified by queue id
-* @param queueid -- NVMe Queue ID number
-*/
-extern NVMeQueue* NVMeGetQueue(uint16_t queueid);
-/*
-* NVMeSubmitCommand -- submits commands and waits for completion data
-* @param queue -- NVMe Queue data structure
-* @param cmd -- NVMe command
-* @param comp -- Completion data structure
-*/
-extern void NVMeSubmitCommand(NVMeQueue *queue, NVMeCommand* cmd, NVMeCompletion* comp);
-
+/* namespace.cpp */
+extern int NVMeScanNamespaces(NVMeCtrl* c);
 
 #endif

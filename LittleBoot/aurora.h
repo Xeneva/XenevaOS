@@ -77,6 +77,10 @@
     uint64_t physical_start;
     uint64_t physical_end;
     uint64_t num_page_count;
+    /* virtual address of the HDMI progress strip (top rows of the
+     * framebuffer), left mapped write-back in TTBR1 so the kernel can
+     * keep reporting progress before its console is up; 0 if none */
+    uint64_t diag_strip;
  }LittleBootProtocol;
 
 typedef struct _kebootinfo_{

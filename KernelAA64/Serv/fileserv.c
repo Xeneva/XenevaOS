@@ -34,7 +34,7 @@
 #include <Fs/vfs.h>
 #include <Fs/vdisk.h>
 #include <Fs/Fat/Fat.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/sched.h>
 #include <process.h>
 #include <Drivers/uart.h>
 #include <_null.h>
@@ -60,7 +60,7 @@ extern uint64_t read_sp_el1();
  * @param mode -- mode of the file
  */
 int OpenFile(char* filename, int mode) {
-	AA64Thread* current_thr = AuGetCurrentThread();
+	AuThread* current_thr = AuGetCurrentThread();
 	if (!current_thr)
 		return -1;
 	AuProcess* current_proc = AuProcessFindThread(current_thr);
@@ -145,6 +145,11 @@ int OpenFile(char* filename, int mode) {
 			} else {
 #ifdef AU_FSERV_DEBUG
 				UARTDebugOut("[fserv]: open '%s' failed: no node, mode=%x\r\n", fname, mode);
+#else
+				/* cameras and MIDI ports come and go with the hardware: say so
+				 * when an application asks and there is none */
+				if (!strncmp(fname, "/dev/video", 10) || !strncmp(fname, "/dev/midi", 9))
+					UARTDebugOut("[fserv]: open '%s' failed: no such device node\r\n", fname);
 #endif
 				return -1;
 			}
@@ -208,7 +213,7 @@ int FileSetOffset(int fd, size_t offset) {
 	if (fd < 0)
 		return -1;
 
-	AA64Thread* current_thr = AuGetCurrentThread();
+	AuThread* current_thr = AuGetCurrentThread();
 	if (!current_thr)
 		return -1;
 	AuProcess* current_proc = AuProcessFindThread(current_thr);
@@ -261,7 +266,7 @@ size_t ReadFile(int fd, void* buffer, size_t length) {
 		return 0;
 	if (fd >= FILE_DESC_PER_PROCESS)
 		return -1;
-	AA64Thread* current_thr = AuGetCurrentThread();
+	AuThread* current_thr = AuGetCurrentThread();
 	if (!current_thr)
 		return 0;
 	AuProcess* current_proc = AuProcessFindThread(current_thr);
@@ -328,7 +333,7 @@ size_t WriteFile(int fd, void* buffer, size_t length) {
 		return 0;
 	if (fd >= FILE_DESC_PER_PROCESS)
 		return 0;
-	AA64Thread* current_thr = AuGetCurrentThread();
+	AuThread* current_thr = AuGetCurrentThread();
 	if (!current_thr)
 		return 0;
 	AuProcess* current_proc = AuProcessFindThread(current_thr);
@@ -440,7 +445,7 @@ int CloseFile(int fd) {
 		return 0;
 	if (fd >= FILE_DESC_PER_PROCESS)
 		return 0;
-	AA64Thread* current_thr = AuGetCurrentThread();
+	AuThread* current_thr = AuGetCurrentThread();
 	if (!current_thr)
 		return 0;
 	AuProcess* current_proc = AuProcessFindThread(current_thr);
@@ -557,7 +562,7 @@ int FileIoControl(int fd, int code, void* arg) {
 		return -1;
 	if (fd >= FILE_DESC_PER_PROCESS)
 		return 0;
-	AA64Thread* current_thr = AuGetCurrentThread();
+	AuThread* current_thr = AuGetCurrentThread();
 	if (!current_thr)
 		return 0;
 	AuProcess* current_proc = AuProcessFindThread(current_thr);
@@ -587,7 +592,7 @@ int FileStat(int fd, void* buf) {
 		return -1;
 	if (fd >= FILE_DESC_PER_PROCESS)
 		return -1;
-	AA64Thread* current_thr = AuGetCurrentThread();
+	AuThread* current_thr = AuGetCurrentThread();
 	if (!current_thr) {
 		return 0;
 	}
@@ -637,7 +642,7 @@ int VFSUnmount(char* name) {
  * @param filename -- name of the directory
  */
 int OpenDir(char* filename) {
-	AA64Thread* current_thr = AuGetCurrentThread();
+	AuThread* current_thr = AuGetCurrentThread();
 	if (!current_thr) {
 		return -1;
 	}
@@ -702,7 +707,7 @@ int ReadDir(int dirfd, void* dirent) {
 	if (dirfd >= FILE_DESC_PER_PROCESS)
 		return -1;
 
-	AA64Thread* current_thr = AuGetCurrentThread();
+	AuThread* current_thr = AuGetCurrentThread();
 	if (!current_thr) {
 		return 0;
 	}
@@ -732,7 +737,7 @@ int ReadDir(int dirfd, void* dirent) {
  * specific filename fd
  */
 int ProcessGetFileDesc(const char* filename) {
-	AA64Thread* thr = AuGetCurrentThread();
+	AuThread* thr = AuGetCurrentThread();
 	if (!thr)
 		return -1;
 	AuProcess* currproc = AuProcessFindThread(thr);

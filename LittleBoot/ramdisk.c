@@ -409,8 +409,13 @@ void LBRamdiskInitialize(){
     LBUartPrintInt(sectorPerCluster);
     LBUartPutc('\r');
     uint32_t efiClust = ExtractEFICluster();
-    uint32_t kernelClust = ExtractXeneva(efiClust);
-    uint32_t xnkrnlClust = ExtractKernel(kernelClust);
+    uint32_t kernelClust = efiClust ? ExtractXeneva(efiClust) : 0;
+    uint32_t xnkrnlClust = kernelClust ? ExtractKernel(kernelClust) : 0;
+    if (!xnkrnlClust){
+        /* ent stays 0: LittleBootMain reports it */
+        LBUartPutString("EFI/XENEVA/xnkrnl.exe not found in the initramfs \n");
+        return;
+    }
     ReadKernelFile(xnkrnlClust);
     LoadKernelFile();
     /* the raw file copy at loadAddr is no longer needed: unmap it and give
@@ -452,6 +457,14 @@ void LBRamdiskJumpToKernel(uint64_t stack, size_t stacksz,KERNEL_BOOT_INFO* info
 
 uint64_t LBRamdiskGetStartAddress(){
     return ramdisk_start;
+}
+
+/*
+ * LBRamdiskGetKernelEntry -- entry point of the loaded kernel, 0 if
+ * LBRamdiskInitialize could not load it
+ */
+uint64_t LBRamdiskGetKernelEntry(){
+    return (uint64_t)ent;
 }
 
 uint64_t LBRamdiskGetEndAddress(){

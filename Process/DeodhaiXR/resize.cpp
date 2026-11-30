@@ -1,4 +1,5 @@
 #include "resize.h"
+#include "maximize.h"
 #include <string.h>
 #include <sys/_kefile.h>
 #include <sys/_ketime.h>
@@ -44,6 +45,10 @@ bool DeodhaiHandleResizeReply(Window* win, int postbox, const PostEvent* event) 
 	if (ResizeWindowBackBuffer(win, win->resizeW, win->resizeH)) {
 		info->x = win->resizeX;
 		info->y = win->resizeY;
+		/* before the reply: the client repaints its title bar with it */
+		DeodhaiMaximizeResizeDone(win);
+	} else {
+		win->maxPending = MAXIMIZE_PENDING_NONE;
 	}
 	/* If allocation failed, send the retained old buffer back to the client. */
 	PostEvent reply;

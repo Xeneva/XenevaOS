@@ -379,6 +379,28 @@ void NmGmButtonPaint(NamdaphaButton* b, ChWindow* win) {
 	}
 }
 
+/* ------------------------------------------------------- scroll arrows */
+
+void NmGmArrowPaint(NamdaphaButton* b, ChWindow* win, int dir, bool vertical, bool enabled) {
+	ChCanvas* c = win->canv;
+	ChGmFill(c, b->x, b->y, b->w, b->h, NM_COLOR_CREAM);
+	if (enabled && (b->hover || b->clicked))
+		ChGmFill(c, b->x + 2, b->y + 2, b->w - 4, b->h - 4, b->clicked ? CH_GM_LINEN_DEEP : CH_GM_LINEN);
+	uint32_t col = enabled ? (b->hover ? CH_GM_RED : CH_GM_INK_SOFT) : ChGmBlend(NM_COLOR_CREAM, CH_GM_INK_SOFT, 70);
+	/* a chevron: tip toward dir, two 6px arms, 2px thread */
+	int cx = b->x + b->w / 2, cy = b->y + b->h / 2;
+	for (int k = 0; k <= 6; k++) {
+		int along = dir * 3 - dir * k;
+		if (vertical) {
+			ChGmFill(c, cx - k - 1, cy + along - 1, 2, 2, col);
+			ChGmFill(c, cx + k - 1, cy + along - 1, 2, 2, col);
+		} else {
+			ChGmFill(c, cx + along - 1, cy - k - 1, 2, 2, col);
+			ChGmFill(c, cx + along - 1, cy + k - 1, 2, 2, col);
+		}
+	}
+}
+
 /* ---------------------------------------------------------------- clock */
 
 static const char* const _wd[7] = {"sun", "mon", "tue", "wed", "thu", "fri", "sat"};

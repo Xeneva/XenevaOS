@@ -12,15 +12,15 @@
 #include <Fs/vfs.h>
 #include <Cap/capability.h>
 #include <Cred/group.h>
-#include <Hal/AA64/sched.h>
-#include <Hal/AA64/gic.h>
+#include <Hal/sched.h>
+#include <Hal/irqctl.h>
 #include <Serv/sysserv.h>
 #include <Mm/kmalloc.h>
 #include <Mm/pmmngr.h>
 #include <Mm/vmmngr.h>
 #include <Drivers/uart.h>
 #include <Drivers/virtio.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 #include <aucomponent.h>
 #include <Sound/sndproxy.h>
 #include <Net/netproxy.h>
@@ -74,7 +74,7 @@ typedef struct _hw_pci_ {
 	int spi;                          /* -1 until IRQ_SETUP */
 	volatile uint32_t irq_pending;
 	volatile uint64_t irq_total;
-	AA64Thread* volatile irq_waiter;
+	AuThread* volatile irq_waiter;
 } HwPci;
 
 static HwPci* claims[HW_MAX_CLAIMS];
@@ -109,7 +109,7 @@ bool AuHwdevClaimsPci(int bus, int dev, int func) {
 }
 
 AuProcess* AuHwdevCurrentProcess(void) {
-	AA64Thread* thr = AuGetCurrentThread();
+	AuThread* thr = AuGetCurrentThread();
 	if (!thr)
 		return NULL;
 	AuProcess* proc = AuProcessFindThread(thr);
@@ -335,7 +335,7 @@ static void hw_irq_handler(int spi) {
 	if (h) {
 		h->irq_pending++;
 		h->irq_total++;
-		AA64Thread* w = h->irq_waiter;
+		AuThread* w = h->irq_waiter;
 		if (w) {
 			h->irq_waiter = NULL;
 			AuThreadMakeReady(w);
@@ -497,7 +497,7 @@ static int hw_handle_ioctl(AuVFSNode* file, int code, void* arg) {
 		uint32_t ms = ((HwdevIrqWait*)arg)->timeout_ms;
 		if (ms < 1) ms = 1;
 		if (ms > 1000) ms = 1000;
-		AA64Thread* thr = AuGetCurrentThread();
+		AuThread* thr = AuGetCurrentThread();
 		/* Check and sleep with interrupts masked so a delivery cannot slip in
 		 * between them. If one is already pending, return at once; otherwise
 		 * sleep until the handler wakes this thread or the timeout expires.

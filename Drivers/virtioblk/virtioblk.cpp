@@ -36,9 +36,9 @@
 #include <pcie.h>
 #include <Drivers/virtio.h>
 #include <Mm/vmmngr.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 #include <Drivers/uart.h>
-#include <Hal/AA64/gic.h>
+#include <Hal/irqctl.h>
 #include <Mm/pmmngr.h>
 #include <Mm/dma.h>
 #include <Fs/vdisk.h>

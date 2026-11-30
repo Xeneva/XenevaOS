@@ -1,6 +1,9 @@
 # XenevaOS DeodhaiXR Makefile (GCC / LLVM Build)
 
 # Default toolchain is GCC
+# target architecture: ARCH=arm64 (default) or ARCH=x86_64, see Libs/arch.mk
+include ../../Libs/arch.mk
+
 TOOLCHAIN ?= gcc
 
 BLEED ?= 0
@@ -30,20 +33,20 @@ INCLUDES = -I../../Libs/XEClib/includes -I../../Libs/XEClib/includes/c++ -I../..
 
 CPP_SRCS = alpha.cpp animation.cpp backdirty.cpp clip.cpp compose.cpp cursor.cpp \
            dirty.cpp main.cpp rect.cpp resize.cpp surface.cpp window.cpp keybind.cpp compose3d.cpp paperfly.cpp \
-           paperash.cpp
+           paperash.cpp maibradrag.cpp wallpaper.cpp maximize.cpp
 ifeq ($(OPENXR),1)
 CPP_SRCS += xr_qemu.cpp xr_present.cpp
 endif
 S_SRCS = crt_arm64.s _fastcpy_arm64.s
 
-OBJDIR = obj
+OBJDIR = obj$(XE_OBJSUFFIX)
 CPP_OBJS = $(patsubst %.cpp,$(OBJDIR)/%.o,$(CPP_SRCS))
 S_OBJS = $(patsubst %.s,$(OBJDIR)/%.o,$(S_SRCS))
 OBJS = $(CPP_OBJS) $(S_OBJS)
 
 ifeq ($(UNIKERNEL),1)
 UK_XE_SRCS = anim.cpp applist.cpp bento.cpp cards.cpp gamusa.cpp lconfig.cpp livetile.cpp \
-             luitflow.cpp main.cpp text.cpp xlicon.cpp xlui.cpp
+             luitflow.cpp main.cpp text.cpp xlicon.cpp xlui.cpp wlanview.cpp
 UK_NM_SRCS = NamdaphaButton.cpp _gettime.cpp gomenu.cpp namdapha.cpp nmGoButton.cpp section.cpp
 UK_XE_OBJS = $(patsubst %.cpp,$(OBJDIR)/uk_xe_%.o,$(UK_XE_SRCS))
 UK_NM_OBJS = $(patsubst %.cpp,$(OBJDIR)/uk_nm_%.o,$(UK_NM_SRCS))
@@ -57,11 +60,11 @@ ifeq ($(TOOLCHAIN), llvm)
     CC  = clang
     LD  = clang++
 
-    LLVM_TARGET = -target aarch64-unknown-windows
+    LLVM_TARGET = $(XE_LLVM_TARGET)
 
     CXXFLAGS = -Wall -Wextra -ffreestanding -fno-stack-protector -fno-stack-check -fno-strict-aliasing \
                -O2 -fno-exceptions -fno-rtti $(LLVM_TARGET) \
-	               -DARCH_ARM64 -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS -DTHEME_DEFAULT -DCOLOR_RGBA $(BLEED_FLAGS) $(DIRECT_SCANOUT_FLAGS) $(UNIKERNEL_FLAGS) $(OPENXR_FLAGS) \
+	               $(XE_ARCH_DEFINES) -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS -DTHEME_DEFAULT -DCOLOR_RGBA $(BLEED_FLAGS) $(DIRECT_SCANOUT_FLAGS) $(UNIKERNEL_FLAGS) $(OPENXR_FLAGS) \
                -Wno-error=incompatible-pointer-types -Wno-error=int-conversion \
                -Wno-implicit-function-declaration -Wno-c++11-narrowing \
                $(INCLUDES)
@@ -76,7 +79,7 @@ else
 
     CXXFLAGS = -Wall -Wextra -ffreestanding -fno-stack-protector -fno-stack-check -fno-strict-aliasing \
                -O2 -fPIE -fno-exceptions -fno-rtti \
-	               -DARCH_ARM64 -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS -DTHEME_DEFAULT -DCOLOR_RGBA $(BLEED_FLAGS) $(DIRECT_SCANOUT_FLAGS) $(UNIKERNEL_FLAGS) $(OPENXR_FLAGS) \
+	               $(XE_ARCH_DEFINES) -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS -DTHEME_DEFAULT -DCOLOR_RGBA $(BLEED_FLAGS) $(DIRECT_SCANOUT_FLAGS) $(UNIKERNEL_FLAGS) $(OPENXR_FLAGS) \
                $(INCLUDES)
 endif
 
@@ -85,20 +88,20 @@ endif
 llvm:
 	@$(MAKE) TOOLCHAIN=llvm all
 
-all: deodxr.exe
+all: $(XE_BINDIR)deodxr.exe
 
 ifeq ($(TOOLCHAIN), llvm)
-deodxr.exe: $(OBJS)
+$(XE_BINDIR)deodxr.exe: $(OBJS)
 	@echo "Linking deodxr.exe (LLVM)..."
-	$(LD) $(LDFLAGS) $(OBJS) ../../Libs/Chitralekha/libChitralekha.a ../../Libs/XEClib/libXEClib.a -o $@
+	$(LD) $(LDFLAGS) $(OBJS) ../../Libs/Chitralekha/$(XE_LIBDIR)libChitralekha.a ../../Libs/XEClib/$(XE_LIBDIR)libXEClib.a -o $@
 else
-deodxr.exe: $(TARGET)
+$(XE_BINDIR)deodxr.exe: $(TARGET)
 	@echo "Converting ELF to PE32+ (deodxr.exe)..."
-	$(OBJCOPY) -O pei-aarch64-little $(TARGET) deodxr.exe
+	$(OBJCOPY) -O pei-aarch64-little $(TARGET) $(XE_BINDIR)deodxr.exe
 
 $(TARGET): $(OBJS)
 	@echo "Linking deodxr.elf..."
-	$(LD) -nostdlib -T linker.ld $(OBJS) ../../Libs/Chitralekha/libChitralekha.a ../../Libs/XEClib/libXEClib.a -o $@
+	$(LD) -nostdlib -T linker.ld $(OBJS) ../../Libs/Chitralekha/$(XE_LIBDIR)libChitralekha.a ../../Libs/XEClib/$(XE_LIBDIR)libXEClib.a -o $@
 endif
 
 $(OBJDIR)/%.o: %.cpp
@@ -120,4 +123,4 @@ $(OBJDIR)/uk_nm_%.o: ../Namdapha/%.cpp
 endif
 
 clean:
-	rm -rf $(OBJDIR) deodxr.exe $(TARGET)
+	rm -rf $(OBJDIR) $(XE_BINDIR)deodxr.exe $(TARGET)

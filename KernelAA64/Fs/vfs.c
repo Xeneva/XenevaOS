@@ -41,7 +41,7 @@
 #include <Ipc/postbox.h>
 #include <Fs/pipe.h>
 #include <Board/RPI3bp/rpi3bp.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 #include <Mm/mmfile.h>
 #include <Serv/sysserv.h>
 #include <bordoisila_ptr.h>

@@ -13,8 +13,8 @@
 #include <Cred/group.h>
 #include <Mm/kmalloc.h>
 #include <Drivers/uart.h>
-#include <Hal/AA64/aa64lowlevel.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/lowlevel.h>
+#include <Hal/sched.h>
 #include <Serv/sysserv.h>
 #include <auipc.h>
 #include <string.h>
@@ -87,7 +87,7 @@ static void call_free(Call* c) {
 static void wake_tid(uint64_t tid) {
 	if (!tid)
 		return;
-	AA64Thread* t = AuThreadFindByIDSleepList(tid);
+	AuThread* t = AuThreadFindByIDSleepList(tid);
 	if (t)
 		AuThreadMakeReady(t);
 }
@@ -136,7 +136,7 @@ void AuIpcProcessGone(AuProcess* proc) {
 /* sleep the current thread for up to ms; interrupts must be masked by the caller,
  * who restores nothing: the syscall exit path trusts the live state */
 static void ipc_sleep(uint32_t ms) {
-	AA64Thread* thr = AuGetCurrentThread();
+	AuThread* thr = AuGetCurrentThread();
 	AuSleepThread(thr, ms);
 	AuScheduleThread(AA64GetCurrentRegCtx());     /* resumes after the svc */
 }
@@ -255,7 +255,7 @@ static int do_call(AuProcess* proc, IpcCall* r) {
 		return IPC_E_BUSY;
 	if (r->req_len)
 		memcpy(copy, r->req, r->req_len);
-	AA64Thread* thr = AuGetCurrentThread();
+	AuThread* thr = AuGetCurrentThread();
 	uint32_t ms = clamp_ms(r->timeout_ms);
 	ipc_prune_dead();
 
@@ -349,7 +349,7 @@ static int do_wait(AuProcess* proc, IpcWait* r) {
 	if (!ipc_user_ptr(r, sizeof(*r)))
 		return IPC_E_INVAL;
 	uint32_t ms = clamp_ms(r->timeout_ms);
-	AA64Thread* thr = AuGetCurrentThread();
+	AuThread* thr = AuGetCurrentThread();
 	uint64_t daif = read_daif();
 	mask_irqs();
 	Endpoint* e = ep_from_handle(r->handle);
@@ -496,7 +496,7 @@ int AuIpcKCallBegin(const char* name, int pid, int uid, int gid, const void* req
 		return IPC_E_BUSY;
 	if (len)
 		memcpy(copy, req, len);
-	AA64Thread* thr = AuGetCurrentThread();
+	AuThread* thr = AuGetCurrentThread();
 	ipc_prune_dead();
 	uint64_t daif = read_daif();
 	mask_irqs();

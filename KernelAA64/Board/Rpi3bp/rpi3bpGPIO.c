@@ -32,6 +32,7 @@
 #include <Hal/AA64/aa64lowlevel.h>
 #include <Mm/vmmngr.h>
 #include <aucon.h>
+#include <bordoisila_io.h>
 
 #ifdef __TARGET_BOARD_RPI3__
 
@@ -59,11 +60,11 @@
 static volatile uint8_t* gpio_base;
 
 static inline uint32_t gpio_read(uint32_t off) {
-	return *(volatile uint32_t*)(gpio_base + off);
+	return bordoisila_rd32(gpio_base, off);
 }
 
 static inline void gpio_write(uint32_t off, uint32_t val) {
-	*(volatile uint32_t*)(gpio_base + off) = val;
+	bordoisila_wr32(gpio_base, off, val);
 }
 
 /* bank register (n = pin / 32) and bit for a pin */

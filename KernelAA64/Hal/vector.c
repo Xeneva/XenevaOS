@@ -36,12 +36,14 @@
 #include <Hal/AA64/gic.h>
 #include <Drivers/uart.h>
 #include <Drivers/rtcmmio.h>
+#include <bootdiag.h>
 #include <Hal/AA64/sched.h>
 #include <Hal/AA64/aa64percpu.h>
 #include <Sync/bkl.h>
 #include <Hal/AA64/aa64smp.h>
 
-extern bool AuAA64SyscallFast(AA64Registers* regs);
+extern bool AuSyscallFast(AuRegisters* regs);
+extern void AuSyscallHandler(AuRegisters* regs);
 #include <process.h>
 #include <_null.h>
 #include <Mm/vmarea.h>
@@ -86,13 +88,13 @@ void sync_el1_handler(AA64Registers* regs) {
 	__asm__ volatile("mrs %0, spsr_el1" : "=r"(entry_spsr));
 	bool from_el0 = (entry_spsr & 0xC) == 0;
 	/* a handful of syscalls have their own locking and skip the BKL */
-	if (from_el0 && (esr >> 26) == 0x15 && AuAA64SyscallFast(regs))
+	if (from_el0 && (esr >> 26) == 0x15 && AuSyscallFast(regs))
 		return;
 	if (from_el0)
 		AuBKLLock();
 
 	if ((esr >> 26) == 0x15) {
-		AuAA64SyscallHandler(regs);
+		AuSyscallHandler(regs);
 		// enable_irqs();
 		if (from_el0)
 			AuBKLUnlock();
@@ -125,6 +127,8 @@ void sync_el1_handler(AA64Registers* regs) {
 
 	uint32_t dfsc = esr & 0x3F;
 
+	/* no-op once the console is up */
+	AuBootDiagFail();
 	UARTDebugOut("=======Synchronous Exception occured========= \r\n");
 	//AuTextOut("Fault Address (FAR_EL1): %x \r\n", read_far_el1());
 	UARTDebugOut("Fault Address (FAR_EL1): %x \r\n", read_far_el1());
@@ -508,6 +512,7 @@ void irq_el1_handler(AA64Registers* regs) {
 }
 
 void fault_el1_handler(AA64Registers* regs) {
+	AuBootDiagFail();
 	UARTDebugOut("=======Fault Exception occured=========\n");
 	UARTDebugOut("Fault Address (FAR_EL1): %x \n", read_far_el1());
 	UARTDebugOut("Fault Instruction (ELR_EL1): %x \n", read_elr_el1());
@@ -570,7 +575,7 @@ void sync_el0_handler(AA64Registers* regs) {
 	UARTDebugOut("SYNC EL0 Hnalder \r\n");
 	if ((esr >> 26) == 0x15) {
 		AuTextOut("System call trapped %d x30: %x\n", regs->x8, regs->x30);
-		AuAA64SyscallHandler(regs);
+		AuSyscallHandler(regs);
 		return;
 	}
 }

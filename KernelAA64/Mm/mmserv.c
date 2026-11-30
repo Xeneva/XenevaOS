@@ -30,8 +30,8 @@
 **/
 
 #include <process.h>
-#include <Hal/AA64/sched.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/sched.h>
+#include <Hal/lowlevel.h>
 #include <Mm/shm.h>
 #include <Mm/pmmngr.h>
 #include <Mm/vmmngr.h>
@@ -50,7 +50,7 @@
   * @param flags -- shared memory flags
   */
 int CreateSharedMem(uint16_t key, size_t sz, uint8_t flags) {
-	AA64Thread* thr = AuGetCurrentThread();
+	AuThread* thr = AuGetCurrentThread();
 	if (!thr)
 		return -1;
 	AuProcess* proc = AuProcessFindThread(thr);
@@ -71,7 +71,7 @@ int CreateSharedMem(uint16_t key, size_t sz, uint8_t flags) {
  * @param shmflg -- flags to use for protection
  */
 void* ObtainSharedMem(uint16_t id, void* shmaddr, int shmflg) {
-	AA64Thread* thr = AuGetCurrentThread();
+	AuThread* thr = AuGetCurrentThread();
 	if (!thr)
 		return 0;
 	AuProcess* proc = AuProcessFindThread(thr);
@@ -88,7 +88,7 @@ void* ObtainSharedMem(uint16_t id, void* shmaddr, int shmflg) {
  * @param key -- key to search
  */
 void UnmapSharedMem(uint16_t key) {
-	AA64Thread* thr = AuGetCurrentThread();
+	AuThread* thr = AuGetCurrentThread();
 	if (!thr) //some serious memory problem
 		return;
 	AuProcess* proc = AuProcessFindThread(thr);
@@ -111,7 +111,7 @@ uint64_t GetProcessHeapMem(size_t sz) {
 		sz = PAGE_ALIGN(sz);
 	}
 
-	AA64Thread* thr = AuGetCurrentThread();
+	AuThread* thr = AuGetCurrentThread();
 	if (!thr)
 		return -1;
 	AuProcess* proc = AuProcessFindThread(thr);
@@ -122,14 +122,27 @@ uint64_t GetProcessHeapMem(size_t sz) {
 		}
 	}
 
-	if (sz < 0)
-		UARTDebugOut("[GetProcessHeapMem]: dlmalloc is asking to free up pages \r\n");
+	/* sz is unsigned: a negative request (a trim) arrives as a huge size.
+	 * Refuse anything that zero or more than the free memory could not
+	 * cover, before touching a single page -- a loop over such a size used
+	 * to take every free page of the machine with the BKL held */
+	AuPmmStats pmm;
+	AuPmmngrGetStats(&pmm);
+	if (sz == 0 || sz / PAGE_SIZE > pmm.free_pages) {
+		UARTDebugOut("[heap]: refused a %x byte heap request (%d pages free)\r\n", (uint64_t)sz,
+			(uint64_t)pmm.free_pages);
+		return (uint64_t)-1;
+	}
 
 	uint64_t start_addr = (uint64_t)AuGetFreePage(false, (void*)proc->proc_mem_heap);
-	for (int i = 0; i < sz / PAGE_SIZE; i++) {
+	uint64_t pages = sz / PAGE_SIZE;
+	for (uint64_t i = 0; i < pages; i++) {
 		uint64_t phys = (uint64_t)AuPmmngrAllocPageForOwner(AURORA_PAGE_NORMAL, proc->proc_id);
 		if (phys == PMM_INVALID_PHYS) {
-			UARTDebugOut("[heap]: out of pages va=%x\r\n", start_addr + (uint64_t)i * PAGE_SIZE);
+			/* give back what this call took: the caller sees a plain failure */
+			UARTDebugOut("[heap]: out of pages va=%x\r\n", start_addr + i * PAGE_SIZE);
+			if (i)
+				AuFreePages(start_addr, true, i * PAGE_SIZE);
 			return (uint64_t)-1;
 		}
 		if (!AuMapPage(phys, start_addr + i * PAGE_SIZE, PTE_AP_RW_USER | PTE_NORMAL_MEM)) {
@@ -161,7 +174,7 @@ int ProcessHeapUnmap(void* ptr, size_t sz) {
 		sz = PAGE_ALIGN(sz);
 	}
 
-	AA64Thread* thr = AuGetCurrentThread();
+	AuThread* thr = AuGetCurrentThread();
 	if (!thr)
 		return -1;
 	AuProcess* proc = AuProcessFindThread(thr);

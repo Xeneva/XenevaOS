@@ -44,16 +44,20 @@
 #include <string.h>
 #include <stdio.h>
 #include <Board/imx8mp/imx8mp_uart.h>
+#include <bordoisila_io.h>
+#ifdef __TARGET_BUILD_RPI5__
+#include <Board/Rpi5/rpi5.h>
+#endif
 
 uint64_t* uartMMIO;
 bool _uart_mapped = false;
 
 static inline uint32_t uart_read_reg(uint32_t reg_offset) {
-	return *(volatile uint32_t*)((uint64_t)uartMMIO + reg_offset);
+	return bordoisila_rd32((volatile void*)uartMMIO, reg_offset);
 }
 
 static inline void uart_write_reg(uint32_t reg_offset, uint32_t value) {
-	*(volatile uint32_t*)((uint64_t)uartMMIO + reg_offset) = value;
+	bordoisila_wr32((volatile void*)uartMMIO, reg_offset, value);
 }
 
 /**
@@ -120,6 +124,10 @@ void uartPutc(char c) {
 	while (uart0[0x18 / 4] & (1 << 5))
 		;
 	uart0[0] = (uint32_t)(uint8_t)c;
+#ifdef __TARGET_BUILD_RPI5__
+	/* the 40 pin header UART as well, once RP1 is up (rpi5uart.c) */
+	AuRPI5Rp1UartPutc(c);
+#endif
 #endif
 }
 
@@ -140,8 +148,12 @@ extern void AuUartPutString(const char* s);
  */
 static void UARTDebugOut_CallUnlocked(const char* format, void* reg_save_area, void* entry_sp) {
 #ifdef __GNUC__
+	/* x1..x7 sit in the save area; from the 8th argument on, AAPCS64 (and
+	 * Windows ARM64 variadics) pass them on the caller's stack at entry_sp */
 	uint64_t* arg_ptr = (uint64_t*)((uint8_t*)reg_save_area + 8);
-#define AU_VA_ARG(type) ((type)(*arg_ptr++))
+	uint64_t* arg_reg_end = (uint64_t*)((uint8_t*)reg_save_area + 64);
+#define AU_VA_ARG(type)                                                                            \
+	((arg_ptr == arg_reg_end ? (arg_ptr = (uint64_t*)entry_sp) : 0), (type)(*arg_ptr++))
 #else
 	va_list args = ((va_list)reg_save_area + 8);
 #define AU_VA_ARG(type) va_arg(args, type)
@@ -157,7 +169,8 @@ static void UARTDebugOut_CallUnlocked(const char* format, void* reg_save_area, v
 						width += format[i] - '0';
 					}
 				}
-				size_t i = AU_VA_ARG(size_t);
+				/* an int fills only the low half of its slot */
+				size_t i = (uint32_t)AU_VA_ARG(size_t);
 				char buffer[sizeof(size_t) * 8 + 1];
 				//	size_t len
 				if ((int)i < 0) {
@@ -192,7 +205,7 @@ static void UARTDebugOut_CallUnlocked(const char* format, void* reg_save_area, v
 				double x = AU_VA_ARG(double);
 				uartPuts(ftoa(x, 2));
 			} else if (*format == '%') {
-				uartPuts(".");
+				uartPuts("%");
 			} else {
 				char buf[3];
 				buf[0] = '%';
@@ -240,3 +253,20 @@ void UARTDebugOut_Call(const char* format, void* reg_save_area, void* entry_sp) 
 	}
 	restore_daif(d);
 }
+
+/**
+ * @brief UARTDebugOutUser -- SYS_TEXTOUT (_KePrint): print for a user
+ * process. The syscall carries the format and five arguments in x0..x5;
+ * nothing else of the caller's reaches the kernel, so a sixth conversion
+ * or later reads 0 (a %s of it prints nothing) instead of whatever the
+ * kernel stack or a stale register holds, which a %s would dereference.
+ */
+void UARTDebugOutUser(const char* format, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+					  uint64_t a5) {
+	static const uint64_t beyond[32];
+	uint64_t regs[8] = {(uint64_t)format, a1, a2, a3, a4, a5, 0, 0};
+	if (!format)
+		return;
+	UARTDebugOut_Call(format, regs, (void*)beyond);
+}
+

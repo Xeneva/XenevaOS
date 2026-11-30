@@ -24,8 +24,8 @@
 #include <Mm/pmmngr.h>
 #include <Mm/vmmngr.h>
 #include <Drivers/uart.h>
-#include <Hal/AA64/aa64lowlevel.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/lowlevel.h>
+#include <Hal/sched.h>
 #include <Sync/spinlock.h>
 #include <Serv/sysserv.h>
 #include <sndsrv.h>
@@ -56,7 +56,7 @@ static Spinlock px_lock;
 #define PX_CARRY_MAX_AGE_MS 1500
 
 static inline void px_barrier(void) {
-	__asm__ volatile("dmb ish" ::: "memory");
+	au_smp_mb();
 }
 
 static void px_cache_invalidate(void* address, size_t size) {
@@ -149,7 +149,7 @@ static int px_write(uint8_t* buf, size_t len) {
 	px.inflight--;
 	AuReleaseSpinlock(&px_lock);
 	if (pace_ms) {
-		AA64Thread* thr = AuGetCurrentThread();
+		AuThread* thr = AuGetCurrentThread();
 		if (thr) {
 			AuSleepThread(thr, pace_ms);
 			AuScheduleThread(AA64GetCurrentRegCtx());
@@ -212,7 +212,7 @@ static void px_detach(void) {
 				inflight, PX_DETACH_WAIT_MS);
 			warned = true;
 		}
-		__asm__ volatile("yield");
+		au_cpu_relax();
 	}
 	/* the ring's memory is still valid here (it is freed after this returns):
 	 * copy out what the server had not yet consumed */

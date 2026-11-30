@@ -58,5 +58,8 @@ extern bool XEPagingMap(void* vaddr, paddr_t paddr, size_t length, size_t attrib
 
 extern void set_paging_attributes(void* vaddr, size_t length, size_t attrset, size_t attrclear);
 
+/* map physical [0, size) at base; returns the bytes mapped, 0 on failure */
+extern uint64_t XEPagingInstallPhysicalDirectMap(uint64_t base, uint64_t size);
+
 #endif
 

@@ -31,7 +31,7 @@
 #define __SIGNAL_H__
 
 #include <stdint.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/sched.h>
 #if defined(__GNUC__) || defined(__clang__)
 #ifndef __cplusplus
 #include <stdbool.h>
@@ -69,7 +69,7 @@ typedef void(*AuSignalHandler)(int signum);
  * @param thread -- Pointer to destination thread
  * @param sigNum -- signal number
  */
-extern int AuAllocSignal(AA64Thread* thread, int sigNum);
+extern int AuAllocSignal(AuThread* thread, int sigNum);
 
 
 /**
@@ -77,19 +77,19 @@ extern int AuAllocSignal(AA64Thread* thread, int sigNum);
  * signal
  * @param current_thread -- pointer to thread
  */
-extern bool AuSignalDeliver(AA64Thread* current_thread);
+extern bool AuSignalDeliver(AuThread* current_thread);
 
 /**
  * @brief AuSignalDispatch -- dispatch a signal
  * @param thr -- pointer to thread
  */
-extern int AuSignalDispatch(AA64Thread* thr);
+extern int AuSignalDispatch(AuThread* thr);
 
 /**
  * @brief AuSignalInitializeTrampoline -- installs
  * return trampoline code to threads sig return address
  * @param t -- pointer to thread struct
  */
-extern void AuSignalInitializeTrampoline(AA64Thread* t);
+extern void AuSignalInitializeTrampoline(AuThread* t);
 
 #endif

@@ -33,8 +33,8 @@
 #include <stdbool.h>
 #include <Sync/bkl.h>
 #include <Sync/ticketlock.h>
-#include <Hal/AA64/aa64lowlevel.h>
-#include <Hal/AA64/aa64percpu.h>
+#include <Hal/lowlevel.h>
+#include <Hal/percpu.h>
 
 /* see BaseHdr/Sync/bkl.h for the rules */
 
@@ -50,7 +50,7 @@ static volatile uint32_t s_bkl_owner;
 static volatile uint32_t s_bkl_depth;
 
 static inline uint32_t bklMe(void) {
-	return AA64GetCPUNum() + 1;
+	return AuGetCPUNum() + 1;
 }
 
 /*
@@ -64,7 +64,7 @@ static inline uint32_t bklMe(void) {
 #endif
 
 #ifdef BKL_TRACE
-#include <Hal/AA64/sched.h>
+#include <Hal/sched.h>
 #include <Drivers/uart.h>
 
 #define BKL_TRACE_MS	 10
@@ -83,7 +83,7 @@ static inline uint64_t bklMs(uint64_t ticks) {
 
 /* thread names are char[8] and need not be terminated */
 static void bklThreadName(char out[9]) {
-	AA64Thread* t = AuGetCurrentThread();
+	AuThread* t = AuGetCurrentThread();
 	int i = 0;
 	if (t)
 		for (; i < 8 && t->name[i]; i++)
@@ -111,7 +111,7 @@ static void bklTraceTaken(uint64_t waited) {
 		char name[9];
 		bklThreadName(name);
 		UARTDebugOut("[stall]: cpu %d (%s) waited %d ms for the BKL \r\n",
-					 (uint64_t)AA64GetCPUNum(), name, ms);
+					 (uint64_t)AuGetCPUNum(), name, ms);
 	}
 }
 
@@ -123,7 +123,7 @@ static void bklTraceReleased(void) {
 		char name[9];
 		bklThreadName(name);
 		UARTDebugOut("[stall]: cpu %d (%s) held the BKL for %d ms \r\n",
-					 (uint64_t)AA64GetCPUNum(), name, ms);
+					 (uint64_t)AuGetCPUNum(), name, ms);
 	}
 }
 #else

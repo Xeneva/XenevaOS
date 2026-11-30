@@ -29,6 +29,7 @@
 
 #include <Net/socket.h>
 #include <Net/aunet.h>
+#include <Drivers/uart.h>
 #include <Mm/kmalloc.h>
 #include <string.h>
 #include <process.h>
@@ -39,9 +40,9 @@
 #include <Net/arp.h>
 #include <Net/route.h>
 #include <Net/aunet.h>
-#include <Hal/AA64/aa64lowlevel.h>
-#include <Hal/AA64/aa64cpu.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/lowlevel.h>
+#include <Hal/cpu.h>
+#include <Hal/sched.h>
 #include <Drivers/uart.h>
 #include <circbuf.h>
 #include <_null.h>
@@ -531,6 +532,121 @@ static int TCPSendSegment(AuSocket* sock, uint16_t flags, const void* payload, s
 	return 0;
 }
 
+/* ---- retransmission ----
+ *
+ * A send hands each segment to IP once, and nothing below says whether it
+ * left: a driver drops a frame when its queue is full, the air loses one.
+ * So the data stays here (pcb->rtx, from snd_una) until it is acknowledged.
+ * At most TCP_RTX_SEGMENTS segments are in flight, which also keeps a burst
+ * inside a small driver queue. No ACK within rto_us: the whole flight is
+ * sent again and the timeout doubles (up to TCP_RTO_MAX_US); three ACKs
+ * for the same byte: the first segment is sent again at once. The timer is
+ * checked on every send, receive and poll of the socket and on every RX
+ * drain (AuTCPFlushDeferredAcks). Loopback needs none of this. */
+
+static uint32_t TCPRtxCap(TCPControlBlock* pcb) {
+	return (uint32_t)pcb->mss * TCP_RTX_SEGMENTS;
+}
+
+static int TCPIsLoopback(TCPControlBlock* pcb) {
+	AuNetworkDevice* ndev = pcb && pcb->nic ? (AuNetworkDevice*)pcb->nic->device : NULL;
+	return ndev && ndev->type == NETDEV_TYPE_LOOPBACK;
+}
+
+/* bytes this connection may send now: the peer's window, and for a
+ * retransmitting connection the room left in its flight */
+static uint32_t TCPSendRoom(TCPControlBlock* pcb) {
+	uint32_t unacked = pcb->snd_nxt - pcb->snd_una;
+	uint32_t win = pcb->snd_wnd > unacked ? pcb->snd_wnd - unacked : 0;
+	if (pcb->rtx) {
+		uint32_t cap = TCPRtxCap(pcb);
+		uint32_t room = cap > unacked ? cap - unacked : 0;
+		if (win > room)
+			win = room;
+	}
+	return win;
+}
+
+/* send `segments` segments of the unacknowledged data again, from snd_una */
+static void TCPRtxResend(AuSocket* sock, int segments) {
+	TCPControlBlock* pcb = TCPGetPCB(sock);
+	uint32_t saved = pcb->snd_nxt;
+	uint32_t off = 0;
+	int i;
+
+	for (i = 0; i < segments && off < pcb->rtx_len; i++) {
+		uint32_t n = pcb->rtx_len - off;
+		if (n > pcb->mss)
+			n = pcb->mss;
+		/* TCPSendSegment numbers the segment from snd_nxt */
+		pcb->snd_nxt = pcb->snd_una + off;
+		TCPSendSegment(sock, TCP_FLAGS_ACK | TCP_FLAGS_PSH, pcb->rtx + off, n);
+		off += n;
+	}
+	pcb->snd_nxt = saved;
+}
+
+/* the retransmission timer */
+static void TCPRtxCheck(AuSocket* sock) {
+	TCPControlBlock* pcb = TCPGetPCB(sock);
+	uint64_t now;
+
+	if (!pcb || !pcb->rto_at || !pcb->rtx_len)
+		return;
+	if (pcb->state != TCP_STATE_ESTABLISHED && pcb->state != TCP_STATE_CLOSE_WAIT) {
+		pcb->rto_at = 0;
+		return;
+	}
+	now = AuGetCurrentUS();
+	if (now < pcb->rto_at)
+		return;
+	{
+		static int logged;
+		if (logged < 16) {
+			logged++;
+			UARTDebugOut("[tcp]: port %d: retransmitting %d bytes (timeout %d ms) \r\n", sock->sessionPort,
+				pcb->rtx_len, pcb->rto_us / 1000);
+		}
+	}
+	TCPRtxResend(sock, TCP_RTX_SEGMENTS);
+	pcb->rto_us = pcb->rto_us * 2 > TCP_RTO_MAX_US ? TCP_RTO_MAX_US : pcb->rto_us * 2;
+	pcb->rto_at = now + pcb->rto_us;
+}
+
+/* an ACK came in: snd_una moved from old_una (or a duplicate ACK) */
+static void TCPRtxAcked(AuSocket* sock, uint32_t old_una, int duplicate) {
+	TCPControlBlock* pcb = TCPGetPCB(sock);
+	uint32_t d;
+
+	if (!pcb || !pcb->rtx)
+		return;
+	d = pcb->snd_una - old_una;
+	if (d) {
+		if (d > pcb->rtx_len)
+			d = pcb->rtx_len;   /* a SYN or FIN takes a sequence number, no data */
+		memmove(pcb->rtx, pcb->rtx + d, pcb->rtx_len - d);
+		pcb->rtx_len -= d;
+		pcb->dupacks = 0;
+		pcb->rto_us = TCP_RTO_MIN_US;
+		pcb->rto_at = pcb->rtx_len ? AuGetCurrentUS() + pcb->rto_us : 0;
+	} else if (duplicate && pcb->rtx_len && ++pcb->dupacks == 3) {
+		TCPRtxResend(sock, 1);   /* fast retransmit */
+	}
+}
+
+/* the timer for every connection, at most every 10 ms (RX drains) */
+static void TCPRtxSweep(void) {
+	static uint64_t next;
+	uint64_t now = AuGetCurrentUS();
+	int i;
+
+	if (now < next || !tcpSocketList)
+		return;
+	next = now + 10000;
+	for (i = 0; i < (int)tcpSocketList->pointer; i++)
+		TCPRtxCheck((AuSocket*)list_get_at(tcpSocketList, i));
+}
+
 static void TCPSendReset(AuVFSNode* nic, IPv4Header* ip, TCPHeader* tcp, size_t segLen) {
 	AuNetworkDevice* ndev;
 	IPv4Header* ipv4;
@@ -606,6 +722,12 @@ static void TCPFreePCB(TCPControlBlock* pcb) {
 		return;
 	if (pcb->ack_deferred)
 		TCPUnlinkDeferred(pcb);
+	if (pcb->rtx) {
+		kfree(pcb->rtx);
+		pcb->rtx = NULL;
+		pcb->rtx_len = 0;
+		pcb->rto_at = 0;
+	}
 	if (pcb->rxbuf) {
 		AuCircBufFree((CircBuffer*)pcb->rxbuf);
 		pcb->rxbuf = NULL;
@@ -885,6 +1007,8 @@ void AuTCPFlushDeferredAcks(void) {
 		if (pcb->owner && pcb->ack_pending)
 			TCPSendAck(pcb->owner);
 	}
+	/* connections nobody is reading or writing still retransmit */
+	TCPRtxSweep();
 }
 
 int AuTCPAcknowledge(AuVFSNode* nic, AuSocket* sock, IPv4Header* ippack, size_t payloadLen) {
@@ -953,6 +1077,11 @@ int AuTCPReceive(AuSocket* sock, msghdr* msg, int flags) {
 	size_t got = 0;
 	size_t i;
 	int waitall;
+
+	int nb_polled = 0;
+
+	/* a reader waiting for an answer keeps our own data moving */
+	TCPRtxCheck(sock);
 
 	if (!pcb)
 		return -AU_ERR_ENOTSOCK;
@@ -1024,6 +1153,15 @@ int AuTCPReceive(AuSocket* sock, msghdr* msg, int flags) {
 		if (sock->nonblock || (flags & MSG_DONTWAIT)) {
 			if (got)
 				return (int)got;
+			/* a non-blocking reader drains the NIC too, once per call, as
+			 * the blocking path below does: with only the RX interrupt, one
+			 * missed notification leaves its data in the driver's ring */
+			if (!nb_polled) {
+				nb_polled = 1;
+				AuNetRxPoll();
+				if (TCPRxUsed(pcb))
+					continue;
+			}
 			return -AU_ERR_EAGAIN;
 		}
 		if (AuGetCurrentUS() >= deadline) {
@@ -1054,6 +1192,15 @@ int AuTCPSend(AuSocket* sock, msghdr* msg, int flags) {
 	if (!msg || msg->msg_iovlen == 0)
 		return 0;
 
+	/* everything sent off this machine is kept until acknowledged */
+	if (!pcb->rtx && pcb->nic && !TCPIsLoopback(pcb) && pcb->snd_nxt == pcb->snd_una) {
+		pcb->rtx = (uint8_t*)kmalloc(TCPRtxCap(pcb));
+		pcb->rtx_len = 0;
+		pcb->rto_us = TCP_RTO_MIN_US;
+		pcb->rto_at = 0;
+	}
+	TCPRtxCheck(sock);
+
 	deadline = AuGetCurrentUS() + (uint64_t)30000 * 1000ULL;
 
 	for (i = 0; i < msg->msg_iovlen && !timedout; i++) {
@@ -1064,8 +1211,7 @@ int AuTCPSend(AuSocket* sock, msghdr* msg, int flags) {
 		if (!len || !base)
 			continue;
 		while (off < len) {
-			uint32_t unacked = pcb->snd_nxt - pcb->snd_una;
-			uint32_t win = pcb->snd_wnd > unacked ? pcb->snd_wnd - unacked : 0;
+			uint32_t win = TCPSendRoom(pcb);
 			size_t chunk;
 
 			if (pcb->state != TCP_STATE_ESTABLISHED &&
@@ -1078,6 +1224,9 @@ int AuTCPSend(AuSocket* sock, msghdr* msg, int flags) {
 				if (sock->nonblock || (flags & MSG_DONTWAIT)) {
 					if (sent)
 						return (int)sent;
+					/* the ACKs that open the window may be waiting in the NIC */
+					AuNetRxPoll();
+					TCPRtxCheck(sock);
 					return -AU_ERR_EAGAIN;
 				}
 				if (AuGetCurrentUS() >= deadline) {
@@ -1085,11 +1234,9 @@ int AuTCPSend(AuSocket* sock, msghdr* msg, int flags) {
 					break;
 				}
 				AuNetRxPoll();
-				{
-					uint32_t unacked = pcb->snd_nxt - pcb->snd_una;
-					if (pcb->snd_wnd > unacked)
-						continue;
-				}
+				TCPRtxCheck(sock);
+				if (TCPSendRoom(pcb))
+					continue;
 				AuSocketWaitSlice(&sock->tx_wait, AU_SOCKET_WAIT_SLICE_MS);
 				continue;
 			}
@@ -1124,11 +1271,19 @@ int AuTCPSend(AuSocket* sock, msghdr* msg, int flags) {
 					}
 				}
 			}
+			/* the copy goes in first: an ACK can arrive inline */
+			if (pcb->rtx)
+				memcpy(pcb->rtx + pcb->rtx_len, (void*)(base + off), chunk);
 			if (TCPSendSegment(sock, TCP_FLAGS_ACK | TCP_FLAGS_PSH,
 				base + off, chunk) != 0) {
 				if (sent)
 					return (int)sent;
 				return -AU_ERR_EAGAIN;
+			}
+			if (pcb->rtx) {
+				pcb->rtx_len += (uint32_t)chunk;
+				if (!pcb->rto_at)
+					pcb->rto_at = AuGetCurrentUS() + pcb->rto_us;
 			}
 			sent += chunk;
 			off += chunk;
@@ -1704,6 +1859,7 @@ static int AuTCPPoll(AuSocket* sock, int events) {
 	(void)events;
 	if (!pcb)
 		return POLLNVAL;
+	TCPRtxCheck(sock);
 
 	if (pcb->state == TCP_STATE_LISTEN) {
 		if (pcb->acceptq && pcb->acceptq->pointer)
@@ -1815,11 +1971,27 @@ static void TCPHandleEstablished(AuSocket* sock, IPv4Header* pack, TCPHeader* tc
 		return;
 	seq = ntohl(tcp->sequenceNum);
 	ack = ntohl(tcp->ackNum);
+#ifdef TCP_TRACE_PORT
+	{
+		static int traced;
+		if (sock->sessionPort == TCP_TRACE_PORT && traced < 400) {
+			traced++;
+			UARTDebugOut("[tcp-trace] in seq %d len %d ack %d flags %x | rcv_nxt %d una %d \r\n",
+				seq - pcb->irs, (int)payloadLen, ack - pcb->iss, flags, pcb->rcv_nxt - pcb->irs,
+				pcb->snd_una - pcb->iss);
+			UARTDebugOut("[tcp-trace]   nxt %d wnd %d rxfree %d \r\n", pcb->snd_nxt - pcb->iss, pcb->snd_wnd,
+				(int)TCPRxFree(pcb));
+		}
+	}
+#endif
 
 	if (flags & TCP_FLAGS_ACK) {
+		uint32_t old_una = pcb->snd_una;
 		if ((int32_t)(ack - pcb->snd_una) > 0 && (int32_t)(pcb->snd_nxt - ack) >= 0)
 			pcb->snd_una = ack;
 		pcb->snd_wnd = (uint32_t)ntohs(tcp->window) << pcb->snd_wscale;
+		TCPRtxAcked(sock, old_una, payloadLen == 0 && ack == old_una &&
+			!(flags & (TCP_FLAGS_SYN | TCP_FLAGS_FIN)));
 		AuSocketWakeTx(sock);
 
 		if (pcb->state == TCP_STATE_SYN_RECEIVED && ack == pcb->snd_nxt) {
@@ -1839,14 +2011,37 @@ static void TCPHandleEstablished(AuSocket* sock, IPv4Header* pack, TCPHeader* tc
 	if (pcb->state == TCP_STATE_SYN_SENT)
 		return;
 
+	/* a retransmission that starts before rcv_nxt (the peer cut its
+	 * segments differently, or our ACK was lost): keep only the new tail.
+	 * Dropping it whole would stall a stream whose resend never starts
+	 * exactly at rcv_nxt */
+	if (payloadLen && (int32_t)(pcb->rcv_nxt - seq) > 0 &&
+		(int32_t)(seq + (uint32_t)payloadLen - pcb->rcv_nxt) > 0) {
+		uint32_t skip = pcb->rcv_nxt - seq;
+		payload += skip;
+		payloadLen -= skip;
+		seq = pcb->rcv_nxt;
+	}
 	if (payloadLen) {
 		if (seq != pcb->rcv_nxt) {
+			static int logged;
+			if (logged < 16) {
+				logged++;
+				UARTDebugOut("[tcp]: port %d: segment at %d dropped, expected %d (len %d) \r\n",
+					sock->sessionPort, seq - pcb->irs, pcb->rcv_nxt - pcb->irs, (int)payloadLen);
+			}
 			TCPSendAck(sock);
 			return;
 		}
 		/* A short accept would ACK bytes the buffer did not keep. Refuse
 		 * the segment and advertise the space that is actually free. */
 		if (TCPRxFree(pcb) < payloadLen) {
+			static int refused;
+			if (refused < 16) {
+				refused++;
+				UARTDebugOut("[tcp]: port %d: segment refused, %d bytes free \r\n", sock->sessionPort,
+					(int)TCPRxFree(pcb));
+			}
 			needAck = 1;
 		} else {
 			wrote = TCPWriteRx(pcb, payload, payloadLen);

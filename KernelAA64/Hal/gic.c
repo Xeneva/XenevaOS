@@ -250,6 +250,15 @@ void GICv2MInitialize() {
 uint32_t GICVerifyVersion() {
 #ifdef __TARGET_BOARD_QEMU_VIRT__
 	return GIC_VERSION_2;
+#elif defined(__TARGET_BUILD_RPI5__)
+	/* BCM2712: GIC-400, a GICv2 with a 4 KiB distributor frame. GICD_PIDR2
+	 * below is the GICv3 offset in a 64 KiB frame: on the Pi 5 it lands
+	 * past the end of the peripheral window (0x10_8000_8FE8) and the read
+	 * faults. The GICv2 PIDR2 sits at 0xFE8; it only confirms what the
+	 * board already says. */
+	uint32_t pidr2 = gic_inl_(GICD(__gic), 0xFE8);
+	UARTDebugOut("[aurora]: using GICv2 (GIC-400, PIDR2 %x) \r\n", pidr2);
+	return GIC_VERSION_2;
 #else
 	uint32_t pidr2 = gic_inl_(GICD(__gic), GICD_PIDR2);
 	uint32_t archrev = GICD_PIDR2_ARCHREV(pidr2);
@@ -390,6 +399,12 @@ void GICInitialize() {
 	__gic.gicRPhys = 0x080A0000ULL;
 	__gic.spiBase = 80;
 	__gic.spiCount = 64;
+#elif defined(__TARGET_BUILD_RPI5__)
+	/* BCM2712: GIC-400 (GICv2) in the peripheral window. TF-A leaves every
+	 * interrupt in Group 1 and the kernel runs Non-secure, so the GICv2
+	 * path below drives it as is (IGROUPR is RAZ/WI from this side) */
+	__gic.gicDPhys = GIC_DIST;
+	__gic.gicCPhys = GIC_CPU;
 #endif
 
 	/* if not found, go for device tree , because the kernel might get booted
@@ -817,6 +832,11 @@ uint32_t GICReadIAR() {
 	uint32_t iar = 0;
 	if (__gic.version >= GIC_VERSION_3)
 		iar = gic_read_intid();
+	else if (!__gic.gicCMMIO)
+		/* an IRQ before GICInitialize mapped the CPU interface (the boot
+		 * path unmasks briefly in AA64CpuInitialize): report spurious
+		 * instead of reading address 0x0C, TF-A's memory on the Pi 5 */
+		return 1023;
 	else
 		iar = *(volatile uint32_t*)(GICC(__gic) + 0x0C);
 	return iar;

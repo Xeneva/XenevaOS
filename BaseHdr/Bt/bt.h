@@ -44,6 +44,65 @@
 #define BT_A2DP      0x420A
 #define BT_FORGET    0x420B
 
+/* Maibra over Bluetooth (Process/maibrad): one L2CAP channel on PSM 0x1001
+ * to another Xeneva device found by its LE advertisement. ENABLE, CONNECT
+ * and CLOSE run on bthost (BtMbrCtl); PEERS, STATUS, SEND and RECV run on
+ * the caller and never block. */
+#define BT_MBR_ENABLE  0x4210   /* BtMbrCtl.name: advertise as a Maibra device, scan for others */
+#define BT_MBR_PEERS   0x4211   /* BtMbrPeers: Maibra devices heard in the last 10 s          */
+#define BT_MBR_CONNECT 0x4212   /* BtMbrCtl.addr: link + channel to that device               */
+#define BT_MBR_CLOSE   0x4213   /* close the channel (and the link if it was ours)            */
+#define BT_MBR_STATUS  0x4214   /* BtMbrStatus                                                */
+#define BT_MBR_SEND    0x4215   /* BtMbrIo: queue bytes, done = how many fitted (may be 0)    */
+#define BT_MBR_RECV    0x4216   /* BtMbrIo: take received bytes, done = how many              */
+
+#define BT_MBR_NAME      16
+#define BT_MBR_MAX_PEERS 8
+
+#define BT_MBR_ST_IDLE    0
+#define BT_MBR_ST_OPENING 1
+#define BT_MBR_ST_OPEN    2
+#define BT_MBR_DIR_OUT    1     /* we connected                                              */
+#define BT_MBR_DIR_IN     2     /* the other device connected to us                         */
+
+typedef struct _bt_mbr_peer_ {
+	uint8_t addr[6];
+	int8_t rssi;                  /* dBm, smoothed */
+	uint8_t reserved;
+	uint32_t age_ms;              /* since the last advertisement */
+	char name[BT_MBR_NAME];
+} BtMbrPeer;
+
+typedef struct _bt_mbr_peers_ {
+	uint32_t count;
+	uint32_t reserved;
+	BtMbrPeer peers[BT_MBR_MAX_PEERS];
+} BtMbrPeers;
+
+typedef struct _bt_mbr_ctl_ {
+	uint8_t addr[6];
+	uint16_t reserved;
+	char name[BT_MBR_NAME];
+	int32_t status;               /* BT_OK or BT_ERR */
+	char msg[40];
+} BtMbrCtl;
+
+typedef struct _bt_mbr_status_ {
+	uint32_t state;               /* BT_MBR_ST_* */
+	uint32_t dir;                 /* BT_MBR_DIR_* */
+	uint32_t gen;                 /* bumped whenever a channel opens */
+	uint8_t peer[6];
+	uint16_t mtu;
+} BtMbrStatus;
+
+typedef struct _bt_mbr_io_ {
+	void* buf;
+	uint32_t len;
+	uint32_t gen;                 /* the channel this I/O is for (BtMbrStatus.gen) */
+	uint32_t done;
+	int32_t closed;               /* 1: that channel is gone, nothing more will come */
+} BtMbrIo;
+
 #define BT_OK            0
 #define BT_ERR           1
 #define BT_NEED_CONFIRM  2
@@ -121,6 +180,13 @@ extern void AuVirtioBtInitialize(uint64_t device, int bus, int dev, int func);
 AU_BT_LINKAGE AU_BT_EXPORT void AuBtSetLocalName(const char* name);
 
 /*
+ * AuBtSetAutoAudio -- for boards without a console: bthost pairs the first
+ * headset found in pairing mode, starts A2DP on it and reconnects it when
+ * the link drops. Call before AuBtH4UartReady.
+ */
+AU_BT_LINKAGE AU_BT_EXPORT void AuBtSetAutoAudio(int on);
+
+/*
  * AuBtH4UartReady -- hand an already programmed PL011 (baud rate, flow
  * control, controller firmware loaded) to the host stack as an H4
  * transport. Runs controller bring-up on the calling thread (which must
@@ -128,5 +194,12 @@ AU_BT_LINKAGE AU_BT_EXPORT void AuBtSetLocalName(const char* name);
  * Returns 0 on success, -1 if a transport is already attached.
  */
 AU_BT_LINKAGE AU_BT_EXPORT int AuBtH4UartReady(volatile uint32_t* pl011);
+
+/*
+ * AuBtH4UartReadyNs16550 -- same, for a 16550-style UART with 32-bit
+ * registers 4 bytes apart (Pi 5 "brcm,bcm7271-uart"), already programmed
+ * with auto RTS/CTS flow control.
+ */
+AU_BT_LINKAGE AU_BT_EXPORT int AuBtH4UartReadyNs16550(volatile uint32_t* regs);
 
 #endif

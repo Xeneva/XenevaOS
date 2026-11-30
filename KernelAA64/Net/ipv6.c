@@ -44,7 +44,7 @@
 #include <Mm/kmalloc.h>
 #include <Drivers/uart.h>
 #include <string.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/sched.h>
 
 uint16_t IPv6PseudoChecksum(const ip6_addr* src, const ip6_addr* dst,
 	uint32_t length, uint8_t nextHeader, const void* data, size_t dataLen) {

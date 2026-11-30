@@ -33,9 +33,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <sys/mman.h>
-#if defined(ARCH_ARM64)
-#include <arm_neon.h>
-#endif
+#include <xe_neon.h>
 
 #define PAPERFLY_HIDE_MS   520.0f /* roll up and fly out */
 #define PAPERFLY_SHOW_MS   560.0f /* fly in and unroll */
@@ -404,7 +402,7 @@ uint32_t DeodhaiPaperFlyTexel(const PaperFly* fly, const PaperColumn* col, int v
  */
 void DeodhaiPaperFlyShadeRun(uint32_t* run, const uint8_t* shade, int n) {
 	int i = 0;
-#if defined(ARCH_ARM64)
+#ifdef XE_NEON
 	static const uint8_t spread[16] = {0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3};
 	static const uint8_t alpha[16] = {0, 0, 0, 0xFF, 0, 0, 0, 0xFF, 0, 0, 0, 0xFF, 0, 0, 0, 0xFF};
 	const uint8x16_t vspread = vld1q_u8(spread);

@@ -30,7 +30,7 @@
 **/
 
 #include <aurora.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 #include <Drivers/uart.h>
 #include <Mm/vmmngr.h>
 #include "imx8mp_hdmi_tx_c.h"

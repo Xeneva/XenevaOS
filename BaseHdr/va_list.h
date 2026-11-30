@@ -30,7 +30,7 @@
 #ifndef __VA_LIST_H__
 #define __VA_LIST_H__
 
-#ifdef __GNUC__
+#if defined(__GNUC__) || (defined(__clang__) && (defined(ARCH_X64) || defined(__x86_64__)))
 #include <stdarg.h>
 typedef va_list _va_list_;
 #else

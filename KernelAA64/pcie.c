@@ -35,12 +35,14 @@
 #include <dtb.h>
 #include <aucon.h>
 #include <Hal/AA64/qemu.h>
-#include <Hal/AA64/gic.h>
+#include <Hal/irqctl.h>
 #include <Mm/vmmngr.h>
 #include <kernelAA64.h>
 #include <Hal/basicacpi.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 #include <Drivers/uart.h>
+#include <Board/Rpi5/rpi5_pcie.h>
+#include <Board/Rpi5/rpi5.h>
 
 #define QEMU_VIRT_ECAM_BASE 0x3f000000
 
@@ -48,6 +50,7 @@ static uint64_t _ecamAddress;
 static uint32_t _ecamBuses;	/* ECAM window size in 1 MiB bus strides, 0 = unknown */
 static bool _pcieInitialized;
 
+#ifndef ARCH_X64
 static int _pcie_check_and_map_dtb() {
 	AuTextOut("[aurora]: pcie getting ecam from dtb \r\n");
 	uint32_t* pcie = AuDeviceTreeGetNode("pcie");
@@ -90,6 +93,10 @@ static bool _pcie_use_hard_code_ecam() {
 	_ecamBuses = 0x1000000 >> 20;
 #elif __TARGET_BOARD_RPI3__
 	_ecamAddress = 0;
+#elif __TARGET_BUILD_RPI5__
+	/* BCM2712 PCIe (RP1 sits behind it) is a Broadcom STB root complex,
+	 * not ECAM; it gets its own driver later */
+	_ecamAddress = 0;
 #elif __TARGET_BOARD_IMX8MP_VERDIN_DAHLIA__
 	_ecamAddress = 0;
 #endif
@@ -100,12 +107,47 @@ static bool _pcie_use_hard_code_ecam() {
 	} else
 		return 1;
 }
+#endif
+
 /**
  * @brief AA64PCIeInitialize -- intialize pcie subsystem
  */
 void AA64PCIeInitialize() {
+#ifdef ARCH_X64
+	/* PC: the ECAM window is the ACPI MCFG's first allocation, mapped
+	 * whole so AuPCIEGetDevice stays a plain offset computation */
+	if (AuACPIPCIESupported() && AuACPIGetMCFG()) {
+		acpiMcfg* mcfg = AuACPIGetMCFG();
+		acpiMcfgAlloc* allocs = MEM_AFTER(acpiMcfgAlloc*, mcfg);
+		uint32_t buses = (uint32_t)allocs->endBusNum - allocs->startBusNum + 1;
+		uint64_t window = (uint64_t)AuMapMMIO(
+			allocs->baseAddress + ((uint64_t)allocs->startBusNum << 20), (size_t)buses * 256);
+		/* bus numbers index the window from its start bus */
+		_ecamAddress = window - ((uint64_t)allocs->startBusNum << 20);
+		_ecamBuses = allocs->endBusNum + 1;
+		_pcieInitialized = 1;
+		AuTextOut("[aurora]: PCIe ECAM %x, buses %d-%d \r\n", allocs->baseAddress,
+				  allocs->startBusNum, allocs->endBusNum);
+		return;
+	}
+	AuTextOut("[aurora]: no ACPI MCFG, PCIe is not available \r\n");
+	_pcieInitialized = 0;
+	return;
+#else
 	bool _use_hard_code_ = false;
 	bool _use_acpi = false;
+
+#ifdef __TARGET_BUILD_RPI5__
+	/* BCM2712: Broadcom STB root complex, config space through an index
+	 * register (Board/Rpi5/rpi5PCIe.c) instead of ECAM: two buses, the
+	 * root port and RP1 */
+	_pcieInitialized = AuRPI5PCIeInitialize();
+	_ecamBuses = _pcieInitialized ? 2 : 0;
+	/* RP1 is reachable: the header UART takes over the serial log */
+	if (_pcieInitialized)
+		AuRPI5Rp1UartInitialize();
+	return;
+#endif
 
 	if (_pcie_check_and_map_dtb()) {
 		AuTextOut("[aurora]: could not get pcie ecam from device tree blob \r\n");
@@ -135,6 +177,7 @@ void AA64PCIeInitialize() {
 	AuTextOut("[aurora]: Ponta Bhaat khuwa ge \r\n");
 	_pcieInitialized = 0;
 	return;
+#endif
 }
 
 bool AuIsPCIeInitialized() {
@@ -167,6 +210,9 @@ uint64_t AuPCIEGetDevice(uint16_t seg, int bus, int dev, int func) {
 		return 0;
 	if (func > 8)
 		return 0;
+#ifdef __TARGET_BUILD_RPI5__
+	return AuRPI5PCIeConfigAddress(bus, dev, func);
+#endif
 	uint64_t addr = 0;
 	if (_ecamAddress != 0) {
 		addr = _ecamAddress + ((bus << 20) | (dev << 15) | (func << 12));
@@ -200,6 +246,10 @@ uint32_t AuPCIERead(uint64_t device, int reg, int bus, int dev, int func) {
 	uint64_t result = 0;
 	if (!device)
 		return 0xFFFFFFFF;
+#ifdef __TARGET_BUILD_RPI5__
+	/* one shared config window behind an index: select this device */
+	AuRPI5PCIeSelect(bus, dev, func);
+#endif
 
 	int size = 0;
 	switch (reg) {
@@ -298,6 +348,10 @@ uint64_t AuPCIERead64(uint64_t device, int reg, int size, int bus, int dev, int 
 	uint64_t result = 0;
 	if (!device)
 		return 0xFFFFFFFFFFFFFFFF;
+#ifdef __TARGET_BUILD_RPI5__
+	/* one shared config window behind an index: select this device */
+	AuRPI5PCIeSelect(bus, dev, func);
+#endif
 	if (size == 1) {
 		result = *RAW_OFFSET(volatile uint8_t*, device, reg);
 		return result;
@@ -324,6 +378,10 @@ uint64_t AuPCIERead64(uint64_t device, int reg, int size, int bus, int dev, int 
 void AuPCIEWrite(uint64_t device, int reg, uint32_t val, int bus, int dev, int func) {
 	if (!device)
 		return;
+#ifdef __TARGET_BUILD_RPI5__
+	/* one shared config window behind an index: select this device */
+	AuRPI5PCIeSelect(bus, dev, func);
+#endif
 	reg = reg;
 	int size = 0;
 	switch (reg) {
@@ -408,6 +466,10 @@ void AuPCIEWrite(uint64_t device, int reg, uint32_t val, int bus, int dev, int f
 void AuPCIEWrite64(uint64_t device, int reg, int size, uint64_t val, int bus, int dev, int func) {
 	if (!device)
 		return;
+#ifdef __TARGET_BUILD_RPI5__
+	/* one shared config window behind an index: select this device */
+	AuRPI5PCIeSelect(bus, dev, func);
+#endif
 	if (size == 1) {
 		*RAW_OFFSET(volatile uint8_t*, device, reg) = (uint8_t)val;
 	} else if (size == 2) {

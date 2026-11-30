@@ -2835,10 +2835,12 @@ static void FilesRelayout(void) {
 
 	/* ChCreateWindow places close / maximize / minimize once; keep them
 	 * glued to the right edge (created in that order, 20px apart) */
-	for (unsigned i = 0; i < win->GlobalControls->pointer; i++) {
-		ChWinGlobalControl* ctl = (ChWinGlobalControl*)list_get_at(win->GlobalControls, i);
-		if (ctl)
-			ctl->x = W - 25 - 20 * (int)i;
+	if (ChWindowGetStyle(win) == WINDOW_STYLE_DEFAULT) {
+		for (unsigned i = 0; i < win->GlobalControls->pointer; i++) {
+			ChWinGlobalControl* ctl = (ChWinGlobalControl*)list_get_at(win->GlobalControls, i);
+			if (ctl)
+				ctl->x = W - 25 - 20 * (int)i;
+		}
 	}
 
 	FilesApplySidebarVisibility(W);

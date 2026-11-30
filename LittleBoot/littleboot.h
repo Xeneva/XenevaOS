@@ -30,7 +30,8 @@
 #ifndef __LITTLE_BOOT_H__
 #define __LITTLE_BOOT_H__
 
-/*for now, I only have QEMU */
+/* board selection: the Makefile passes -D__TARGET_BUILD_RPI5__ for
+ * BOARD=rpi5, everything else is the Raspberry Pi 3B/3B+ build */
 #define RASPBERRY_PI 1
 
  typedef unsigned long long uint64_t;
@@ -48,6 +49,32 @@
 
 #ifdef QEMU
 #define UART_BASE 0x09000000
+#elif defined(__TARGET_BUILD_RPI5__)
+/* Raspberry Pi 5 (BCM2712): every peripheral sits above 64 GiB, see
+ * BaseHdr/Board/Rpi5/bcm2712.h. The serial console is the PL011 behind
+ * the 3-pin debug connector between the micro-HDMI ports; the GPIO14/15
+ * UART belongs to the RP1, which is behind PCIe and not up yet. */
+#include <Board/Rpi5/bcm2712.h>
+#define UART_BASE BCM2712_UART10_BASE
+#define UART0_DR   ((volatile uint32_t*)(UART_BASE + 0x00))
+#define UART0_FR   ((volatile uint32_t*)(UART_BASE + 0x18))
+#define UART0_IBRD ((volatile uint32_t*)(UART_BASE + 0x24))
+#define UART0_FBRD ((volatile uint32_t*)(UART_BASE + 0x28))
+#define UART0_LCRH ((volatile uint32_t*)(UART_BASE + 0x2C))
+#define UART0_CR   ((volatile uint32_t*)(UART_BASE + 0x30))
+#define UART0_IMSC ((volatile uint32_t*)(UART_BASE + 0x38))
+#define UART0_ICR  ((volatile uint32_t*)(UART_BASE + 0x44))
+#define UART0_FR_BUSY (1 << 3)
+#define UART0_FR_TXFF (1 << 5)
+#define UART0_CR_UARTEN (1 << 0)
+#define UART0_CR_TXE (1 << 8)
+#define UART0_CR_RXE (1 << 9)
+#define UART0_LCRH_FEN (1 << 4)
+#define UART0_LCRH_WLEN8 (3 << 5)
+
+/* VideoCore property mailbox; messages carry bus addresses */
+#define LB_MBOX_BASE BCM2712_MBOX_BASE
+#define LB_MBOX_BUS_ALIAS BCM2712_VC_BUS_ALIAS
 #elif RASPBERRY_PI
 #define MMIO_BASE 0x3F000000
 #define UART_BASE (0x3F000000 + 0x201000)
@@ -75,6 +102,11 @@
 #define AUX_MU_CNTL ((volatile uint32_t*)(AUX_BASE + 0x60))
 #define AUX_MU_BAUD ((volatile uint32_t*)(AUX_BASE + 0x68))
 #define AUX_MU_LSR_TX_EMPTY (1 << 5)
+
+/* VideoCore property mailbox; the Pi 3 firmware takes the ARM
+ * physical address of the message as is */
+#define LB_MBOX_BASE (MMIO_BASE + 0x0000B880)
+#define LB_MBOX_BUS_ALIAS 0
 #endif
 
 #define UARTFR (UART_BASE + 0x18)
@@ -93,7 +125,9 @@ typedef struct {
     uint32_t size_dt_struct;
 }fdt_header_t;
 
-#define MAX_MEMORY_REGN 8
+/* usable RAM regions handed to the kernel: the Pi 5 firmware reports
+ * SDRAM as several ranges, each cut further by reservations */
+#define MAX_MEMORY_REGN 16
 
 typedef struct {
     uint64_t base;
@@ -136,6 +170,12 @@ extern void LBUartPrintInt(uint64_t value);
  * LBExceptionSetup -- install exception handlers
  */
 extern void LBExceptionSetup();
+
+/*
+ * LBDiagFail -- paint the HDMI progress strip red: boot failed
+ * (no-op until a framebuffer exists)
+ */
+extern void LBDiagFail();
 
 
 #endif

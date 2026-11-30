@@ -38,9 +38,7 @@
 #include "color.h"
 #include <math.h>
 #include FT_FREETYPE_H
-#if defined(ARCH_ARM64)
-#include <arm_neon.h>
-#endif
+#include <xe_neon.h>
 
 #ifndef _USE_FREETYPE
 /* our libc only has acosf (float), no acos (double). stb hides STBTT_cos
@@ -52,6 +50,7 @@
 #define STBTT_assert(x) ((void)0)
 #define STB_TRUETYPE_IMPLEMENTATION
 #include "stb_truetype.h"
+#include <hb.h>
 #endif
 
 #ifndef _USE_FREETYPE
@@ -60,6 +59,11 @@ static void ChFontClearGlyphCache(ChFont* font) {
 		if (font->glyphCache[i].bitmap)
 			stbtt_FreeBitmap(font->glyphCache[i].bitmap, NULL);
 		memset(&font->glyphCache[i], 0, sizeof(font->glyphCache[i]));
+	}
+	for (int i = 0; i < CH_FONT_HB_CACHE; ++i) {
+		if (font->hbGlyphs[i].bitmap)
+			stbtt_FreeBitmap(font->hbGlyphs[i].bitmap, NULL);
+		memset(&font->hbGlyphs[i], 0, sizeof(font->hbGlyphs[i]));
 	}
 }
 
@@ -104,7 +108,7 @@ static inline uint32_t ChFontBlendCoverage(uint32_t dst, uint32_t src, uint8_t c
 	return 0xFF000000U | (red << 16) | (green << 8) | blue;
 }
 
-#if defined(ARCH_ARM64)
+#ifdef XE_NEON
 /* Blend atlas coverage four pixels at a time on the compositor's hot text path. --axiss */
 static void
 ChFontBlendFour(uint32_t* dest, uint16x4_t cov, uint16x4_t cr, uint16x4_t cg, uint16x4_t cb) {
@@ -126,7 +130,7 @@ ChFontBlendFour(uint32_t* dest, uint16x4_t cov, uint16x4_t cr, uint16x4_t cg, ui
 static void
 ChFontBlitCoverageRow(uint32_t* dest, const uint8_t* source, int width, uint32_t color) {
 	int x = 0;
-#if defined(ARCH_ARM64)
+#ifdef XE_NEON
 	uint32x4_t color4 = vdupq_n_u32(0xFF000000U | (color & 0x00FFFFFFU));
 	uint16x4_t cr = vdup_n_u16((color >> 16) & 0xFF);
 	uint16x4_t cg = vdup_n_u16((color >> 8) & 0xFF);
@@ -258,12 +262,16 @@ static int ChFontBlitBaked(ChCanvas* canv,
 	return 1;
 }
 
-static void ChFontBlitGlyph(ChCanvas* canv,
-							const ChFontGlyphCacheEntry* glyph,
-							int penx,
-							int peny,
-							uint32_t color,
-							const ChRect* clip) {
+/* clampPen: keep a negative side bearing from painting over the previous
+ * glyph (per-character drawing); shaped text places marks left of their
+ * origin on purpose, so the HarfBuzz path passes 0 */
+static void ChFontBlitGlyphEx(ChCanvas* canv,
+							  const ChFontGlyphCacheEntry* glyph,
+							  int penx,
+							  int peny,
+							  uint32_t color,
+							  const ChRect* clip,
+							  int clampPen) {
 	if (!glyph->bitmap || glyph->width <= 0 || glyph->height <= 0)
 		return;
 
@@ -274,7 +282,7 @@ static void ChFontBlitGlyph(ChCanvas* canv,
 	/* A negative side bearing paints this glyph over the previous one.
 	 * Keep the ink at the pen. right stays the original edge so the
 	 * source index does not read past the bitmap. */
-	if (left < penx)
+	if (clampPen && left < penx)
 		left = penx;
 	int clipLeft = 0;
 	int clipTop = 0;
@@ -307,6 +315,97 @@ static void ChFontBlitGlyph(ChCanvas* canv,
 		uint32_t* destination = canv->buffer + y * canv->canvasWidth + left;
 		ChFontBlitCoverageRow(destination, source, right - left, color);
 	}
+}
+
+static void ChFontBlitGlyph(ChCanvas* canv,
+							const ChFontGlyphCacheEntry* glyph,
+							int penx,
+							int peny,
+							uint32_t color,
+							const ChRect* clip) {
+	ChFontBlitGlyphEx(canv, glyph, penx, peny, color, clip, 1);
+}
+
+/* ---- HarfBuzz: text that is not plain ASCII is shaped (glyph choice,
+ * reordering, marks, ligatures, kerning) and drawn by glyph id ---- */
+
+static int ChFontIsAscii(const char* s) {
+	for (; *s; ++s)
+		if ((unsigned char)*s >= 0x80)
+			return 0;
+	return 1;
+}
+
+static int ChFontHBReady(ChFont* font) {
+	if (font->hbFont && font->hbBuffer)
+		return 1;
+	hb_blob_t* blob = hb_blob_create((const char*)font->buffer, (unsigned int)font->fileSz,
+		HB_MEMORY_MODE_READONLY, NULL, NULL);
+	hb_face_t* face = hb_face_create(blob, 0);
+	hb_blob_destroy(blob);
+	hb_font_t* hf = hb_font_create(face);   /* scale = units per em: positions in font units */
+	hb_face_destroy(face);
+	hb_buffer_t* hbuf = hb_buffer_create();
+	if (!hf || !hbuf || !hb_buffer_allocation_successful(hbuf)) {
+		hb_font_destroy(hf);
+		hb_buffer_destroy(hbuf);
+		return 0;
+	}
+	font->hbFont = hf;
+	font->hbBuffer = hbuf;
+	return 1;
+}
+
+static ChFontGlyphCacheEntry* ChFontGetGlyphById(ChFont* font, uint32_t gid) {
+	uint32_t slot = gid % CH_FONT_HB_CACHE;
+	ChFontGlyphCacheEntry* glyph = &font->hbGlyphs[slot];
+	if (glyph->loaded && font->hbGlyphIds[slot] == gid)
+		return glyph;
+	if (glyph->bitmap)
+		stbtt_FreeBitmap(glyph->bitmap, NULL);
+	memset(glyph, 0, sizeof(*glyph));
+	int width = 0, height = 0, xOffset = 0, yOffset = 0;
+	glyph->bitmap = stbtt_GetGlyphBitmap(&font->stbFont, font->stbScale, font->stbScale, (int)gid, &width,
+										 &height, &xOffset, &yOffset);
+	glyph->width = (int16_t)width;
+	glyph->height = (int16_t)height;
+	glyph->xOffset = (int16_t)xOffset;
+	glyph->yOffset = (int16_t)yOffset;
+	glyph->loaded = 1;
+	font->hbGlyphIds[slot] = gid;
+	return glyph;
+}
+
+static int ChFontRound(float v) {
+	return v >= 0 ? (int)(v + 0.5f) : -(int)(-v + 0.5f);
+}
+
+/* shape string; draw it when canv is set. Returns its width in pixels, -1
+ * when HarfBuzz is not usable (the caller falls back to per-byte drawing) */
+static int ChFontShapeRun(
+	ChCanvas* canv, ChFont* font, const char* string, int penx, int peny, uint32_t color, const ChRect* clip) {
+	if (!ChFontHBReady(font))
+		return -1;
+	hb_buffer_t* hbuf = (hb_buffer_t*)font->hbBuffer;
+	hb_buffer_clear_contents(hbuf);
+	hb_buffer_add_utf8(hbuf, string, -1, 0, -1);
+	hb_buffer_guess_segment_properties(hbuf);
+	hb_shape((hb_font_t*)font->hbFont, hbuf, NULL, 0);
+	unsigned int count = 0;
+	hb_glyph_info_t* info = hb_buffer_get_glyph_infos(hbuf, &count);
+	hb_glyph_position_t* pos = hb_buffer_get_glyph_positions(hbuf, &count);
+	float scale = font->stbScale;
+	int32_t x = 0;   /* font units, glyphs in visual order */
+	for (unsigned int i = 0; i < count; ++i) {
+		if (canv) {
+			ChFontGlyphCacheEntry* glyph = ChFontGetGlyphById(font, info[i].codepoint);
+			int gx = penx + ChFontRound((x + pos[i].x_offset) * scale);
+			int gy = peny - ChFontRound(pos[i].y_offset * scale);
+			ChFontBlitGlyphEx(canv, glyph, gx, gy, color, clip, 0);
+		}
+		x += pos[i].x_advance;
+	}
+	return ChFontRound(x * scale);
 }
 #endif
 
@@ -557,6 +656,8 @@ void ChFontDrawText(
 	}
 #else
 	if (!font)
+		return;
+	if (!ChFontIsAscii(string) && ChFontShapeRun(canv, font, string, penx, peny, color, NULL) >= 0)
 		return;
 	int prevCp = 0;
 	while (*string) {
@@ -883,6 +984,11 @@ int64_t ChFontGetWidth(ChFont* font, char* string) {
 #else
 	if (!font)
 		return -1;
+	if (!ChFontIsAscii(string)) {
+		int shaped = ChFontShapeRun(NULL, font, string, 0, 0, 0, NULL);
+		if (shaped >= 0)
+			return shaped;
+	}
 	int64_t width = 0;
 	int prevCp = 0;
 	while (*string) {
@@ -1158,6 +1264,8 @@ int ChFontDrawTextClipped(
 		return 1;
 	if (!limit)
 		return 1;
+	if (!ChFontIsAscii(string) && ChFontShapeRun(canv, font, string, penx, peny, color, limit) >= 0)
+		return 0;
 
 	int prevCp = 0;
 	while (*string) {
@@ -1192,6 +1300,8 @@ int ChFontClose(ChFont* font) {
 #ifndef _USE_FREETYPE
 	ChFontClearGlyphCache(font);
 	ChFontFreeAtlas(font);
+	hb_buffer_destroy((hb_buffer_t*)font->hbBuffer);
+	hb_font_destroy((hb_font_t*)font->hbFont);
 #endif
 	_KeUnmapSharedMem(font->key);
 	free(font);

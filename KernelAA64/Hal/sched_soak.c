@@ -18,8 +18,8 @@
 **/
 
 #include <stdint.h>
-#include <Hal/AA64/sched.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/sched.h>
+#include <Hal/lowlevel.h>
 #include <Drivers/uart.h>
 #include <timer.h>
 #include <_null.h>
@@ -44,7 +44,7 @@ static void soak_spin_us(uint64_t us) {
 	(void)spin;
 }
 
-static void soak_sleep_ms(AA64Thread* self, uint64_t ms) {
+static void soak_sleep_ms(AuThread* self, uint64_t ms) {
 	AuSleepThread(self, ms);
 	AuScheduleNext();
 	enable_irqs();
@@ -59,10 +59,10 @@ static struct soak_edf_stat soak_stat_a;
 static struct soak_edf_stat soak_stat_b;
 static uint64_t soak_churn_cycles;
 static uint64_t soak_wakeups;
-static AA64Thread* soak_churn_thr;
+static AuThread* soak_churn_thr;
 static uint64_t soak_churn_id;
 
-static void soak_parker(AA64Thread* self) {
+static void soak_parker(AuThread* self) {
 	AuEDFRemove(self);
 	AuBlockThread(self);
 	AuScheduleNext();
@@ -71,7 +71,7 @@ static void soak_parker(AA64Thread* self) {
 
 static void soak_edf_worker(uint64_t period_us, uint64_t wcet_us, uint64_t work_us,
 	struct soak_edf_stat* stat) {
-	AA64Thread* self = AuGetCurrentThread();
+	AuThread* self = AuGetCurrentThread();
 	enable_irqs();
 	if (!AuEDFSetParams(self, period_us, wcet_us)) {
 		UARTDebugOut("[soak]: EDF worker admission FAILED\n");
@@ -102,7 +102,7 @@ static void soak_edf_b(uint64_t ctx) {
  * against the tick under load. */
 static void soak_churn(uint64_t ctx) {
 	(void)ctx;
-	AA64Thread* self = AuGetCurrentThread();
+	AuThread* self = AuGetCurrentThread();
 	enable_irqs();
 	uint64_t n = 0;
 	while (1) {
@@ -125,7 +125,7 @@ static void soak_churn(uint64_t ctx) {
  * release the churner. */
 static void soak_waker(uint64_t ctx) {
 	(void)ctx;
-	AA64Thread* self = AuGetCurrentThread();
+	AuThread* self = AuGetCurrentThread();
 	enable_irqs();
 	while (1) {
 		if (soak_done)
@@ -140,7 +140,7 @@ static void soak_waker(uint64_t ctx) {
 
 static void soak_supervisor(uint64_t ctx) {
 	(void)ctx;
-	AA64Thread* self = AuGetCurrentThread();
+	AuThread* self = AuGetCurrentThread();
 	enable_irqs();
 	int bad = 0;
 	for (int round = 0; round < SOAK_ROUNDS; round++) {
@@ -165,7 +165,7 @@ static void soak_supervisor(uint64_t ctx) {
 }
 
 void AuSoakStart(void) {
-	AA64Thread* idle = AuGetIdleThread();
+	AuThread* idle = AuGetIdleThread();
 	if (!idle)
 		return;
 	soak_churn_thr = AuCreateKthread(soak_churn, (uint64_t*)idle->pml, "soakchrn");

@@ -31,8 +31,8 @@
 
 #include <pcie.h>
 #include <audrv.h>
-#include <Hal/AA64/aa64lowlevel.h>
-#include <Hal/AA64/gic.h>
+#include <Hal/lowlevel.h>
+#include <Hal/irqctl.h>
 #include <Fs/Dev/devinput.h>
 #include <Fs/vfs.h>
 #include <Drivers/virtio.h>
@@ -42,7 +42,7 @@
 #include <Mm/kmalloc.h>
 #include <aucon.h>
 #include <Mm/vmmngr.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/sched.h>
 #include <Net/aunet.h>
 #include <Net/ethernet.h>
 #include <string.h>
@@ -101,6 +101,20 @@ struct VirtioNetCfg {
 	uint32_t supportedHashTypes;
 	uint32_t supportedTunnelTypes;
 };
+#ifdef ARCH_X64
+/* x86_64 DMA is cache coherent: only the ordering is left */
+static void virt_cache_inv(void* addr, size_t sz) {
+	(void)addr;
+	(void)sz;
+	dsb_ish();
+}
+
+static void virt_cache_clean(void* addr, size_t sz) {
+	(void)addr;
+	(void)sz;
+	dsb_ish();
+}
+#else
 static void virt_cache_inv(void* addr, size_t sz) {
 	uint64_t p = (uint64_t)addr & ~63ULL;
 	uint64_t end = (uint64_t)addr + sz;
@@ -116,6 +130,7 @@ static void virt_cache_clean(void* addr, size_t sz) {
 		__asm__ volatile("dc cvac, %0" : : "r"(p) : "memory");
 	dsb_ish();
 }
+#endif
 
 static void AuVirtioNetRxPoll(void) {
 	static int in_poll;

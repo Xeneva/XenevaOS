@@ -14,9 +14,10 @@ if ! command -v llvm-ar >/dev/null 2>&1 && command -v clang >/dev/null 2>&1; the
     fi
 fi
 
-# Target board for the bootloader + kernel (qemu_virt or rpi3). The Raspberry
-# Pi flow (build_rpi3.sh) sets BOARD=rpi3 and SKIP_BOOTAA64=1, since the Pi
-# boots through LittleBoot (kernel8.img) instead of the EFI loader.
+# Target board for the bootloader + kernel (qemu_virt, rpi3 or rpi5). The
+# Raspberry Pi flows (build_rpi3.sh, build_rpi5.sh) set BOARD and
+# SKIP_BOOTAA64=1, since the Pi boots through LittleBoot (kernel8.img)
+# instead of the EFI loader.
 BOARD="${BOARD:-qemu_virt}"
 
 # EFI bootloader
@@ -25,15 +26,20 @@ if [ "${SKIP_BOOTAA64:-0}" -eq 0 ]; then
 fi
 
 # AArch64 kernel
-( cd ../../KernelAA64 && make clean && make BLEED="${BLEED:-0}" GPUSRV="${GPUSRV:-0}" SOAK="${SOAK:-0}" DEBUG_ALLOC="${DEBUG_ALLOC:-0}" STATIC_COMPONENTS="${STATIC_COMPONENTS:-0}" BOARD="$BOARD" llvm )
+( cd ../../KernelAA64 && make clean && make BLEED="${BLEED:-0}" GPUSRV="${GPUSRV:-0}" SOAK="${SOAK:-0}" DEBUG_ALLOC="${DEBUG_ALLOC:-0}" WEIGHT_CACHE_MB="${WEIGHT_CACHE_MB:-0}" WEIGHT_CACHE_FRAME_KB="${WEIGHT_CACHE_FRAME_KB:-256}" STATIC_COMPONENTS="${STATIC_COMPONENTS:-0}" BOARD="$BOARD" llvm )
 
 if [ "${BUILD_USER_APPS:-0}" -eq 1 ]; then
     # Userspace C++ runtime + graphics library
     if [ ! -f ../../Libs/XEClib/libXEClib.a ] || [ "${FORCE_LIBS:-0}" -eq 1 ]; then
         ( cd ../../Libs/XEClib && make clean && make BLEED="${BLEED:-0}" llvm )
     fi
-    if [ ! -f ../../Libs/Chitralekha/libChitralekha.a ] || [ "${FORCE_LIBS:-0}" -eq 1 ]; then
+    # MAIBRA=1 rebuilds it too: the MaibraCapsule lives in the static library
+    if [ ! -f ../../Libs/Chitralekha/libChitralekha.a ] || [ "${FORCE_LIBS:-0}" -eq 1 ] || [ "${MAIBRA:-0}" -eq 1 ]; then
         ( cd ../../Libs/Chitralekha && make clean && make BLEED="${BLEED:-0}" UNIKERNEL="${UNIKERNEL:-0}" llvm )
+    fi
+    # Maibra user-space library (Libs/Maibra): MAIBRA=1 or MAIBRATEST=1
+    if [ "${MAIBRA:-0}" -eq 1 ] || [ "${MAIBRATEST:-0}" -eq 1 ]; then
+        ( cd ../../Libs/Maibra && make clean && make llvm )
     fi
     if [ "${NO_NETWORK:-0}" -eq 0 ]; then
         ( cd ../../Ports/zlib && make clean && make llvm )
@@ -58,7 +64,7 @@ if [ "${BUILD_USER_APPS:-0}" -eq 1 ]; then
         APPS=(
             Init DeodhaiXR Terminal Namdapha XELnch
             Calender Calculator Files Control XEShell btctl XENotes XEPaints XESheets
-            Clipd dcltest Phulbari monitor
+            Clipd dcltest Phulbari monitor Camera FontDemo
         )
         # hwtest unloads the in-kernel sound driver and claims its PCI function from
         # user space, so it is only built and packed when explicitly requested:
@@ -82,6 +88,12 @@ if [ "${BUILD_USER_APPS:-0}" -eq 1 ]; then
         fi
         # generic IPC test: a daemons-group echo service and an ordinary-app client
         if [ "${IPCTEST:-0}" -eq 1 ]; then APPS+=(ipcsrv ipctest); fi
+        # Maibra transfers (Docs/Development/Maibra.md): MAIBRA=1 packs the network
+        # transport daemon, MAIBRATEST=1 also the headless test with a loopback peer
+        if [ "${MAIBRA:-0}" -eq 1 ] || [ "${MAIBRATEST:-0}" -eq 1 ]; then APPS+=(maibrad Pathik); fi
+        if [ "${MAIBRATEST:-0}" -eq 1 ]; then APPS+=(mbrtest); fi
+        # AIPOOL=1: the "scan to chat" window for llmchat --serve (Pi --serve)
+        if [ "${AIPOOL:-0}" -eq 1 ]; then APPS+=(AIPool); fi
         # native socket syscall conformance suite:  NETSYSTEST=1 ./Scripts/...
         if [ "${NETSYSTEST:-0}" -eq 1 ]; then APPS+=(netsystest); fi
         # user-space file system on /srv plus its two-user test:  SRVTEST=1
@@ -102,10 +114,10 @@ if [ "${BUILD_USER_APPS:-0}" -eq 1 ]; then
             APPS+=(gpusrv svcmgr)
         fi
         if [ "${NO_AUDIO:-0}" -eq 0 ]; then
-            APPS+=(DeodhaiAudio AudioPlayer)
+            APPS+=(DeodhaiAudio AudioPlayer Piano)
         else
             echo "[llvm] Audio userspace excluded (--no-audio)."
-            rm -f ../../Resources/resources/deoaud.exe ../../Resources/resources/audplr.exe
+            rm -f ../../Resources/resources/deoaud.exe ../../Resources/resources/audplr.exe ../../Resources/resources/piano.exe
         fi
         if [ "${NO_NETWORK:-0}" -eq 0 ]; then
             APPS+=(ping udpecho route iptables NETMngr dig nslook Telnet Finger Gopher Ntpd http wifictl)
@@ -141,6 +153,7 @@ if [ "${BUILD_USER_APPS:-0}" -eq 1 ]; then
         [ -f ../../Process/Control/ctrl.exe ]          && cp -f ../../Process/Control/ctrl.exe          ../../Resources/resources/
         [ -f ../../Process/btctl/btctl.exe ]           && cp -f ../../Process/btctl/btctl.exe           ../../Resources/resources/
         [ -f ../../Process/XENotes/xenotes.exe ]       && cp -f ../../Process/XENotes/xenotes.exe       ../../Resources/resources/
+        [ -f ../../Process/Camera/camera.exe ]         && cp -f ../../Process/Camera/camera.exe         ../../Resources/resources/
         [ -f ../../Process/XEPaints/xepaints.exe ]     && cp -f ../../Process/XEPaints/xepaints.exe     ../../Resources/resources/
         [ -f ../../Process/XESheets/xesheets.exe ]     && cp -f ../../Process/XESheets/xesheets.exe     ../../Resources/resources/
         [ -f ../../Process/Clipd/clipd.exe ]           && cp -f ../../Process/Clipd/clipd.exe           ../../Resources/resources/
@@ -219,6 +232,60 @@ if [ "${BUILD_USER_APPS:-0}" -eq 1 ]; then
         cp -f ../../Process/ipctest/ipctest.exe "$RES/"
     else
         rm -f "$RES/ipcsrv.exe" "$RES/ipctest.exe"
+    fi
+    # Maibra: maibrad + /maibra.cnf. MAIBRA_PEER=<ipv4> adds that device as peer 1
+    # (MAIBRA_PEER_NAME names it, MAIBRA_NAME names this one); MAIBRATEST=1
+    # without a peer talks to itself over 127.0.0.1.
+    if [ "${MAIBRA:-0}" -eq 1 ] || [ "${MAIBRATEST:-0}" -eq 1 ]; then
+        cp -f ../../Process/maibrad/maibrad.exe "$RES/"
+        {
+            echo "# Maibra transport (Process/maibrad): name, port, peer <id> <ipv4> <port> <name>"
+            echo "name ${MAIBRA_NAME:-$BOARD}"
+            echo "port 47800"
+            if [ -n "${MAIBRA_PEER:-}" ]; then
+                echo "peer 1 ${MAIBRA_PEER} ${MAIBRA_PEER_PORT:-47800} ${MAIBRA_PEER_NAME:-peer}"
+            elif [ "${MAIBRATEST:-0}" -eq 1 ]; then
+                echo "peer 1 127.0.0.1 47800 loopback"
+            fi
+        } > "$RES/maibra.cnf"
+    else
+        rm -f "$RES/maibrad.exe" "$RES/maibra.cnf"
+    fi
+    # AIPOOL=1: Init starts llmchat --serve and the QR window from /aipool.cnf
+    # (AIPOOL_NAME names this device on the chat page, AIPOOL_PORT its port)
+    if [ "${AIPOOL:-0}" -eq 1 ]; then
+        {
+            echo "# Xeneva AI (llmchat --serve + Process/AIPool): device name, chat page port"
+            echo "name ${AIPOOL_NAME:-$BOARD}"
+            echo "port ${AIPOOL_PORT:-8080}"
+            [ "${AIPOOL_ROLE:-}" != worker ] || echo "role worker"
+            [ -z "${AIPOOL_RUN:-}" ] || echo "run ${AIPOOL_RUN}"
+            [ -z "${AIPOOL_PEER:-}" ] || echo "peer ${AIPOOL_PEER}"
+        } > "$RES/aipool.cnf"
+    else
+        rm -f "$RES/aipool.exe" "$RES/aipool.cnf"
+    fi
+    # the Calculator's "=" element block, read when "=" is dragged out
+    [ -f ../../Process/Calculator/blocks/calceq.mbk ] && cp -f ../../Process/Calculator/blocks/calceq.mbk "$RES/"
+    # Phulbari's frame element block, read when the film is dragged out
+    [ -f ../../Process/Phulbari/blocks/pbframe.mbk ] && cp -f ../../Process/Phulbari/blocks/pbframe.mbk "$RES/"
+    # Pathik, the traveller: his element block (app, desktop, other devices).
+    # PATHIK_AWAY=1: this device's meadow starts empty (he lives on the other)
+    [ -f ../../Process/Pathik/blocks/pathik.mbk ] && cp -f ../../Process/Pathik/blocks/pathik.mbk "$RES/"
+    if [ "${PATHIK_AWAY:-0}" -eq 1 ]; then echo "away" > "$RES/pathik.cnf"; else rm -f "$RES/pathik.cnf"; fi
+    # MAIBRADEMO: apps init opens one after another, each in front of the last.
+    # 1 = xenotes,calc; phulbari = phulbari,xenotes; or a list, e.g.
+    # MAIBRADEMO=phulbari,calc,xenotes (names: calc, xenotes, phulbari, ...)
+    case "${MAIBRADEMO:-0}" in
+        0|"") rm -f "$RES/mbrdemo.cnf" ;;
+        1) echo "apps xenotes calc # Maibra demo (MAIBRADEMO)" > "$RES/mbrdemo.cnf" ;;
+        phulbari) echo "apps phulbari xenotes # Maibra demo (MAIBRADEMO)" > "$RES/mbrdemo.cnf" ;;
+        *) echo "apps ${MAIBRADEMO//,/ } # Maibra demo (MAIBRADEMO)" > "$RES/mbrdemo.cnf" ;;
+    esac
+    if [ "${MAIBRATEST:-0}" -eq 1 ]; then
+        cp -f ../../Process/mbrtest/mbrtest.exe ../../Process/mbrtest/mbrrecv.exe "$RES/"
+    else
+        rm -f "$RES/mbrtest.exe" "$RES/mbrrecv.exe"
     fi
     if [ "${NETSYSTEST:-0}" -eq 1 ]; then
         cp -f ../../Process/netsystest/netsock.exe "$RES/"

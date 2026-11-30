@@ -37,15 +37,17 @@
 #include <Mm/pmmngr.h>
 #include <string.h>
 #include <_null.h>
-#include <Hal/AA64/sched.h>
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/sched.h>
+#include <Hal/lowlevel.h>
 #include <Mm/shm.h>
 #include <loader.h>
 #include <Ipc/postbox.h>
+#include <Ipc/maibra.h>
 #include <Drivers/uart.h>
 #include <timer.h>
 #include <Cap/capability.h>
 #include <Fs/Dev/devfs.h>
+#include <Mm/weight_store.h>
 #include <Sound/sound.h>
 
 static int pid = 1;
@@ -118,7 +120,7 @@ AuProcess* AuProcessFindByPID(AuProcess* proc, int pid) {
 * @param parent -- parent process to search in
 * @param thread -- thread to find
 */
-AuProcess* AuProcessFindByThread(AuProcess* proc, AA64Thread* thread) {
+AuProcess* AuProcessFindByThread(AuProcess* proc, AuThread* thread) {
 	(void)proc;
 	for (AuProcess* proc_ = proc_first; proc_ != NULL; proc_ = proc_->next) {
 		if (proc_->main_thread == thread) {
@@ -147,7 +149,7 @@ AuProcess* AuProcessFindPID(int pid) {
  * main thread
  * @param thread -- pointer to  main thread
  */
-AuProcess* AuProcessFindThread(AA64Thread* thread) {
+AuProcess* AuProcessFindThread(AuThread* thread) {
 	for (AuProcess* proc_ = proc_first; proc_ != NULL; proc_ = proc_->next) {
 		if (proc_->main_thread == thread) {
 			return proc_;
@@ -163,7 +165,7 @@ AuProcess* AuProcessFindThread(AA64Thread* thread) {
  * slot
  * @param thread -- Pointer to sub thread
  */
-AuProcess* AuProcessFindSubThread(AA64Thread* thread) {
+AuProcess* AuProcessFindSubThread(AuThread* thread) {
 	AuProcess* proc = (AuProcess*)thread->procSlot;
 	return proc;
 }
@@ -327,7 +329,7 @@ int AuCreateUserthread(AuProcess* proc, void (*entry)(), char* name, uint64_t ar
 	uint64_t kstack = stack;
 	stack = ((uint64_t)kstack & ~(uint64_t)0xF);
 	stack -= 64;
-	AA64Thread* thr = AuCreateSubKthread(AuProcessEntSubThread, stack, proc->cr3, name);
+	AuThread* thr = AuCreateSubKthread(AuProcessEntSubThread, stack, proc->cr3, name);
 	thr->threadType = THREAD_LEVEL_USER;
 	thr->first_run = 0;
 	thr->procSlot = proc;
@@ -351,7 +353,7 @@ int AuCreateUserthread(AuProcess* proc, void (*entry)(), char* name, uint64_t ar
  * @param thr -- Pointer to thread which allocated
  * kernel resources
  */
-void AuProcessFreeKeResource(AA64Thread* thr) {
+void AuProcessFreeKeResource(AuThread* thr) {
 	if (!thr)
 		return;
 	AuSoundRemoveDSP(thr->thread_id);
@@ -415,7 +417,7 @@ void AuProcessWakeWaiters(AuProcess* proc) {
 	if (!proc->waitlist)
 		return;
 	while (proc->waitlist->pointer) {
-		AA64Thread* thr = (AA64Thread*)list_remove(proc->waitlist, 0);
+		AuThread* thr = (AuThread*)list_remove(proc->waitlist, 0);
 		if (thr)
 			AuUnblockThread(thr);
 	}
@@ -448,21 +450,25 @@ void AuProcessExit(AuProcess* proc, bool schedulable) {
 	}
 
 	/* Stop other threads before releasing their process-wide resources. */
-	AA64Thread* current = AuGetCurrentThread();
+	AuThread* current = AuGetCurrentThread();
 	if (proc->main_thread && proc->main_thread != current)
 		AuThreadMoveToTrash(proc->main_thread);
 	for (int i = 0; i < proc->num_thread; ++i) {
-		AA64Thread* thr = proc->threads[i];
+		AuThread* thr = proc->threads[i];
 		if (thr && thr != current && thr != proc->main_thread)
 			AuThreadMoveToTrash(thr);
 	}
 
+	/* weight cache references and pin leases held through /dev/wstoreN */
+	AuWeightStoreProcessExit(proc->proc_id, proc->cr3);
+	/* Maibra transfers it made or was receiving end now, not at reap time */
+	AuMaibraProcessGone(proc);
 	AuProcessCloseFiles(proc);
 	AuProcessFreeKeResource(proc->main_thread);
 	AuSHMUnmapAll(proc);
 	AuProcessWakeWaiters(proc);
 	for (int i = 0; i < proc->num_thread; i++) {
-		AA64Thread* killable = proc->threads[i];
+		AuThread* killable = proc->threads[i];
 
 		/* here check if the thread is already marked as THREAD_STATE_KILLABLE, that
 		 * should be marked by exit thread call, because some thread may exit after 
@@ -482,12 +488,12 @@ void AuProcessExit(AuProcess* proc, bool schedulable) {
 bool AuProcessCanReap(AuProcess* proc) {
 	if (!proc || !(proc->state & PROCESS_STATE_DIED) || AuIsVirtualAddressSpaceActive(proc->cr3))
 		return false;
-	AA64Thread* current = AuGetCurrentThread();
-	AA64Thread* main_thr = proc->main_thread;
+	AuThread* current = AuGetCurrentThread();
+	AuThread* main_thr = proc->main_thread;
 	if (main_thr && (main_thr == current || main_thr->state != THREAD_STATE_KILLABLE))
 		return false;
 	for (int i = 0; i < proc->num_thread; ++i) {
-		AA64Thread* thr = proc->threads[i];
+		AuThread* thr = proc->threads[i];
 		if (thr && (thr == current || thr->state != THREAD_STATE_KILLABLE))
 			return false;
 	}
@@ -525,7 +531,7 @@ int AuProcessWaitForTermination(AuProcess* proc, int pid) {
 	AuProcess* child = AuProcessFindByPID(0, pid);
 	if (!child || (child->state & PROCESS_STATE_DIED) || !child->waitlist)
 		return 0;
-	AA64Thread* thr = AuGetCurrentThread();
+	AuThread* thr = AuGetCurrentThread();
 	AuBlockThread(thr);
 	list_add(child->waitlist, thr);
 	return 1;
@@ -559,7 +565,7 @@ static uint64_t AuProcessGetLiveRuntime(AuProcess* proc, uint64_t now_us) {
 	if (proc->main_thread && proc->main_thread->state == THREAD_STATE_RUNNING)
 		runtime += (now_us - proc->main_thread->start_time_us);
 	for (int i = 0; i < proc->num_thread; i++) {
-		AA64Thread* thr = proc->threads[i];
+		AuThread* thr = proc->threads[i];
 		if (!thr)
 			continue;
 		if (thr->state == THREAD_STATE_RUNNING)
@@ -634,7 +640,7 @@ void AuProcessReapWaitcount(AuProcess* proc, int num_count) {
 }
 
 AuProcess* AuProcessCurrent() {
-	AA64Thread* thr = AuGetCurrentThread();
+	AuThread* thr = AuGetCurrentThread();
 	if (!thr)
 		return NULL;
 	AuProcess* proc = AuProcessFindThread(thr);

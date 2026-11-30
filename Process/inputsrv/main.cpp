@@ -18,6 +18,7 @@
  * drivers were released it loads them back, so input is never lost.
  */
 #include <_xeneva.h>
+#include <xe_cpu.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/_kefile.h>
@@ -77,8 +78,8 @@ static const uint8_t ext_key_map[256] = {
 	[0x69] = 0x4B, [0x6a] = 0x4D, [0x6b] = 0x4F, [0x6d] = 0x51, [0x7d] = 0x5b,
 };
 
-static inline void dmb(void) { __asm__ volatile("dmb ish" ::: "memory"); }
-static inline void dsb(void) { __asm__ volatile("dsb sy" ::: "memory"); }
+static inline void dmb(void) { xe_dmb_ish(); }
+static inline void dsb(void) { xe_dsb_sy(); }
 
 static void emit(const char* line) {
 	printf("%s", line);

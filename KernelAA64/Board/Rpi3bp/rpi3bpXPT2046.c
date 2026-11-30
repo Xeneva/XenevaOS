@@ -39,6 +39,7 @@
 #include <Drivers/uart.h>
 #include <aucon.h>
 #include <string.h>
+#include <bordoisila_io.h>
 
 #ifdef __TARGET_BOARD_RPI3__
 
@@ -314,7 +315,7 @@ static void xpt_thread_main(uint64_t arg) {
 		int32_t last_x = -1, last_y = -1;
 		bool reported = false;
 		uint32_t samples = 0, rejected = 0;
-		uint64_t last_valid_us = (get_cntpct_el0() * 1000000ULL) / get_cntfrq_el0();
+		uint64_t last_valid_us = bordoisila_now_us();
 		const char* why = "lifted";
 		for (;;) {
 			xpt_sample_t smp;
@@ -328,7 +329,7 @@ static void xpt_thread_main(uint64_t arg) {
 			if (log && samples <= 3)
 				UARTDebugOut("[xpt2046]: x %d y %d z1 %d z2 %d Rt %d %s \r\n", smp.x, smp.y,
 							 smp.z1, smp.z2, smp.rt, touched ? "ok" : "rejected");
-			uint64_t now_us = (get_cntpct_el0() * 1000000ULL) / get_cntfrq_el0();
+			uint64_t now_us = bordoisila_now_us();
 			if (!touched)
 				rejected++;
 			else

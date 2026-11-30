@@ -31,7 +31,7 @@
 
 #include <aurora.h>
 #include "imx8mp_lcdif_reg.h"
-#include <Hal/AA64/aa64lowlevel.h>
+#include <Hal/lowlevel.h>
 #include <bordoisila_bits.h>
 #include <bordoisila_io.h>
 #include <Drivers/uart.h>

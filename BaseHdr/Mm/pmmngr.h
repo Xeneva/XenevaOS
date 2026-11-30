@@ -71,7 +71,7 @@ typedef struct _au_pmm_stats_ {
 	uint64_t unmanaged_pages;
 } AuPmmStats;
 
-#ifdef ARCH_ARM64
+#if defined(ARCH_ARM64) || defined(ARCH_X64)
 AU_EXTERN AU_EXPORT uint64_t AuPmmngrAllocPage(uint8_t page_type);
 AU_EXTERN AU_EXPORT uint64_t AuPmmngrAllocPages(uint32_t pages,
 	uint32_t alignment_pages, uint64_t max_phys_inclusive, uint8_t page_type);

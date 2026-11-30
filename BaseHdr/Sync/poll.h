@@ -32,7 +32,7 @@
 
 #include <stdint.h>
 #include <Sync/waitq.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/sched.h>
 
 #define POLLIN	   0x001
 #define POLLPRI	   0x002
@@ -59,7 +59,7 @@
 typedef unsigned long int nfds_t;
 
 typedef struct AuPollTable {
-	AA64Thread* thread;
+	AuThread* thread;
 	/* should have wait function here*/
 	void* priv;
 	AuWaitQEntry* chain;

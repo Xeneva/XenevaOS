@@ -29,8 +29,8 @@
 #include "rpi_audio.h"
 #include <Board/RPI3bp/rpi3bp_gpio.h>
 #include <Board/RPI3bp/rpi3bp.h>
-#include <Hal/AA64/aa64lowlevel.h>
-#include <Hal/AA64/sched.h>
+#include <Hal/lowlevel.h>
+#include <Hal/sched.h>
 #include <Mm/vmmngr.h>
 #include <Mm/pmmngr.h>
 #include <Sound/sound.h>
@@ -40,6 +40,7 @@
 #include <aucon.h>
 #include <string.h>
 #include <_null.h>
+#include <bordoisila_io.h>
 
 /*
  * Analog audio on the Raspberry Pi 3 headphone jack -- external Aurora
@@ -161,19 +162,15 @@ static bool audio_ready;
 static AuSound audio_card;
 
 static inline uint32_t rd(volatile uint8_t* base, uint32_t off) {
-	return *(volatile uint32_t*)(base + off);
+	return bordoisila_rd32(base, off);
 }
 
 static inline void wr(volatile uint8_t* base, uint32_t off, uint32_t v) {
-	*(volatile uint32_t*)(base + off) = v;
-	dsb_sy_barrier();
+	bordoisila_wr32_sync(base, off, v);
 }
 
 static inline uint64_t audio_now_ms() {
-	uint64_t cnt, frq;
-	__asm__ volatile("isb\n mrs %0, cntpct_el0" : "=r"(cnt));
-	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
-	return (cnt / frq) * 1000ULL + ((cnt % frq) * 1000ULL) / frq;
+	return bordoisila_now_us() / 1000ULL;
 }
 
 static void audio_fill_silence(uint32_t slot) {

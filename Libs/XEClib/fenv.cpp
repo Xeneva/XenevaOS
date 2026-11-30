@@ -54,6 +54,65 @@
 #define FPCR_TRAP_MASK	0x00009f00ull
 #define FPSR_EXCEPTIONS ((uint64_t)FE_ALL_EXCEPT)
 
+#ifdef ARCH_X64
+/*
+ * x86_64: the SSE control/status register (MXCSR) presented in the AArch64
+ * FPCR/FPSR layout the rest of this file (and fenv.h) is written against.
+ * Exception flags: MXCSR IE/ZE/OE/UE/PE (bits 0,2,3,4,5) <-> FPSR
+ * IOC/DZC/OFC/UFC/IXC (bits 0..4). Rounding: MXCSR RC (bits 13-14:
+ * nearest, down, up, zero) <-> FPCR RMode (bits 22-23: nearest, up, down,
+ * zero). Traps: an FPCR enable bit is a cleared MXCSR mask bit (7..12).
+ */
+static inline uint32_t fenv_mxcsr(void) {
+	uint32_t m;
+	__asm__ __volatile__("stmxcsr %0" : "=m"(m));
+	return m;
+}
+
+static inline void fenv_set_mxcsr(uint32_t m) {
+	__asm__ __volatile__("ldmxcsr %0" : : "m"(m) : "memory");
+}
+
+static const uint8_t fenv_flag_bit[5] = {0, 2, 3, 4, 5}; /* FPSR bit n -> MXCSR bit */
+
+static inline uint64_t fenv_get_fpcr(void) {
+	uint32_t m = fenv_mxcsr();
+	static const uint64_t rc_to_rmode[4] = {0, 2, 1, 3};
+	uint64_t value = rc_to_rmode[(m >> 13) & 3] << 22;
+	for (int i = 0; i < 5; i++)
+		if (!(m & (1u << (7 + fenv_flag_bit[i]))))
+			value |= 1ull << (8 + i);
+	return value;
+}
+
+static inline void fenv_set_fpcr(uint64_t value) {
+	static const uint32_t rmode_to_rc[4] = {0, 2, 1, 3};
+	uint32_t m = fenv_mxcsr() & ~((3u << 13) | (0x3Fu << 7));
+	m |= rmode_to_rc[(value >> 22) & 3] << 13;
+	m |= 1u << 8; /* denormal: always masked */
+	for (int i = 0; i < 5; i++)
+		if (!(value & (1ull << (8 + i))))
+			m |= 1u << (7 + fenv_flag_bit[i]);
+	fenv_set_mxcsr(m);
+}
+
+static inline uint64_t fenv_get_fpsr(void) {
+	uint32_t m = fenv_mxcsr();
+	uint64_t value = 0;
+	for (int i = 0; i < 5; i++)
+		if (m & (1u << fenv_flag_bit[i]))
+			value |= 1ull << i;
+	return value;
+}
+
+static inline void fenv_set_fpsr(uint64_t value) {
+	uint32_t m = fenv_mxcsr() & ~0x3Fu;
+	for (int i = 0; i < 5; i++)
+		if (value & (1ull << i))
+			m |= 1u << fenv_flag_bit[i];
+	fenv_set_mxcsr(m);
+}
+#else
 static inline uint64_t fenv_get_fpcr(void) {
 	uint64_t value;
 
@@ -75,6 +134,7 @@ static inline uint64_t fenv_get_fpsr(void) {
 static inline void fenv_set_fpsr(uint64_t value) {
 	__asm__ __volatile__("msr fpsr, %0" : : "r"(value) : "memory");
 }
+#endif
 
 int feclearexcept(int excepts) {
 	fenv_set_fpsr(fenv_get_fpsr() & ~((uint64_t)excepts & FPSR_EXCEPTIONS));

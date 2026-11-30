@@ -122,4 +122,20 @@ size_t PbHeapBytes();
 /* PbCutNumber -- cuts shown since the start */
 uint32_t PbCutNumber();
 
+/* PbLoopCut -- the cut within the loop that is drawn now */
+uint32_t PbLoopCut();
+
+/*
+ * PbSeek -- jump to a cut of the loop: the world is replayed from the
+ * start (cheap, no drawing) and the target cut drawn. Follow with
+ * PbRender(force) to show it.
+ */
+void PbSeek(uint32_t cut);
+
+/*
+ * PbFrameOf -- which of the nine frames a cut belongs to (1..9), and the
+ * cuts it spans [start, end)
+ */
+int PbFrameOf(uint32_t cut, uint32_t* start, uint32_t* end);
+
 #endif

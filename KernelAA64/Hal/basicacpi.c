@@ -3,7 +3,7 @@
 #include <Mm/kmalloc.h>
 #include <_null.h>
 #include <Mm/vmmngr.h>
-#include <Hal/AA64/gic.h>
+#include <Hal/irqctl.h>
 #include <aucon.h>
 #include <Drivers/uart.h>
 #include <string.h>

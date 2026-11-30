@@ -26,8 +26,12 @@
 #include <Drivers/uart.h>
 #include <timer.h>
 #include <Sync/futex.h>
+#include <Mm/weight_store.h>
+#include <fixup.h>
+#include <Hal/AA64/aa64smp.h>
 
 #define LNX_ENOSYS 38
+#define LNX_ESRCH 3
 #define LNX_EAGAIN 11
 #define LNX_ENOMEM 12
 #define LNX_EFAULT 14
@@ -364,6 +368,35 @@ static int64_t linux_exit(int group) {
 	return 0;
 }
 
+/*
+ * sched_setaffinity(tid, size, mask): one core binds the thread there (it
+ * moves at its next reschedule; isolated cores take bound threads only);
+ * a mask with core 0 or every core unbinds it. pthread_setaffinity_np
+ * passes the target's tid, 0 means the caller
+ */
+static int64_t linux_setaffinity(int tid, size_t size, const void* umask) {
+	uint64_t mask = 0;
+	if (!umask || size < 1)
+		return -LNX_EINVAL;
+	if (__bordoisila_copy_from_user(&mask, (void*)umask, size < 8 ? size : 8))
+		return -LNX_EFAULT;
+	AA64Thread* self = AuGetCurrentThread();
+	AA64Thread* t = (tid == 0 || (self && (uint64_t)tid == self->thread_id)) ? self : AuThreadFindByID((uint64_t)tid);
+	if (!t)
+		return -LNX_ESRCH;
+	uint32_t ncpu = AA64SMPGetCPUCount();
+	uint64_t all = ncpu >= 64 ? ~0ULL : ((1ULL << ncpu) - 1);
+	mask &= all;
+	if (!mask)
+		return -LNX_EINVAL;
+	int cpu = -1;
+	if (!(mask & (mask - 1)))
+		cpu = __builtin_ctzll(mask);
+	else if (!(mask & 1))
+		cpu = __builtin_ctzll(mask);
+	return AuThreadSetAffinity(t, cpu) ? -LNX_EINVAL : 0;
+}
+
 static int64_t linux_mmap(uint64_t addr, size_t len, int prot, int flags, int fd, uint64_t off) {
 	(void)prot;
 	if (!len)
@@ -385,6 +418,17 @@ static int64_t linux_mmap(uint64_t addr, size_t len, int prot, int flags, int fd
 		return (int64_t)addr;
 	}
 	int mapfd = (flags & LNX_MAP_ANON) ? -1 : fd;
+	/* a /dev/wstoreN file maps the kernel weight cache itself: read only,
+	 * zero copy, 2 MiB blocks, no page cache copy of the model */
+	if (mapfd >= 0 && mapfd < FILE_DESC_PER_PROCESS) {
+		AuProcess* proc = linux_current();
+		uint64_t va = 0;
+		int r = proc ? AuWeightStoreMmap(proc->fds[mapfd], off, len, &va) : 1;
+		if (r == 0)
+			return (int64_t)va;
+		if (r < 0)
+			return -LNX_ENOMEM;
+	}
 	void* p = CreateMemMapping(NULL, len, 0, 0, mapfd, off);
 	if (!p)
 		return -LNX_ENOMEM;
@@ -884,10 +928,11 @@ int64_t AuLinuxSyscall(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2, uint6
 		return linux_clock((void*)a1);
 	case 119:
 	case 120:
-	case 122:
 	case 130:
 	case 139:
 		return 0;
+	case 122:
+		return linux_setaffinity((int)a0, (size_t)a1, (const void*)a2);
 	case 163:
 		if (a1) {
 			uint64_t inf = ~(uint64_t)0;
@@ -896,12 +941,14 @@ int64_t AuLinuxSyscall(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2, uint6
 		}
 		return 0;
 	case 123: {
-		/* sched_getaffinity(pid, cpusetsize, mask). pid is ignored. */
+		/* sched_getaffinity(pid, cpusetsize, mask): every online core, so
+		 * programs size their thread pools for the machine. pid is ignored */
 		if (!a2 || a1 < 8)
 			return -LNX_EINVAL;
+		uint32_t ncpu = AA64SMPGetCPUCount();
 		memset((void*)a2, 0, (size_t)a1);
-		*(uint64_t*)a2 = 1;
-		return (int64_t)a1;
+		*(uint64_t*)a2 = ncpu >= 64 ? ~0ULL : ((1ULL << ncpu) - 1);
+		return 8;
 	}
 	case 124: {
 		AA64Registers* regs = AA64GetCurrentRegCtx();
@@ -996,6 +1043,8 @@ int64_t AuLinuxSyscall(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2, uint6
 	case 214:
 		return linux_brk(proc, a0);
 	case 215:
+		if (AuWeightStoreMunmap(a0, (uint64_t)a1) == 0)
+			return 0;
 		UnmapMemMapping((void*)a0, (size_t)a1);
 		return 0;
 	case 216:
