@@ -916,28 +916,10 @@ if [ "$BYPASS_VIRTIO_INPUT" -eq 1 ]; then
 	reject "no vendored input handler failure" \
 		"[virtio-input]: handler registration failed"
 	if [ "$INPUT_INJECT_RC" -eq 0 ]; then
-		ok "host input injection"
+		ok "host input and USB hotplug"
 	else
-		bad "host input injection" \
+		bad "host input and USB hotplug" \
 			"helper exit $INPUT_INJECT_RC: $(tail -1 "$INPUT_INJECT_LOG" 2>/dev/null | cut -c1-80)"
-	fi
-	if grep -qF "mass-storage replug reused its vdisk" "$INPUT_INJECT_LOG" 2>/dev/null; then
-		ok "host mass-storage replug"
-	else
-		bad "host mass-storage replug" \
-			"helper did not reach the replug check"
-	fi
-	if grep -qF "uas replug reused its vdisk" "$INPUT_INJECT_LOG" 2>/dev/null; then
-		ok "host uas replug"
-	else
-		bad "host uas replug" \
-			"helper did not reach the uas replug check"
-	fi
-	if grep -qF "bot multi-lun replug reused its vdisks" "$INPUT_INJECT_LOG" 2>/dev/null; then
-		ok "host bot multi-lun replug"
-	else
-		bad "host bot multi-lun replug" \
-			"helper did not reach the bot replug check"
 	fi
 fi
 

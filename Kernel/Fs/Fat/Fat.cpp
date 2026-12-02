@@ -160,72 +160,123 @@ void FatFromDosToFilename(char* filename, char* dirfname) {
 		filename[extension] = '\0';
 }
 
+static bool FatDiskRead(FatFS* fs, uint64_t lba, uint32_t count,
+						void* buffer) {
+	if (!fs || !fs->vdisk || !buffer || !count ||
+		!fs->__BytesPerSector || fs->__BytesPerSector > PAGE_SIZE)
+		return false;
+	const size_t result = AuVDiskRead(fs->vdisk, lba, count,
+		(uint64_t*)V2P((size_t)buffer));
+	return result == count ||
+		result == (size_t)count * fs->__BytesPerSector;
+}
+
+static bool FatDiskWrite(FatFS* fs, uint64_t lba, uint32_t count,
+						 void* buffer) {
+	if (!fs || !fs->vdisk || !buffer || !count ||
+		!fs->__BytesPerSector || fs->__BytesPerSector > PAGE_SIZE)
+		return false;
+	const size_t result = AuVDiskWrite(fs->vdisk, lba, count,
+		(uint64_t*)V2P((size_t)buffer));
+	return result == count ||
+		result == (size_t)count * fs->__BytesPerSector;
+}
+
+static bool FatReadSector(FatFS* fs, uint64_t lba, void* buffer) {
+	if (!fs || !buffer)
+		return false;
+	memset(buffer, 0, PAGE_SIZE);
+	return FatDiskRead(fs, lba, 1, buffer);
+}
+
+static bool FatReadFATEntry(FatFS* fs, uint64_t cluster_index, uint32_t* value) {
+	if (!fs || !value || !fs->__BytesPerSector ||
+		cluster_index > (UINT64_MAX / 4))
+		return false;
+	const uint64_t fat_offset = cluster_index * 4;
+	const uint64_t ent_offset = fat_offset % fs->__BytesPerSector;
+	if (ent_offset + sizeof(uint32_t) > fs->__BytesPerSector)
+		return false;
+	const uint64_t fat_sector = fs->__FatBeginLBA +
+		(fat_offset / fs->__BytesPerSector);
+	uint8_t* buffer = (uint8_t*)P2V((size_t)AuPmmngrAlloc());
+	if (!buffer)
+		return false;
+	const bool ok = FatReadSector(fs, fat_sector, buffer);
+	if (ok)
+		memcpy(value, buffer + ent_offset, sizeof(*value));
+	AuPmmngrFree((void*)V2P((size_t)buffer));
+	return ok;
+}
+
 /*
  * FatReadFAT -- read the file allocation table
  * @param vdisk -- pointer to vdisk
  * @param cluster_index -- index of the cluster
  */
 uint32_t FatReadFAT(AuVFSNode *node, uint64_t cluster_index) {
+	if (!node || !node->device)
+		return 0;
 	FatFS *fs = (FatFS*)node->device;
-	AuVDisk *vdisk = (AuVDisk*)fs->vdisk;
-	if (!vdisk){
-		return NULL;
-	}
-
-	uint64_t fat_offset = cluster_index * 4;
-	uint64_t fat_sector = fs->__FatBeginLBA + (fat_offset / fs->__BytesPerSector);
-	
-	size_t ent_offset = fat_offset % fs->__BytesPerSector;
-	uint64_t *BuffArea = (uint64_t*)P2V((size_t)AuPmmngrAlloc());
-	memset(BuffArea, 0, 4096);
-	AuVDiskRead(vdisk, fat_sector, 1, (uint64_t*)V2P((size_t)BuffArea));
-	unsigned char* buf = (unsigned char*)BuffArea;
-	uint32_t value = *(uint32_t*)&buf[ent_offset];
-	AuPmmngrFree((void*)V2P((size_t)BuffArea));
-	return (value & 0x0FFFFFFF);
+#ifdef ARCH_X64
+	if (fs->fat_mutex)
+		AuAcquireMutex(fs->fat_mutex);
+#endif
+	uint32_t value = 0;
+	const bool ok = FatReadFATEntry(fs, cluster_index, &value);
+#ifdef ARCH_X64
+	if (fs->fat_mutex)
+		AuReleaseMutex(fs->fat_mutex);
+#endif
+	return ok ? (value & 0x0FFFFFFF) : 0;
 }
 
 /*
- * FatFindFreeCluster -- finds a free cluster from FAT
- * data structure
- * @param node -- fs node
+ * FatFindFreeCluster -- finds a free cluster from FAT data structure.
  */
 uint32_t FatFindFreeCluster(AuVFSNode* node) {
+	if (!node || !node->device)
+		return 0;
 	FatFS *fs = (FatFS*)node->device;
-	AuVDisk *vdisk = (AuVDisk*)fs->vdisk;
-	if (!vdisk)
-		return NULL;
-
-	uint64_t last_fat_sector = 0;
-	uint64_t last_cluster_value = 0;
-	int sector_num = 1;
-	for (int i = 0; i < fs->__SectorPerFAT32; i++) {
-		uint64_t fat_sector = fs->__FatBeginLBA + i;
-		uint64_t* buffer = (uint64_t*)P2V((size_t)AuPmmngrAlloc());
-		memset(buffer, 0, 4096);
-		AuVDiskRead(vdisk, fat_sector, 1, (uint64_t*)V2P((size_t)buffer));
-		uint8_t* buff = (uint8_t*)buffer;
-		for (int clust_i = 0; clust_i < fs->__BytesPerSector / 4; clust_i++) {
-			uint32_t value = *(uint32_t*)&buff[clust_i*4];
-			if (value == 0x00000000) {
-				if ((last_cluster_value == 0 && clust_i == 1) ||
-					(last_cluster_value == 0 && clust_i == 0))
-					continue;
-				uint32_t total_entry_skipped = (sector_num - 1) * (fs->__BytesPerSector / 4);
-			    uint32_t current_cluster_entry = total_entry_skipped + clust_i;
-				/*SeTextOut("free cluster found -> %d sector -> %d \r\n",current_cluster_entry, fat_sector);
-				SeTextOut("Original entry -> %d, last cluster -> %d \r\n", clust_i, total_entry_skipped);
-				SeTextOut("Ent offset -> %d , sector num -> %d \r\n", clust_i, sector_num);
-				SeTextOut("dadang dara value -> %x \r\n", value);*/
-				return current_cluster_entry;
-			}
-			if (clust_i == (fs->__BytesPerSector / 4)-1) {
-				last_cluster_value += clust_i;
+	if (!fs->vdisk || !fs->__BytesPerSector ||
+		fs->__BytesPerSector > PAGE_SIZE)
+		return 0;
+#ifdef ARCH_X64
+	if (fs->fat_mutex)
+		AuAcquireMutex(fs->fat_mutex);
+#endif
+	uint8_t* buffer = (uint8_t*)P2V((size_t)AuPmmngrAlloc());
+	if (!buffer) {
+#ifdef ARCH_X64
+		if (fs->fat_mutex)
+			AuReleaseMutex(fs->fat_mutex);
+#endif
+		return 0;
+	}
+	uint32_t result = 0;
+	for (uint32_t sector = 0; sector < fs->__SectorPerFAT32; ++sector) {
+		if (!FatReadSector(fs, fs->__FatBeginLBA + sector, buffer))
+			break;
+		const uint32_t first_entry = sector == 0 ? 2 : 0;
+		for (uint32_t entry = first_entry;
+			 entry < fs->__BytesPerSector / sizeof(uint32_t); ++entry) {
+			uint32_t value;
+			memcpy(&value, buffer + entry * sizeof(value), sizeof(value));
+			if ((value & 0x0FFFFFFF) == 0) {
+				result = sector * (fs->__BytesPerSector / sizeof(uint32_t)) +
+					entry;
+				break;
 			}
 		}
-		sector_num++;
+		if (result)
+			break;
 	}
-	return 0;
+	AuPmmngrFree((void*)V2P((size_t)buffer));
+#ifdef ARCH_X64
+	if (fs->fat_mutex)
+		AuReleaseMutex(fs->fat_mutex);
+#endif
+	return result;
 }
 
 /*
@@ -235,33 +286,45 @@ uint32_t FatFindFreeCluster(AuVFSNode* node) {
  * @param position -- position of the cluster
  * @param n_value -- value to write
  */
-void FatAllocCluster(AuVFSNode* fsys, int position, uint32_t n_value) {
+/*
+ * FatAllocCluster -- allocates a cluster by writing n_value.
+ * A failed RMW read MUST NOT be turned into a zero-filled FAT sector.
+ */
+bool FatAllocCluster(AuVFSNode* fsys, int position, uint32_t n_value) {
+	if (!fsys || !fsys->device || position < 2)
+		return false;
 	FatFS *fs = (FatFS*)fsys->device;
-	AuVDisk* vdisk = (AuVDisk*)fs->vdisk;
-	if (!vdisk)
-		return;
-
-	uint64_t fat_offset = static_cast<uint64_t>(position) * 4;
-	uint64_t fat_sector = fs->__FatBeginLBA + (fat_offset / 512);
-	size_t ent_offset = fat_offset % 512;
-	
-	uint32_t *buffer = (uint32_t*)P2V((size_t)AuPmmngrAlloc());
-	memset(buffer, 0, PAGE_SIZE);
-	AuVDiskRead(vdisk, fat_sector, 1, (uint64_t*)V2P((size_t)buffer));
-	uint8_t* buf = (uint8_t*)buffer;
-	uint32_t value2 = *(uint32_t*)&buf[ent_offset];
-	/*SeTextOut("FatAllocCluster ->fat_offset -> %d fatsect -> %d \r\n", fat_offset,
-		fat_sector);
-	SeTextOut("EntOffset -> %d , value -> %x \r\n", ent_offset, value2);
-	for (;;);*/
-
-
-	uint32_t value = *(uint32_t*)&buf[ent_offset];
-	*(uint32_t*)&buf[ent_offset] = n_value & 0x0FFFFFFF;
-
-
-	AuVDiskWrite(vdisk, fat_sector, 1, (uint64_t*)V2P((size_t)buffer));
+	if (!fs->vdisk || !fs->__BytesPerSector ||
+		fs->__BytesPerSector > PAGE_SIZE)
+		return false;
+	const uint64_t fat_offset = (uint64_t)(uint32_t)position * 4;
+	const uint64_t ent_offset = fat_offset % fs->__BytesPerSector;
+	if (ent_offset + sizeof(uint32_t) > fs->__BytesPerSector)
+		return false;
+	const uint64_t fat_sector = fs->__FatBeginLBA +
+		(fat_offset / fs->__BytesPerSector);
+	uint8_t* buffer = (uint8_t*)P2V((size_t)AuPmmngrAlloc());
+	if (!buffer)
+		return false;
+#ifdef ARCH_X64
+	if (fs->fat_mutex)
+		AuAcquireMutex(fs->fat_mutex);
+#endif
+	bool ok = FatReadSector(fs, fat_sector, buffer);
+	if (ok) {
+		uint32_t old_value;
+		memcpy(&old_value, buffer + ent_offset, sizeof(old_value));
+		const uint32_t value = (old_value & 0xF0000000) |
+			(n_value & 0x0FFFFFFF);
+		memcpy(buffer + ent_offset, &value, sizeof(value));
+		ok = FatDiskWrite(fs, fat_sector, 1, buffer);
+	}
+#ifdef ARCH_X64
+	if (fs->fat_mutex)
+		AuReleaseMutex(fs->fat_mutex);
+#endif
 	AuPmmngrFree((void*)V2P((size_t)buffer));
+	return ok;
 }
 
 
@@ -269,18 +332,21 @@ void FatAllocCluster(AuVFSNode* fsys, int position, uint32_t n_value) {
 * FatClearCluster -- clears a cluster to 0
 * @param cluster -- cluster to clear
 */
-void FatClearCluster(AuVFSNode* node, uint32_t cluster) {
+bool FatClearCluster(AuVFSNode* node, uint32_t cluster) {
+	if (!node || !node->device)
+		return false;
 	FatFS* fs = (FatFS*)node->device;
-	AuVDisk* vdisk = (AuVDisk*)fs->vdisk;
-	if (!vdisk)
-		return;
-
+	if (!fs->vdisk || !fs->__SectorPerCluster ||
+		fs->cluster_sz_in_bytes > PAGE_SIZE)
+		return false;
 	uint64_t *buffer = (uint64_t*)P2V((size_t)AuPmmngrAlloc());
+	if (!buffer)
+		return false;
 	memset(buffer, 0, PAGE_SIZE);
-	//update_cluster (buffer,cluster);
-	uint32_t sector = FatClusterToSector32(fs, cluster);
-	AuVDiskWrite(vdisk, sector, fs->__SectorPerCluster, (uint64_t*)V2P((size_t)buffer));
+	const uint32_t sector = FatClusterToSector32(fs, cluster);
+	const bool ok = FatDiskWrite(fs, sector, fs->__SectorPerCluster, buffer);
 	AuPmmngrFree((void*)V2P((size_t)buffer));
+	return ok;
 }
 
 
@@ -290,31 +356,38 @@ void FatClearCluster(AuVFSNode* node, uint32_t cluster) {
 * @param buf -- pointer to buffer to store the content
 */
 size_t FatRead(AuVFSNode* fsys, AuVFSNode *file, uint64_t* buf) {
+	if (!fsys || !file || !buf || !fsys->device)
+		return 0;
 	FatFS* fs = (FatFS*)fsys->device;
-	AuVDisk* vdisk = (AuVDisk*)fs->vdisk;
-	if (!vdisk) {
-		return NULL;
-	}
-
-	auto lba = FatClusterToSector32(fs, file->current);
-	AuVDiskRead(vdisk, lba, fs->__SectorPerCluster, buf);
-
-	uint32_t value = FatReadFAT(fsys,file->current);
-	
-	if (value >= (FAT_EOC_MARK & 0x0FFFFFFF)) {
+	if (!fs->vdisk || !fs->__SectorPerCluster ||
+		fs->cluster_sz_in_bytes > PAGE_SIZE)
+		return 0;
+	const uint64_t lba = FatClusterToSector32(fs, file->current);
+	const size_t read = AuVDiskRead(fs->vdisk, lba, fs->__SectorPerCluster, buf);
+	if (read != fs->__SectorPerCluster &&
+		read != (size_t)fs->__SectorPerCluster * fs->__BytesPerSector)
+		return 0;
+	uint32_t value = 0;
+#ifdef ARCH_X64
+	if (fs->fat_mutex)
+		AuAcquireMutex(fs->fat_mutex);
+#endif
+	const bool fat_ok = FatReadFATEntry(fs, file->current, &value);
+#ifdef ARCH_X64
+	if (fs->fat_mutex)
+		AuReleaseMutex(fs->fat_mutex);
+#endif
+	if (!fat_ok)
+		return 0;
+	value &= 0x0FFFFFFF;
+	if (FAT_IS_EOC(value) || value >= (FAT_BAD_CLUSTER & 0x0FFFFFFF)) {
 		file->eof = 1;
 		file->current = value;
-		return static_cast<int64_t>(fs->__SectorPerCluster) * fs->__BytesPerSector;
 	}
-
-	if (value >= 0x0FFFFFF7) {
-		file->eof = 1;
+	else {
 		file->current = value;
-		return static_cast<int64_t>(fs->__SectorPerCluster) * fs->__BytesPerSector;
 	}
-
-	file->current = value;
-	return static_cast<int64_t>(fs->__SectorPerCluster) * fs->__BytesPerSector;
+	return (size_t)fs->__SectorPerCluster * fs->__BytesPerSector;
 }
 
 /*
@@ -611,6 +684,7 @@ AuVFSNode* FatInitialise(AuVDisk *vdisk, char* mountname){
 	fs->cluster_sz_in_bytes = static_cast<int64_t>(fs->__SectorPerCluster) * bpb->bytes_per_sector;
 	AuTextOut("fs->cluster_Sz_in_bytes : %d \n", bpb->bytes_per_sector);
 	fs->__BytesPerSector = bpb->bytes_per_sector;
+	fs->__NumFats = bpb->num_fats;
 	fs->fat_mutex = AuCreateMutex();
 	fs->fat_write_mutex = AuCreateMutex();
 	fs->fat_read_mutex = AuCreateMutex();

@@ -30,6 +30,7 @@ else
 endif
 
 TARGET = $(KERNEL_NAME).elf
+DEPFLAGS = -MMD -MP
 
 # MSYS2 shells (MINGW64/CLANG64/UCRT64/MSYS/...) set $MSYSTEM. There's no
 # aarch64-linux-gnu-gcc cross toolchain packaged for MSYS2, so default to
@@ -226,6 +227,7 @@ ARM64_ONLY_C = ./Board/% ./Hal/aa64% ./Hal/gic.c ./Hal/vector.c ./Hal/serial.c \
                ./Hal/smp_soak.c ./Hal/linux_abi.c ./Hal/basicacpi.c ./dtb.c ./Drivers/uart.c ./Drivers/sdio.c \
                ./Drivers/sdhci.c ./Drivers/rtcmmio.c ./Mm/vmmngr.c \
                ./Hal/AA64/%
+ARM64_ONLY_C += ./Fs/XFS/%
 X86_64_ONLY_C = ./Hal/x86_64/% ./Mm/x86_64/%
 
 ifeq ($(ARCH),x86_64)
@@ -295,7 +297,7 @@ ifeq ($(STATIC_COMPONENTS)-$(TOOLCHAIN),1-llvm)
 define STATIC_OBJ_RULE
 $(OBJDIR)/static/$(1)/$(notdir $(basename $(2))).o: $(2)
 	@mkdir -p $$(dir $$@)
-	clang++ $(STATIC_CXXFLAGS) -DAuDriverMain=AuDriverMain_$(1) -DAuDriverUnload=AuDriverUnload_$(1) -DAuDriverFlags=AuDriverFlags_$(1) -c $$< -o $$@
+	clang++ $(STATIC_CXXFLAGS) $(DEPFLAGS) -DAuDriverMain=AuDriverMain_$(1) -DAuDriverUnload=AuDriverUnload_$(1) -DAuDriverFlags=AuDriverFlags_$(1) -c $$< -o $$@
 endef
 $(foreach d,$(STATIC_DRIVERS),$(foreach s,$(SRC_$(d)),$(eval $(call STATIC_OBJ_RULE,$(d),$(s)))))
 endif
@@ -321,12 +323,12 @@ endif
 # Compile C source files
 $(OBJDIR)/%.o: %.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 # Compile DCL (Driver Compatibility Layer) sources from ../DCL
 $(OBJDIR)/DCL/%.o: ../DCL/%.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 # Assemble ASM source files
 $(OBJDIR)/%.o: %.s
@@ -358,7 +360,7 @@ $(OBJDIR)/DCL/%.o: ../DCL/%.S
 # entry so clang sees a string literal, not an identifier.
 $(OBJDIR)/Vendored/%.o: ../Vendored/%.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -DKBUILD_MODNAME='"$(basename $(notdir $<))"' -c $< -o $@
+	$(CC) $(CFLAGS) $(DEPFLAGS) -DKBUILD_MODNAME='"$(basename $(notdir $<))"' -c $< -o $@
 
 # Assemble vendored ASM source files from ../Vendored
 $(OBJDIR)/Vendored/%.o: ../Vendored/%.s
@@ -367,3 +369,15 @@ $(OBJDIR)/Vendored/%.o: ../Vendored/%.s
 
 clean:
 	rm -rf $(OBJDIR) $(TARGET) $(KERNEL_NAME).exe
+
+# Rebuild C/C++ objects compiled before dependency tracking (or whose
+# depfiles were removed). Raw .s sources do not emit depfiles.
+DEP_OBJS = $(C_OBJS) $(DCL_C_OBJS) $(VENDORED_C_OBJS) $(STATIC_OBJS)
+DEPFILES := $(DEP_OBJS:.o=.d)
+MISSING_DEPS := $(filter-out $(wildcard $(DEPFILES)),$(DEPFILES))
+ifneq ($(MISSING_DEPS),)
+.PHONY: force-missing-depfile
+$(MISSING_DEPS:.d=.o): force-missing-depfile
+endif
+
+-include $(DEPFILES)

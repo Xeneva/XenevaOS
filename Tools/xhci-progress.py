@@ -376,15 +376,15 @@ FEATURES = [
     Feature(
         "Lifecycle",
         "Surprise-unplug volume detach",
-        "AuVDiskSetOnline(d->msc->vd, 0)",
+        "AuVDiskRetire(",
         kind="none",
-        note="QEMU device_del detaches /b and a replug reattaches it; the gate checks vdisk reuse but does not assert the detach itself.",
+        note="Removal detaches the volume. A later probe can reuse its mount letter, but not its disk object or old handles.",
     ),
     Feature(
         "Lifecycle",
-        "DMA reclaim and replug reuse",
-        "vdisk reuse slot",
-        test="[xhci-msc]: vdisk reuse slot",
+        "Fresh disk registration after disconnect",
+        "vdisk fresh slot",
+        test="[xhci-msc]: vdisk fresh slot",
         kind="host",
     ),
     Feature(
@@ -556,9 +556,9 @@ FEATURES = [
     ),
     Feature(
         "Bulk-Only storage",
-        "Vdisk reuse across replug",
-        "vdisk reuse slot",
-        test="[xhci-msc]: vdisk reuse slot",
+        "Vdisk reprobe across replug",
+        "vdisk fresh slot",
+        test="[xhci-msc]: vdisk fresh slot",
         kind="host",
     ),
     Feature(
@@ -585,7 +585,7 @@ FEATURES = [
     Feature(
         "Bulk-Only storage",
         "FAT directory enumeration",
-        "Deleted entries, volume labels, long-name fragments",
+        "int FatDirectoryRead(",
         test="[dcltest] PASS vfs usb dir lists entries (1)",
         kind="gate",
         source="KernelAA64/Fs/Fat/FatDir.c",
@@ -668,7 +668,7 @@ FEATURES = [
         "UAS storage",
         "Stream release on replug",
         "msc_release_uas",
-        test="[xhci-uas]: vdisk reuse slot",
+        test="[xhci-uas]: vdisk fresh slot",
         kind="host",
     ),
     Feature(

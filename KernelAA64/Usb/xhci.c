@@ -192,9 +192,10 @@ typedef struct {
 	uint32_t w0, w1, w2, w3;
 } Trb;
 
-/* USB mass storage state.  The vdisk keeps this structure as its private
- * data, so it has to outlive a single plug: the table is indexed by device
- * slot and a re-plugged disk reuses its entry and its registered vdisk. */
+/* A vdisk is a durable handle, while this object is one physical plug.  Do
+ * not put a replacement device back in an old MscDisk: an old handle would
+ * then silently issue I/O to replacement media.  Objects with a registered
+ * vdisk remain as tombstones after unplug; failed probes are reclaimed. */
 struct MscDisk;
 
 typedef struct {
@@ -322,7 +323,6 @@ typedef struct MscDisk {
 	uint8_t in_addr;
 	uint8_t out_addr;
 	uint8_t lun;
-	uint8_t owner; /* device index + 1, zero while the slot is unused */
 	uint32_t block_size;
 	uint64_t max_lba;
 	uint32_t tag;
@@ -339,8 +339,9 @@ typedef struct MscDisk {
 	Ring sring[UAS_NEP][UAS_TAGS];
 } MscDisk;
 
-static MscDisk msc_disks[XHCI_MAX_DEV];
-static MscDisk msc_extra[XHCI_MAX_EXTRA_LUN];
+/* Current secondary LUNs are indexed only for teardown.  Disconnected
+ * entries with a vdisk are deliberately not put back in this table. */
+static MscDisk* msc_extra[XHCI_MAX_EXTRA_LUN];
 static AuVFSNode* serial_nodes[XHCI_MAX_DEV];
 
 static volatile uint32_t* mmio;
@@ -1116,7 +1117,11 @@ static int disable_slot_locked(UsbDev* d) {
 	cmd = ring_push(&cmdring, 0, 0, 0,
 					(TRB_DISABLE_SLOT << 10) | ((uint32_t)d->slot << 24));
 	door(0, 0);
-	(void)wait_cmd(cmd, NULL, &code);
+	if (wait_cmd(cmd, NULL, &code) != 0 || code != 1) {
+		UARTDebugOut("[xhci]: disable slot %d unconfirmed; retaining DMA\r\n",
+					 d->slot);
+		return -1;
+	}
 	dcbaa[d->slot] = 0;
 	clean(dcbaa, PAGE_SIZE);
 	d->slot = 0;
@@ -1130,9 +1135,9 @@ static void dma_release(uint64_t* phys) {
 	}
 }
 
-/* UAS stream context arrays and per-tag rings live in the MscDisk, which
- * outlives a single plug so its vdisk can be reused.  A disconnect has to
- * hand those pages back before the next claim reuses the entry. */
+/* UAS stream context arrays belong to the current physical plug.  On
+ * disconnect they are released while its MscDisk tombstone keeps only the
+ * stale vdisk binding, never transport state for a replacement plug. */
 static void msc_release_uas(MscDisk* m) {
 	int e, t;
 	if (!m->uas)
@@ -1154,15 +1159,20 @@ static void msc_release_uas(MscDisk* m) {
 
 /* Release every page a device owns. Called with usb_lock held so no
  * transfer can be halfway through a ring while the backing page goes back
- * to the allocator. */
-static void dev_release_locked(UsbDev* d) {
+ * to the allocator.  MscDisk objects that own vdisks are retained as
+ * tombstones: an old vdisk must never acquire a replacement device merely
+ * because xHCI reused its slot. */
+static int dev_release_locked(UsbDev* d) {
 	int nhids = d->nhids;
 	int was_bt = d->bt;
 	int idx = (int)(d - devices);
 	int i;
 	if (d->serial_kind && serial_nodes[idx])
 		serial_nodes[idx]->device = NULL;
-	disable_slot_locked(d);
+	if (disable_slot_locked(d) != 0) {
+		d->state = XDEV_CLOSING;
+		return -1;
+	}
 	dma_release(&d->ep0.phys);
 	dma_release(&d->in_phys);
 	dma_release(&d->out_phys);
@@ -1185,14 +1195,25 @@ static void dev_release_locked(UsbDev* d) {
 	if (was_bt && bt_count > 0)
 		bt_count--;
 	if (d->msc) {
-		msc_release_uas(d->msc);
-		d->msc->dev = NULL;
+		MscDisk* m = d->msc;
+		msc_release_uas(m);
+		m->dev = NULL;
+		if (!m->vd)
+			kfree(m);
+		d->msc = NULL;
 	}
-	for (i = 0; i < XHCI_MAX_EXTRA_LUN; i++)
-		if (msc_extra[i].dev == d)
-			msc_extra[i].dev = NULL;
+	for (i = 0; i < XHCI_MAX_EXTRA_LUN; i++) {
+		MscDisk* m = msc_extra[i];
+		if (!m || m->dev != d)
+			continue;
+		m->dev = NULL;
+		msc_extra[i] = NULL;
+		if (!m->vd)
+			kfree(m);
+	}
 	memset(d, 0, sizeof *d);
 	d->state = XDEV_FREE;
+	return 0;
 }
 
 /* Enumeration never publishes a slot until it is READY, so a failure can
@@ -2787,9 +2808,12 @@ static int msc_sync(UsbDev* d, MscDisk* m) {
  * finding a reused slot. */
 static UsbDev* msc_begin(MscDisk* m) {
 	UsbDev* d;
+	if (!m)
+		return NULL;
 	usb_lock();
 	d = m->dev;
-	if (d && (d->state == XDEV_ENUM || d->state == XDEV_READY))
+	if (m->vd && AuVDiskCanIO(m->vd) &&
+		d && (d->state == XDEV_ENUM || d->state == XDEV_READY))
 		d->refs++;
 	else
 		d = NULL;
@@ -2809,15 +2833,16 @@ static int msc_vdisk_read(AuVDisk* vd, uint64_t lba, uint32_t count, uint64_t* b
 	UsbDev* d;
 	int rc;
 
-	if (!m || !buffer || !count || !m->block_size)
-		return 0;
-	if (lba > m->max_lba)
-		return 0;
-	if ((uint64_t)count - 1 > m->max_lba - lba)
-		return 0;
 	d = msc_begin(m);
 	if (!d)
 		return 0;
+	if (!buffer || !count || !m->block_size ||
+		m->block_size != vd->blockSize ||
+		count > INT32_MAX / m->block_size ||
+		lba > m->max_lba || (uint64_t)count - 1 > m->max_lba - lba) {
+		msc_end(d);
+		return 0;
+	}
 	rc = msc_rw_blocks(d, m, lba, count, (uint8_t*)buffer, 1);
 	msc_end(d);
 	return rc ? 0 : (int)((size_t)count * m->block_size);
@@ -2828,15 +2853,16 @@ static int msc_vdisk_write(AuVDisk* vd, uint64_t lba, uint32_t count, uint64_t* 
 	UsbDev* d;
 	int rc;
 
-	if (!m || !buffer || !count || !m->block_size)
-		return 0;
-	if (lba > m->max_lba)
-		return 0;
-	if ((uint64_t)count - 1 > m->max_lba - lba)
-		return 0;
 	d = msc_begin(m);
 	if (!d)
 		return 0;
+	if (!buffer || !count || !m->block_size ||
+		m->block_size != vd->blockSize ||
+		count > INT32_MAX / m->block_size ||
+		lba > m->max_lba || (uint64_t)count - 1 > m->max_lba - lba) {
+		msc_end(d);
+		return 0;
+	}
 	rc = msc_rw_blocks(d, m, lba, count, (uint8_t*)buffer, 0);
 	if (!rc)
 		rc = msc_sync(d, m);
@@ -2865,9 +2891,10 @@ static uint32_t msc_capacity_mb(const MscDisk* m) {
 	return per_mb ? (uint32_t)((m->max_lba + 1) / per_mb) : 0;
 }
 
-/* Initialize the per-plug fields of a LUN without touching its vdisk, so a
- * re-plugged device can reuse the registered disk entry. */
+/* Initialize the per-plug fields of a LUN.  This deliberately never touches
+ * an old vdisk: its MscDisk is a tombstone once the plug is gone. */
 static void msc_lun_init(MscDisk* m, UsbDev* d, MscDisk* primary, uint8_t lun) {
+	memset(m, 0, sizeof *m);
 	m->dev = d;
 	m->lun = lun;
 	m->xport = primary;
@@ -2876,36 +2903,29 @@ static void msc_lun_init(MscDisk* m, UsbDev* d, MscDisk* primary, uint8_t lun) {
 	m->iface = primary->iface;
 	m->in_addr = primary->in_addr;
 	m->out_addr = primary->out_addr;
-	m->block_size = 0;
-	m->max_lba = 0;
 }
 
-/* Find the secondary-LUN entry this device used last time, or an unused
- * one.  Entries are never recycled: keeping the owner across a disconnect
- * is what lets a re-plugged device reuse the vdisk it registered. */
+/* Allocate a new secondary-LUN object for every physical plug.  Reusing an
+ * entry by slot or LUN would let an old vdisk callback reach replacement
+ * media, so only currently live entries occupy this bounded index. */
 static MscDisk* msc_alloc_lun(UsbDev* d, MscDisk* primary, uint8_t lun,
 							  const char* tag) {
-	int owner = (int)(d - devices) + 1;
-	MscDisk* unused = NULL;
+	MscDisk* m;
 	int i;
 
-	for (i = 0; i < XHCI_MAX_EXTRA_LUN; i++) {
-		MscDisk* m = &msc_extra[i];
-		if (m->owner == (uint8_t)owner && m->lun == lun) {
-			msc_lun_init(m, d, primary, lun);
-			return m;
-		}
-		if (!m->owner && !unused)
-			unused = m;
-	}
-	if (!unused) {
+	for (i = 0; i < XHCI_MAX_EXTRA_LUN; i++)
+		if (!msc_extra[i])
+			break;
+	if (i == XHCI_MAX_EXTRA_LUN) {
 		UARTDebugOut("[xhci-%s]: no slot for lun %d\r\n", tag, (int)lun);
 		return NULL;
 	}
-	unused->owner = (uint8_t)owner;
-	unused->vd = NULL;
-	msc_lun_init(unused, d, primary, lun);
-	return unused;
+	m = (MscDisk*)kmalloc(sizeof *m);
+	if (!m)
+		return NULL;
+	msc_lun_init(m, d, primary, lun);
+	msc_extra[i] = m;
+	return m;
 }
 
 /* Report LUNS returns an 8-byte list header followed by eight bytes per
@@ -2952,13 +2972,13 @@ static void msc_set_diskname(AuVDisk* vd, const char* product, uint8_t lun) {
 }
 
 /* Run the SCSI probe and publish a vdisk once the transport is live.  BOT
- * and UAS share the command set, so everything above the transport is
- * identical; tag names the transport in the boot log. */
+ * and UAS share the command set.  Every invocation creates a new vdisk:
+ * without a durable device/LUN identity, slot reuse cannot prove that an
+ * old handle refers to the replacement media. */
 static int msc_publish(UsbDev* d, MscDisk* m, const char* tag) {
 	char product[17];
 	uint8_t* block;
 	AuVDisk* vd;
-	int fresh = 0;
 
 	UARTDebugOut("[xhci-%s]: lun %d\r\n", tag, (int)m->lun);
 	memset(product, 0, sizeof product);
@@ -2974,14 +2994,11 @@ static int msc_publish(UsbDev* d, MscDisk* m, const char* tag) {
 	UARTDebugOut("[xhci-%s]: capacity %d MB x %d bytes\r\n", tag,
 				 (int)msc_capacity_mb(m), (int)m->block_size);
 
-	/* Reading and rewriting LBA 0 proves both data directions.  A read-only
-	 * disk fails the write with CHECK CONDITION, which also exercises the
-	 * sense path. */
 	block = (uint8_t*)kmalloc(m->block_size);
 	if (block) {
 		if (msc_rw_blocks(d, m, 0, 1, block, 1) == 0) {
-			UARTDebugOut("[xhci-%s]: read lba0 %x %x %x %x\r\n", tag, block[0], block[1],
-						 block[2], block[3]);
+			UARTDebugOut("[xhci-%s]: read lba0 %x %x %x %x\r\n", tag, block[0],
+						 block[1], block[2], block[3]);
 			if (msc_rw_blocks(d, m, 0, 1, block, 0) == 0) {
 				msc_sync(d, m);
 				UARTDebugOut("[xhci-%s]: write lba0 ok\r\n", tag);
@@ -2991,10 +3008,6 @@ static int msc_publish(UsbDev* d, MscDisk* m, const char* tag) {
 		} else {
 			UARTDebugOut("[xhci-%s]: read lba0 failed\r\n", tag);
 		}
-		/* A disk past 2 TiB needs READ (16)/WRITE (16); prove both
-		 * 64-bit address paths once at probe time instead of on the
-		 * first deep access.  The block just read is written back
-		 * unchanged, so the probe does not alter the disk. */
 		if (m->max_lba > 0xffffffffull) {
 			if (msc_rw_blocks(d, m, m->max_lba, 1, block, 1) == 0) {
 				UARTDebugOut("[xhci-%s]: read last lba ok\r\n", tag);
@@ -3010,46 +3023,39 @@ static int msc_publish(UsbDev* d, MscDisk* m, const char* tag) {
 		}
 		kfree(block);
 	}
-
-	if (!m->vd) {
-		m->vd = AuCreateVDisk();
-		if (!m->vd)
-			return -1;
-		fresh = 1;
-	}
-	vd = m->vd;
+	if (m->max_lba == UINT64_MAX)
+		return -1;
+	vd = AuCreateVDisk();
+	if (!vd)
+		return -1;
 	msc_set_diskname(vd, product, m->lun);
 	memset(vd->serialNumber, 0, sizeof vd->serialNumber);
 	strncpy(vd->serialNumber, d->serial[0] ? d->serial : "USB-MSC",
 			sizeof vd->serialNumber - 1);
 	vd->blockSize = m->block_size;
-	vd->max_blocks = (uint64_t)m->max_lba + 1;
+	vd->max_blocks = m->max_lba + 1;
 	vd->data = m;
 	vd->Read = msc_vdisk_read;
 	vd->Write = msc_vdisk_write;
 	vd->Flush = msc_vdisk_flush;
-	if (fresh)
-		AuVDiskRegister(vd);
-	else {
-		/* The disk entry and its file system outlive an unplug.  Mark
-		 * the transport present again and reattach the same volume
-		 * under the letter it reserved at first registration. */
-		AuVDiskSetOnline(vd, 1);
-		UARTDebugOut("[xhci-%s]: vdisk reuse slot %d\r\n", tag, d->slot);
+	m->vd = vd;
+	if (AuVDiskRegister(vd) != 0) {
+		m->vd = NULL;
+		kfree(vd);
+		return -1;
 	}
-
+	UARTDebugOut("[xhci-%s]: vdisk fresh slot %d\r\n", tag, d->slot);
 	UARTDebugOut("[xhci-%s]: vdisk %s ready on port %d slot %d\r\n", tag, vd->diskname,
 				 d->port, d->slot);
 	return 1;
 }
 
 /* LUN 0 is live, so the target can answer REPORT LUNS.  A target that
- * rejects it is a single-LUN device and keeps the old behavior.  BOT and
- * UAS share the command set and the per-LUN transport, so discovery only
- * needs the tag that names the transport in the boot log. */
-static void msc_publish_luns(UsbDev* d, MscDisk* m, const char* tag) {
+ * rejects it is a single-LUN device and keeps the old behavior. */
+static int msc_publish_luns(UsbDev* d, MscDisk* m, const char* tag) {
 	uint8_t luns[XHCI_MAX_EXTRA_LUN];
 	int nlun;
+	int published = 0;
 	int i;
 
 	nlun = msc_report_luns(d, m, luns, XHCI_MAX_EXTRA_LUN);
@@ -3059,9 +3065,12 @@ static void msc_publish_luns(UsbDev* d, MscDisk* m, const char* tag) {
 		MscDisk* x = msc_alloc_lun(d, m, luns[i], tag);
 		if (!x)
 			continue;
-		if (msc_publish(d, x, tag) < 0)
+		if (msc_publish(d, x, tag) > 0)
+			published++;
+		else
 			UARTDebugOut("[xhci-%s]: lun %d probe failed\r\n", tag, (int)luns[i]);
 	}
+	return published;
 }
 
 /* Bind a Bulk-Only Transport mass-storage interface.  INQUIRY and READ
@@ -3139,23 +3148,27 @@ static int claim_msc(UsbDev* d, const uint8_t* desc, int len, uint8_t cfgval) {
 		return -1;
 	}
 
-	m = &msc_disks[d - devices];
+	m = (MscDisk*)kmalloc(sizeof *m);
+	if (!m)
+		return -1;
+	memset(m, 0, sizeof *m);
 	m->dev = d;
 	m->uas = 0;
 	m->lun = 0;
-	m->owner = 0;
 	m->xport = NULL;
-	m->streams = 0;
 	m->iface = (uint8_t)iface;
 	m->in_addr = in_addr;
 	m->out_addr = out_addr;
-	m->block_size = 0;
-	m->max_lba = 0;
 	d->msc = m;
 
-	if (msc_publish(d, m, "msc") < 0)
-		return -1;
-	msc_publish_luns(d, m, "msc");
+	{
+		int published = msc_publish(d, m, "msc") > 0;
+		published += msc_publish_luns(d, m, "msc");
+		if (!published) {
+			UARTDebugOut("[xhci-msc]: no LUN published; retrying enumeration\r\n");
+			return -1;
+		}
+	}
 	return 1;
 }
 
@@ -3235,18 +3248,18 @@ static int claim_uas(UsbDev* d, const uint8_t* desc, int len, uint8_t cfgval) {
 		}
 	}
 
-	m = &msc_disks[d - devices];
+	m = (MscDisk*)kmalloc(sizeof *m);
+	if (!m)
+		return -1;
+	memset(m, 0, sizeof *m);
 	m->dev = d;
 	m->uas = 1;
 	m->lun = 0;
-	m->owner = 0;
 	m->xport = NULL;
 	m->streams = 0;
 	m->iface = (uint8_t)iface;
 	m->in_addr = usage_addr[2];
 	m->out_addr = usage_addr[1];
-	m->block_size = 0;
-	m->max_lba = 0;
 	d->msc = m;
 
 	d->bin_buf = (uint8_t*)dma_page(&d->bin_phys);
@@ -3337,10 +3350,14 @@ static int claim_uas(UsbDev* d, const uint8_t* desc, int len, uint8_t cfgval) {
 		UARTDebugOut("[xhci-uas]: configure endpoint failed\r\n");
 		return -1;
 	}
-
-	if (msc_publish(d, m, "uas") < 0)
-		return -1;
-	msc_publish_luns(d, m, "uas");
+	{
+		int published = msc_publish(d, m, "uas") > 0;
+		published += msc_publish_luns(d, m, "uas");
+		if (!published) {
+			UARTDebugOut("[xhci-uas]: no LUN published; retrying enumeration\r\n");
+			return -1;
+		}
+	}
 	return 1;
 }
 
@@ -4481,18 +4498,30 @@ static void dev_disconnect(UsbDev* d) {
 	while (__atomic_load_n(&d->refs, __ATOMIC_ACQUIRE) != 0)
 		spin_ms(1);
 
-	/* Drop the volumes before the transport goes away.  The fs node and
-	 * its FatFS are deliberately kept: a re-plug reuses the same vdisk,
-	 * and an open file descriptor may still point at the node. */
-	if (d->msc && d->msc->vd)
-		AuVDiskSetOnline(d->msc->vd, 0);
-	for (i = 0; i < XHCI_MAX_EXTRA_LUN; i++)
-		if (msc_extra[i].dev == d && msc_extra[i].vd)
-			AuVDiskSetOnline(msc_extra[i].vd, 0);
+	/* Remove old mounts and leave old vdisk handles as tombstones.  A
+	 * replacement plug always gets a new vdisk; SetOnline(1) is forbidden
+	 * because slot reuse does not establish durable media identity. */
+	if (d->msc && d->msc->vd) {
+		AuVDiskRetire(d->msc->vd);
+		UARTDebugOut(d->msc->uas ? "[xhci-uas]: vdisk retired slot %d\r\n"
+						 : "[xhci-msc]: vdisk retired slot %d\r\n",
+					 d->slot);
+	}
+	for (i = 0; i < XHCI_MAX_EXTRA_LUN; i++) {
+		MscDisk* m = msc_extra[i];
+		if (m && m->dev == d && m->vd) {
+			AuVDiskRetire(m->vd);
+			UARTDebugOut(m->uas ? "[xhci-uas]: vdisk retired lun %d\r\n"
+						 : "[xhci-msc]: vdisk retired lun %d\r\n",
+					 (int)m->lun);
+		}
+	}
 
 	usb_lock();
-	dev_release_locked(d);
+	int released = dev_release_locked(d) == 0;
 	usb_unlock();
+	if (!released)
+		return;
 	UARTDebugOut("[xhci]: device on port %s route %x released\r\n",
 				 path, (unsigned)route);
 }

@@ -533,15 +533,10 @@ void gpu_virt_interrupt(int spinum) {
 	 * line first we keep reading back the zeroed buffer gpu_execute_command
 	 * memset before submitting, so every command "times out" even though
 	 * the IRQ fires -- same class of bug already fixed for virtio-tablet's
-	 * ring reads. Must use the plain dc_ivac() here, not
-	 * aa64_dc_ivac_range() -- the range helper calls AA64SleepUS(100),
-	 * which busy-waits via a _wfi() loop for the counter to advance. This
-	 * function runs in IRQ context (called from GICCallSPIHandler), and
-	 * calling a WFI-based delay from inside an interrupt handler deadlocks
-	 * the core waiting for a wake event that can't arrive at this priority
-	 * -- found by GDB-sampling the stuck PC and landing exactly on that
-	 * _wfi(). dc_ivac() itself only needed AU_EXPORT added in
-	 * aa64lowlevel.h to be callable from a driver DLL. --axiss */
+	 * ring reads. Use the single-line dc_ivac() here; the old range helper
+	 * used to delay via a WFI loop, which was unsafe in IRQ context.
+	 * dc_ivac() only needed AU_EXPORT added in aa64lowlevel.h to be
+	 * callable from a driver DLL. --axiss */
 	dc_ivac((uint64_t)resp_phys);
 	dsb_sy_barrier();
 	virtio_gpu_ctrl_hdr* resp = (virtio_gpu_ctrl_hdr*)resp_phys;

@@ -106,8 +106,16 @@ AuVFSNode* FatCreateDir(AuVFSNode* fsys,char* filename) {
 
 					/* allocate a new cluster for dir*/
 					uint32_t cluster = FatFindFreeCluster(fsys);
-					FatAllocCluster(fsys, cluster, FAT_EOC_MARK);
-					FatClearCluster(fsys, cluster);
+					if (!cluster ||
+						!FatAllocCluster(fsys, cluster, FAT_EOC_MARK) ||
+						!FatClearCluster(fsys, cluster)) {
+						if (cluster)
+							FatAllocCluster(fsys, cluster, 0);
+						AuPmmngrFree((void*)V2P((size_t)buff));
+						kfree(parent);
+						kfree(file);
+						return NULL;
+					}
 
 					dirent->attrib = FAT_ATTRIBUTE_DIRECTORY;
 					dirent->first_cluster = cluster & 0x0000FFFF;

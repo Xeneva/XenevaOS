@@ -60,7 +60,7 @@ evidence() {
 	fi
 	echo "gate log: $log"
 	grep -E \
-		'\[dcltest\] SUMMARY|\[bttest\] SUMMARY|\[dcltest\] PASS vfs|\[xhci-hid\]: report iface|HID (keyboard|pointer) ready|\[xhci-hotplug\]: disconnect|\[xhci-msc\]: vdisk reuse|\[fat\]: USB|\[vdisk\]: USB|test_all: (ALL GREEN|[0-9]+ FAILED)' \
+		'\[dcltest\] SUMMARY|\[bttest\] SUMMARY|\[dcltest\] PASS vfs|\[xhci-hid\]: report iface|HID (keyboard|pointer) ready|\[xhci-hotplug\]: disconnect|\[xhci-(msc|uas)\]: vdisk (fresh|retired)|\[fat\]: USB|\[vdisk\]: USB|test_all: (ALL GREEN|[0-9]+ FAILED)' \
 		"$log" || true
 }
 

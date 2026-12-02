@@ -108,6 +108,11 @@ set -e
 #   --force-legacy-build    Reuse an existing initrd2.img instead of rebuilding it.
 #   --install-deps          Install required host packages for this distro.
 #   --initrd-size-mb=N      Override the auto-computed initrd2.img size.
+#   --xfs-root              Build initrd2.img as XFS instead of FAT32.  The
+#                           populated root enables the optional ro-compat
+#                           btrees, so shortform file creation under it is
+#                           unsupported.  Requires xfsprogs >= 6.17.
+#   --xfs-root-size-mb=N    Size of the XFS root initrd (default 400, min 384).
 #   --data-size-mb=N        Size of the persistent data.img virtio-blk disk
 #                           (default 256). Created once and reused, so files
 #                           written to /data survive across runs.
@@ -220,6 +225,9 @@ DATA_SIZE_MB=256
 NO_DATA_DISK=0
 FORCE_DATA_DISK=0
 EXTRA_DISKS=()
+XFS_ROOT=0
+XFS_ROOT_SIZE_MB=400
+disk_cache_opt=""
 LOG_ENABLED=1
 LOG_DIR="${XENEVA_LOG_DIR:-}"
 LOG_KEEP=5
@@ -619,6 +627,8 @@ while [ $# -gt 0 ]; do
             ;;
         --test-musl) TEST_MUSL=1 ;;
         --initrd-size-mb=*) INITRD_SIZE_MB="${1#--initrd-size-mb=}" ;;
+        --xfs-root) XFS_ROOT=1 ;;
+        --xfs-root-size-mb=*) XFS_ROOT=1; XFS_ROOT_SIZE_MB="${1#--xfs-root-size-mb=}" ;;
         --iso) ISO=1 ;;
         --iso=*) ISO=1; ISO_OUTPUT="${1#--iso=}" ;;
         --tui) TUI=1 ;;
@@ -685,6 +695,17 @@ case "$LOG_KEEP" in
 esac
 
 if [ "${#EXTRA_DISKS[@]}" -gt 0 ]; then
+    case "${XENEVA_DISK_CACHE:-}" in
+        "") ;;
+        none|writeback|writethrough|directsync|unsafe)
+            disk_cache_opt=",cache=${XENEVA_DISK_CACHE}"
+            ;;
+        *)
+            printf "${STY_RED}[%s]: invalid XENEVA_DISK_CACHE=%s (use none|writeback|writethrough|directsync|unsafe)${STY_RST}\n" \
+                "$0" "$XENEVA_DISK_CACHE" >&2
+            exit 1
+            ;;
+    esac
     seen_disks=" "
     for entry in "${EXTRA_DISKS[@]}"; do
         mode="${entry%%:*}"
@@ -887,6 +908,35 @@ if [ "$TEST_MUSL" -eq 1 ] && [ "$FORCE_LEGACY_BUILD" -eq 1 ]; then
 	exit 1
 fi
 
+# mkfs.xfs -p <directory> is the 6.17+ populate mode.  Older xfsprogs
+# interpret -p as a protofile path and silently fail on a directory.
+xfsprogs_supports_populate() {
+	local ver major minor rest
+	ver=$(mkfs.xfs -V 2>&1 | awk '{print $3}' | head -1)
+	major=${ver%%.*}
+	rest=${ver#*.}
+	minor=${rest%%.*}
+	case "$major" in ''|*[!0-9]*) return 1 ;; esac
+	case "$minor" in ''|*[!0-9]*) return 1 ;; esac
+	[ "$major" -gt 6 ] && return 0
+	[ "$major" -eq 6 ] && [ "$minor" -ge 17 ]
+}
+
+if [ "$XFS_ROOT" -eq 1 ]; then
+	if [ "$FORCE_LEGACY_BUILD" -eq 1 ] || [ -n "$INITRD_SIZE_MB" ] ||
+		[ "$TEST_MUSL" -eq 1 ] || [ "$BLEED" -eq 1 ] ||
+		[ "$NO_NETWORK" -eq 1 ] || [ "$NO_AUDIO" -eq 1 ] ||
+		[ "$NO_DOOM" -eq 1 ] || [ "$NO_NETSURF" -eq 1 ] ||
+		[ -n "$ISOLATE_CPUS" ]; then
+		printf "${STY_RED}[$0]: --xfs-root does not yet support --force-legacy-build, --initrd-size-mb, --test-musl, --bleed, --no-*, or --isolate-cpus.${STY_RST}\n"
+		exit 1
+	fi
+	if [ "$XFS_ROOT_SIZE_MB" -gt 480 ]; then
+		printf "${STY_RED}[$0]: --xfs-root-size-mb must leave room in the 512 MiB ESP.${STY_RST}\n"
+		exit 1
+	fi
+fi
+
 if { [ "$NO_NETWORK" -eq 1 ] || [ "$NO_AUDIO" -eq 1 ] || [ "$NO_DOOM" -eq 1 ] || [ "$NO_NETSURF" -eq 1 ]; } && [ "$FORCE_LEGACY_BUILD" -eq 1 ]; then
 	printf "${STY_RED}[$0]: --no-network/--no-audio/--no-doom/--no-netsurf need a freshly packed initrd; they cannot be combined with --force-legacy-build.${STY_RST}\n"
 	exit 1
@@ -949,6 +999,19 @@ if [ -n "$INITRD_SIZE_MB" ]; then
     esac
     if [ "$BLEED" -eq 1 ] && [ "$INITRD_SIZE_MB" -lt 48 ]; then
         printf "${STY_RED}[$0]: bleed initrds must be at least 48 MiB for the AArch64 initrd plus userspace.${STY_RST}\n"
+        exit 1
+    fi
+fi
+
+if [ "$XFS_ROOT" -eq 1 ]; then
+    case "$XFS_ROOT_SIZE_MB" in
+        ''|*[!0-9]*)
+            printf "${STY_RED}[$0]: --xfs-root-size-mb must be a whole number.${STY_RST}\n"
+            exit 1
+        ;;
+    esac
+    if [ "$XFS_ROOT_SIZE_MB" -lt 384 ]; then
+        printf "${STY_RED}[$0]: --xfs-root-size-mb must be at least 384 MiB; smaller images put the internal log past sb_dblocks.${STY_RST}\n"
         exit 1
     fi
 fi
@@ -1023,9 +1086,20 @@ if [ "$INSTALL_DEPS" -eq 1 ]; then
         "$function"
     done
     pause
+    # Only package installation needs the sudo keepalive. Stop it before
+    # image assembly installs its own cleanup traps.
+    trap sudo_stop EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     sudo_session
-    trap sudo_stop EXIT INT TERM
     source "$SCRIPT_DIR/lib/distro/${OS_GROUP_ID}.sh" -d "--$TOOLCHAIN"
+    sudo_stop
+    trap - EXIT INT TERM
+fi
+
+if [ "$XFS_ROOT" -eq 1 ] && ! xfsprogs_supports_populate; then
+    printf "${STY_RED}[$0]: --xfs-root requires xfsprogs >= 6.17 for directory populate support.${STY_RST}\n"
+    exit 1
 fi
 
 # --- Preflight ---
@@ -1033,6 +1107,9 @@ fi
 echo "[+] Checking required host tools..."
 MISSING_TOOLS=()
 REQUIRED_TOOLS=(mkfs.vfat mcopy mmd)
+if [ "$XFS_ROOT" -eq 1 ]; then
+    REQUIRED_TOOLS+=(mkfs.xfs)
+fi
 if [ "$ISO" -eq 1 ]; then
     REQUIRED_TOOLS+=(xorriso)
 else
@@ -1248,7 +1325,45 @@ done
 
 # --- Assemble initrd2.img ---
 
-if [ "$FORCE_LEGACY_BUILD" -eq 0 ]; then
+if [ "$FORCE_LEGACY_BUILD" -eq 0 ] && [ "$XFS_ROOT" -eq 1 ]; then
+    if [ ! -f Process/Init/init.exe ]; then
+        printf "${STY_RED}[$0]: --xfs-root needs Process/Init/init.exe; build init first.${STY_RST}\n"
+        exit 1
+    fi
+    # Stage the root payload instead of deleting tracked files from the
+    # worktree.  mkfs.xfs -p walks this copy, so cores.cnf and the optional
+    # musl guests are omitted without touching Resources/resources.
+    xfs_stage=""
+    xfs_image=""
+    cleanup_xfs_root() {
+        if [ -n "$xfs_image" ]; then
+            rm -f -- "$xfs_image"
+        fi
+        if [ -n "$xfs_stage" ]; then
+            rm -rf -- "$xfs_stage"
+        fi
+    }
+    trap cleanup_xfs_root EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    xfs_stage="$(mktemp -d "${TMPDIR:-/tmp}/xeneva-xfs-root.XXXXXX")"
+    cp -a Resources/resources/. "$xfs_stage"/
+    rm -f "$xfs_stage/cores.cnf" "$xfs_stage/hello.elf" "$xfs_stage/musl.elf"
+    cp --remove-destination Process/Init/init.exe "$xfs_stage/init.exe"
+    echo "[+] Creating ${XFS_ROOT_SIZE_MB}MB XFS root initrd2.img from staged resources..."
+    # Keep the previous image intact until the new one has been formatted.
+    xfs_image="$(mktemp ./.initrd2.img.XXXXXX)"
+    truncate -s "${XFS_ROOT_SIZE_MB}M" "$xfs_image"
+    mkfs.xfs -f -L XENEVAROOT \
+        -m crc=1,finobt=1,rmapbt=1,reflink=1,inobtcount=1,bigtime=1 \
+        -i sparse=1,nrext64=1,exchange=0 \
+        -n ftype=1,parent=0 -p "$xfs_stage" "$xfs_image"
+    rm -rf -- "$xfs_stage"
+    xfs_stage=""
+    mv -fT -- "$xfs_image" initrd2.img
+    xfs_image=""
+    trap - EXIT INT TERM
+elif [ "$FORCE_LEGACY_BUILD" -eq 0 ]; then
     if [ -n "$INITRD_SIZE_MB" ]; then
         initrd_size_mb="$INITRD_SIZE_MB"
     elif [ "$BLEED" -eq 1 ]; then
@@ -1610,9 +1725,8 @@ else
 fi
 
 # Second virtio-blk drive: the persistent guest data disk (mounted at /data by
-# virtblk.dll). writethrough so host-side data.img is authoritative even
-# though the guest has no block-cache flush path yet. Never recreated
-# implicitly -- only by --force-data-disk. --axiss
+# virtblk.dll). Writethrough preserves disk-backed completion even for
+# callers that don't explicitly flush. Only --force-data-disk recreates it.
 if [ "$NO_DATA_DISK" -eq 0 ]; then
     if [ ! -f data.img ]; then
         printf "${STY_RED}[$0]: data.img missing and --no-data-disk not given; this should not happen.${STY_RST}\n"
@@ -1657,15 +1771,22 @@ if [ -n "$WSTORE_IMG" ]; then
 fi
 
 disk_index=0
+# Optional benchmark knob: XENEVA_DISK_CACHE=none|writeback|writethrough|
+# directsync|unsafe forces the extra-disk cache mode.  Unset keeps the
+# historical behaviour (read-only/default, read-write/writethrough).
 for entry in "${EXTRA_DISKS[@]}"; do
     mode="${entry%%:*}"
     path="${entry#*:}"
     fmt="$(disk_format_for "$path")"
     drive_opts="file=${path//,/,,},format=$fmt,if=none,id=xdisk$disk_index"
     if [ "$mode" = ro ]; then
-        drive_opts="$drive_opts,readonly=on"
+        drive_opts="$drive_opts,readonly=on${disk_cache_opt}"
     else
-        drive_opts="$drive_opts,cache=writethrough"
+        if [ -n "$disk_cache_opt" ]; then
+            drive_opts="$drive_opts${disk_cache_opt}"
+        else
+            drive_opts="$drive_opts,cache=writethrough"
+        fi
     fi
     QEMU_ARGS+=(-drive "$drive_opts")
     QEMU_ARGS+=(-device "virtio-blk-pci,drive=xdisk$disk_index,disable-legacy=on")

@@ -673,6 +673,24 @@ extern "C" void main(int argc, char* argv[]) {
 		_KePrint("[init]: dcltest.exe absent, skipping DCL self-test\r\n");
 	}
 
+	/* xfstest: XFS end-to-end test. Same opt-in-by-presence rule
+	 * as dcltest.exe; results go to /dev/kmsg on the serial log. */
+	int xtest = _KeOpenFile("/xfstest.exe", FILE_OPEN_READ_ONLY);
+	if (xtest != -1) {
+		_KeCloseFile(xtest);
+		proc = _KeCreateProcess(0, "xfstest");
+		if (proc <= 0) {
+			_KePrint("[init]: could not create xfstest process\r\n");
+		} else if (_KeSetUID(proc, UAC_NORMAL_USER) != 0 ||
+				   _KeSetGID(proc, UAC_NORMAL_USER) != 0 ||
+				   _KeCredAddSGroup(proc, ggid_misc_world) != 0 ||
+				   _KeCredSetCap(proc, 0) != 0) {
+			_KePrint("[init]: could not set unprivileged credentials for xfstest\r\n");
+		} else {
+			_KeProcessLoadExec(proc, "/xfstest.exe", 0, NULL);
+		}
+	}
+
 	/* bttest: /dev/bt0 end-to-end test. Same opt-in-by-presence rule as
 	 * dcltest.exe -- production images do not carry the binary. It gets
 	 * the world-group credentials the device node expects, and is spawned

@@ -226,6 +226,7 @@ int FileSetOffset(int fd, size_t offset) {
 	AuVFSNode* file = current_proc->fds[fd];
 	if (!file)
 		return -1;
+
 	if (!((file->flags & FS_FLAG_FILE_SYSTEM) || (file->flags & FS_FLAG_DEVICE) ||
 		  (file->flags & FS_FLAG_PIPE) || (file->flags & FS_FLAG_DIRECTORY) ||
 		  (file->flags & FS_FLAG_TTY))) {
@@ -237,7 +238,8 @@ int FileSetOffset(int fd, size_t offset) {
 		if (!fsys)
 			return -1;
 		size_t block = AuVFSGetBlockFor(fsys, file, offset);
-		file->current = block;
+		if (block == (size_t)-1)
+			return -1;
 	} else
 		file->pos = offset;
 
@@ -291,8 +293,13 @@ size_t ReadFile(int fd, void* buffer, size_t length) {
 	/* every general file will contain its
 	 * file system node as device */
 	AuVFSNode* fsys = (AuVFSNode*)file->device;
-	if (file->flags & FS_FLAG_GENERAL && !(file->flags & FS_FLAG_TTY)) {
-		ret_bytes = AuVFSNodeRead(fsys, file, aligned_buffer, length);
+	if (fsys && file->flags & FS_FLAG_GENERAL &&
+		!(file->flags & (FS_FLAG_TTY | FS_FLAG_DEVICE | FS_FLAG_PIPE))) {
+		if (fsys->read_user)
+			ret_bytes = fsys->read_user(fsys, file, buffer, length);
+		else {
+			ret_bytes = AuVFSNodeRead(fsys, file, aligned_buffer, length);
+		}
 	}
 	if (file->flags & FS_FLAG_DEVICE) {
 		/* devfs will handle*/
@@ -352,7 +359,7 @@ size_t WriteFile(int fd, void* buffer, size_t length) {
 		return 0;
 	}
 	size_t write_bytes = 0;
-	size_t ret_bytes;
+	size_t ret_bytes = 0;
 	/* every general file will contain its
 	* file system node as device */
 	AuVFSNode* fsys = (AuVFSNode*)file->device;
@@ -374,7 +381,8 @@ size_t WriteFile(int fd, void* buffer, size_t length) {
 		return done;
 	}
 
-	if (file->flags & FS_FLAG_GENERAL && !(file->flags & FS_FLAG_TTY)) {
+	if (fsys && file->flags & FS_FLAG_GENERAL &&
+		!(file->flags & (FS_FLAG_TTY | FS_FLAG_DEVICE | FS_FLAG_PIPE))) {
 		/* the staging buffer is one physical page and FatWrite only ever
 		 * sees that single page, but this used to hand it the *full*
 		 * length in one shot. for length > PAGE_SIZE that walked the
@@ -389,24 +397,58 @@ size_t WriteFile(int fd, void* buffer, size_t length) {
 		 * correctly across the loop --axiss */
 		size_t remaining = length;
 		uint8_t* src = aligned_buffer;
-		/* one staging page for the whole write, not one per 4K chunk */
-		uint64_t* buff = (uint64_t*)P2V((size_t)AuPmmngrAllocPage(AURORA_PAGE_NORMAL));
+		/* Some filesystems (XFS) can issue one large contiguous request.
+		 * Keep the default one-page staging path for FAT and every other
+		 * filesystem; switch to a larger physically contiguous run for
+		 * any multi-page write. */
+		size_t stage_bytes = PAGE_SIZE;
+		if (fsys->write_chunk >= PAGE_SIZE * 2 && length > PAGE_SIZE) {
+			stage_bytes = fsys->write_chunk;
+			if (stage_bytes > length)
+				stage_bytes = length;
+			stage_bytes = (stage_bytes + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
+		}
+		uint32_t stage_pages = (uint32_t)(stage_bytes / PAGE_SIZE);
+		uint64_t stage_phys = stage_pages > 1
+			? AuPmmngrAllocPages(stage_pages, 1, 0, AURORA_PAGE_DMA_STAGE)
+			: AuPmmngrAllocPage(AURORA_PAGE_NORMAL);
+		if (stage_phys == PMM_INVALID_PHYS) {
+			stage_bytes = PAGE_SIZE;
+			stage_pages = 1;
+			stage_phys = AuPmmngrAllocPage(AURORA_PAGE_NORMAL);
+		}
+		if (stage_phys == PMM_INVALID_PHYS)
+			return 0;
+		uint64_t* buff = (uint64_t*)P2V(stage_phys);
 		while (remaining > 0) {
-			size_t chunk = remaining > PAGE_SIZE ? PAGE_SIZE : remaining;
-			memset(buff, 0, PAGE_SIZE);
-			/* copy from src: this copied from aligned_buffer every time,
-			 * so each 4K chunk of a longer write repeated the first one */
+			size_t chunk = remaining > stage_bytes ? stage_bytes : remaining;
+			if (stage_pages == 1)
+				memset(buff, 0, chunk);
 			if (__bordoisila_copy_from_user(buff, src, chunk) != 0) {
-				AuPmmngrReleasePage((uint64_t)V2P((size_t)buff));
+				if (stage_pages > 1)
+					AuPmmngrReleasePages(stage_phys);
+				else
+					AuPmmngrReleasePage(stage_phys);
 				/* bytes actually written, not the bytes left over */
 				return length - remaining;
 			}
-			AuVFSNodeWrite(fsys, file, buff, chunk);
-			src += chunk;
-			remaining -= chunk;
+			size_t w = AuVFSNodeWrite(fsys, file, buff, chunk);
+			if (!w)
+				break;
+			if (w > chunk)
+				w = chunk;
+			src += w;
+			remaining -= w;
+			/* A short staged write can leave the range pinned by a failed
+			 * device. Return the completed prefix without reusing it. */
+			if (stage_pages > 1 && w < chunk)
+				break;
 		}
-		AuPmmngrReleasePage((uint64_t)V2P((size_t)buff));
-		return length;
+		if (stage_pages > 1)
+			AuPmmngrReleasePages(stage_phys);
+		else
+			AuPmmngrReleasePage(stage_phys);
+		return length - remaining;
 	}
 
 	if (file->flags & FS_FLAG_TTY) {
@@ -558,22 +600,28 @@ int CloseFile(int fd) {
  * @param arg -- argument to pass
  */
 int FileIoControl(int fd, int code, void* arg) {
+	const int bad_fd = code == FILE_IOCTL_SYNC ? -1 : 0;
 	if (fd < 0)
 		return -1;
 	if (fd >= FILE_DESC_PER_PROCESS)
-		return 0;
+		return bad_fd;
 	AuThread* current_thr = AuGetCurrentThread();
 	if (!current_thr)
-		return 0;
+		return bad_fd;
 	AuProcess* current_proc = AuProcessFindThread(current_thr);
 	if (!current_proc) {
 		current_proc = AuProcessFindSubThread(current_thr);
 		if (!current_proc)
-			return 0;
+			return bad_fd;
 	}
 	AuVFSNode* file = current_proc->fds[fd];
 
 	if (!file)
+		return -1;
+
+	if (code == FILE_IOCTL_SYNC &&
+		(!(file->flags & FS_FLAG_GENERAL) || !file->iocontrol ||
+		 !BordoisilaCapCheckRights(current_proc, fd, CAP_WRITE)))
 		return -1;
 
 	int ret = 0;
@@ -604,6 +652,10 @@ int FileStat(int fd, void* buf) {
 	}
 	AuVFSNode* file = current_proc->fds[fd];
 	if (!file)
+		return -1;
+
+	if ((file->flags & FS_FLAG_REFRESHABLE) && file->refresh &&
+		file->refresh((AuVFSNode*)file->device, file) != 0)
 		return -1;
 
 	AuFileStatus* status = (AuFileStatus*)buf;

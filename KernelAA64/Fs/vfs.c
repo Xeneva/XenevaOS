@@ -30,6 +30,7 @@
 **/
 
 #include <Fs/vfs.h>
+#include <Sync/spinlock.h>
 #include <Fs/Dev/devfs.h>
 #include <_null.h>
 #include <aucon.h>
@@ -37,6 +38,7 @@
 #include <Drivers/uart.h>
 #include <Fs/Dev/devfs.h>
 #include <Fs/vdisk.h>
+#include <fixup.h>
 #include <string.h>
 #include <Ipc/postbox.h>
 #include <Fs/pipe.h>
@@ -49,7 +51,11 @@
 
 AuVFSContainer* __RootContainer;
 AuVFSNode* __RootFS;
+/* 0 = free, 1 = reserved-but-not-mounted, 2 = mounted/committed.  A failed
+ * initialiser may release its reservation; a committed letter is released
+ * only after its owning filesystem is permanently detached. */
 static char _mount_letters[26];
+static Spinlock _mount_letter_lock; /* zero-initialised; no heap dependency */
 
 void AuVFSInitialise() {
 	AuVFSContainer* _root = (AuVFSContainer*)kmalloc(sizeof(AuVFSContainer));
@@ -68,17 +74,37 @@ void AuVFSInitialise() {
  * @brief AuVFSReserveMountPointLetter -- reserve a letter to
  * mount a file system
  */
-char* AuVFSReserveMountPointLetter() {
-	static char path[2];
+int AuVFSReserveMountPointLetter(char out[2]) {
+	if (!out)
+		return 0;
+	uint64_t daif = AuAcquireSpinlockIrqSave(&_mount_letter_lock);
 	for (int i = 0; i < 26; i++) {
-		if (_mount_letters[i] == 1)
+		if (_mount_letters[i] != 0)
 			continue;
 		_mount_letters[i] = 1;
-		path[0] = 'a' + i;
-		path[1] = '\0';
-		return path;
+		out[0] = 'a' + i;
+		out[1] = '\0';
+		AuReleaseSpinlockIrqRestore(&_mount_letter_lock, daif);
+		return 1;
 	}
-	return NULL;
+	AuReleaseSpinlockIrqRestore(&_mount_letter_lock, daif);
+	return 0;
+}
+
+void AuVFSReleaseMountPointLetter(char letter) {
+	int i = letter - 'a';
+	uint64_t daif = AuAcquireSpinlockIrqSave(&_mount_letter_lock);
+	if (i >= 0 && i < 26)
+		_mount_letters[i] = 0;
+	AuReleaseSpinlockIrqRestore(&_mount_letter_lock, daif);
+}
+
+void AuVFSCommitMountPointLetter(char letter) {
+	int i = letter - 'a';
+	uint64_t daif = AuAcquireSpinlockIrqSave(&_mount_letter_lock);
+	if (i >= 0 && i < 26 && _mount_letters[i] == 1)
+		_mount_letters[i] = 2;
+	AuReleaseSpinlockIrqRestore(&_mount_letter_lock, daif);
 }
 
 /**
@@ -132,13 +158,20 @@ AuVFSNode* AuVFSFind(char* path) {
  * vfs list
  * @param node -- file system node to add
  */
-AU_EXTERN AU_EXPORT void AuVFSAddFileSystem(AuVFSNode* node) {
-	for (int i = 0; i < __RootContainer->childs->pointer; i++) {
+AU_EXTERN AU_EXPORT int AuVFSAddFileSystem(AuVFSNode* node) {
+	if (!node || !__RootContainer || !__RootContainer->childs)
+		return -1;
+	for (unsigned int i = 0; i < __RootContainer->childs->pointer; i++) {
 		AuVFSNode* node_ = (AuVFSNode*)list_get_at(__RootContainer->childs, i);
 		if (node_ == node)
-			return;
+			return 0;
 	}
 	list_add(__RootContainer->childs, node);
+	for (unsigned int i = 0; i < __RootContainer->childs->pointer; i++) {
+		if (list_get_at(__RootContainer->childs, i) == node)
+			return 0;
+	}
+	return -1;
 }
 
 /**
@@ -295,12 +328,11 @@ AU_EXTERN AU_EXPORT size_t AuVFSNodeRead(AuVFSNode* node,
  * @param buffer -- buffer to write
  * @param length -- length of the data
  */
-AU_EXTERN AU_EXPORT void
+AU_EXTERN AU_EXPORT size_t
 AuVFSNodeWrite(AuVFSNode* node, AuVFSNode* file, uint64_t* buffer, uint32_t length) {
-	if (!node)
-		return;
-	if (node->write)
-		node->write(node, file, buffer, length);
+	if (!node || !node->write)
+		return 0;
+	return node->write(node, file, buffer, length);
 }
 
 /**
@@ -443,6 +475,7 @@ AU_EXTERN AU_EXPORT int AuVFSPoll(AuVFSNode* file, AuPollTable* pt) {
 		return -1;
 	if (file->poll)
 		return file->poll(file, file, pt);
+	return -1;
 }
 
 /**

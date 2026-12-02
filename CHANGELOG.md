@@ -6,6 +6,9 @@ The AArch64 LLVM/Clang work below is recorded alongside the previously documente
 
 ### Added
 
+- Added an AArch64 XFS v5 driver (`KernelAA64/Fs/XFS`) with CRC validation, inobt/bmbt traversal, shortform/block/leaf/node directories, symlinks, sparse reads, clean-log enforcement, a metadata/data cache, and VFS mount integration. The write milestone supports in-place extent overwrites and one-block regular-file creation in shortform directories; it is synchronous and unlogged, so transaction/crash-consistency work remains. Added `Tests/xfs_test_all.sh`, host format/CRC tests, and `Process/xfstest` as the acceptance gate, including optional 64 MiB read and in-place write benchmarks. The 1 MiB staged/batched I/O path measured 121 MiB/s read and 103.3 MiB/s in-place write medians under the same QEMU TCG configuration where Ubuntu 6.8 XFS measured 101.0 MiB/s read and 74.8 MiB/s write; results vary across identical boots.
+- Hardened the XFS driver after code review: bounded leaf btree capacities; mapped directory extents with logical displacement; preserved sparse-inode hole masks/free counts; rejected AGFL block 0; used expanded directory-entry offsets for shortform creates; rollback inode/AGFL allocations when create steps fail; implemented the VFS seek callback; removed user-buffer DMA from the read-staging fallback; made the clean-log scan circular across wrap; searched all inobt leaves; stopped directory scans at the first unmapped block; and kept 64-bit internal-log addresses. Further hardening added superblock-cache invalidation after counter updates, cache invalidation on failed metadata writes, restoration of the original inode contents during create rollback, shortform block-fit validation, fail-closed log-page reads, 32-bit cursor bounds, V2 log extension-header sizing, and directory-EOF bounds. A final pass serialized virtio requests per instance with completion-ID checks, introduced driver-owned bounce DMA buffers and timeout quiescing, added cache generations and moved inode I/O outside the inode spinlock, revalidated XFS media on reattach, released failed FAT/Ext2 mount letters, hardened log geometry and padding, enforced quota-accounted create rejection, fixed the XFS-root init/options path, and repaired descriptor size/EOF/seek coherence. The XFS unit test and full XFS gate passed after these fixes.
+- Added [Filesystem-Free AI Research](Docs/Development/RawNVMe-AI-Research.md), a sourced architecture and evaluation proposal for raw NVMe/RAM model storage, ARM64 DMA, quantized inference, and game/XR scheduling. No runtime implementation or hardware performance claim.
 - Added a persistent `data.img` virtio-blk disk to `build_and_run_qemu.sh` (`--data-size-mb`, `--no-data-disk`, `--force-data-disk`), mounted by the guest at `/data` via volume label; `virtblk.dll` is now built and handles multiple block devices per driver load.
 - Added `--term -- <cmd>` passthrough so guest flags that look like host options (e.g. `--selftest`) reach the TERM command line.
 - Added `ntpd.exe` to the GCC user-space build, and `init` only spawns it when `/ntpd.exe` exists; the kernel seeds wall time from the board RTC only when it reads later than 2020-01-01.
@@ -13,9 +16,13 @@ The AArch64 LLVM/Clang work below is recorded alongside the previously documente
 - Added `--llvm` toolchain selection to `Scripts/Linux/build_and_run_qemu.sh`; LLVM is the script default.
 - Added the AArch64 LLVM `--bleed` streamlined build, a low-memory profile that boots today's desktop with trimmed compositor overhead and a smaller guest footprint.
 - Added `Scripts/Linux/gen_compile_commands.sh` to capture the AArch64 LLVM commands in `compile_commands.json` for clangd and other Clang tooling.
+- Added `Tests/xfs/benchmark.py` to boot Ubuntu ARM64 and Xeneva in QEMU, compare XFS throughput under both host cache modes, and verify the written images offline.
 
 ### Changed
 
+- ARM64 file I/O now copies aligned userspace data eight bytes at a time with fault-fixup support. Byte copies handle unaligned ends, preserving XFS partial-read offsets and preventing faulted write chunks from reaching disk.
+- XFS validates full extent slices and invalidates cached pages in batches for sequential overwrites, retaining cache invalidation before and after each device write.
+- ARM64 XFS maps extent runs once for sequential reads. Virtio-blk can DMA from the filesystem's pinned kernel staging run instead of making a second copy; metadata and other buffers still use driver-owned bounce memory. The driver honors the configured write-cache mode and supports a real flush through `FILE_IOCTL_SYNC` on XFS files.
 - Extended the existing bootloader and kernel LLVM targets into an end-to-end AArch64 build. Clang targets `aarch64-unknown-windows`, and LLD emits the native PE/COFF images consumed by XenevaOS.
 - Expanded `Scripts/Linux/lib/llvm.sh` to build the bootloader and kernel and, when requested, the supported user-space libraries and applications.
 - Updated AArch64 sources and headers to compile under Clang's stricter C and C++ diagnostics while retaining the existing MSVC build path.
@@ -29,6 +36,8 @@ The AArch64 LLVM/Clang work below is recorded alongside the previously documente
 - Added the independent `--direct-scanout` experiment, which composes into a tightly packed GOP framebuffer without a second compositor canvas and falls back safely when the framebuffer pitch is incompatible.
 
 ### Fixed
+
+- **fix(storage)**: Bound AHCI and NVMe command waits independently of interrupt ticks, retain DMA memory until ownership is resolved, and stop FAT metadata updates when reads or rollback writes fail. USB replug publishes fresh LUNs without reviving old handles. ARM64 XFS reads now report a partial userspace copy without skipping the uncopied bytes.
 
 - **fix(ARM64 merge)**: reconciled the native/Linux futex and pthread work with the SMP scheduler, retaining CPU statistics syscall 86 and native futex syscall 94. Waiter publication, wake/requeue, timeout results, and saved exception-frame updates now share the scheduler lock; Linux clone initialization stays locked until the child is fully published.
 - **fix(ARM64 merge)**: integrated the CPU isolation and thread-affinity update into the futex/SMP merge, preserving isolation/affinity syscalls 87–89 alongside native futex syscall 94 without renumbering either ABI.

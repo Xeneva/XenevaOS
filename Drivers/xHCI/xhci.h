@@ -247,8 +247,8 @@ typedef struct _endp_ {
 	endpoint_callback callback;
 }XHCIEndpoint;
 #pragma pack(pop)
+#define XHCI_QUARANTINE_MAX 8
 
-#pragma pack(push,1)
 typedef struct _xhci_slot_ {
 	uint8_t slot_id;
 	uint8_t root_hub_port_num;
@@ -266,6 +266,12 @@ typedef struct _xhci_slot_ {
 	uint64_t descriptor_buff;
 	uint16_t interface_val;
 	list_t* endpoints;
+	uint64_t quarantine_phys[8];
+	uint8_t quarantine_count;
+	volatile uint64_t transfer_trb;
+	volatile uint8_t transfer_dci;
+	volatile bool transfer_pending;
+	bool disconnecting;
 }XHCISlot;
 #pragma pack(pop)
 
@@ -403,6 +409,17 @@ typedef struct _xhci_input_ctx_ {
 }XHCIInputContext;
 #pragma pack(pop)
 
+typedef struct {
+	xhci_trb_t trb;
+	uint16_t ring_index;
+	uint8_t used;
+}XHCIEventRecord;
+
+/* Transfer waits are host-wide in the legacy USB ABI.  Keep the event
+ * record and expected terminal TRB together so a completion from another
+ * endpoint cannot satisfy MSC's next CBW/data/CSW phase. */
+#define XHCI_EVENT_QUEUE_MAX 64
+
 #pragma pack(push,1)
 typedef struct _xhci_dev_ {
 	bool initialised;
@@ -429,10 +446,11 @@ typedef struct _xhci_dev_ {
 	unsigned evnt_ring_index;
 	unsigned evnt_ring_cycle;
 	unsigned evnt_ring_max;
-	int poll_event_for_trb;
-	bool event_available;
-	int poll_return_trb_type;
-	int trb_event_index;
+	XHCIEventRecord event_queue[XHCI_EVENT_QUEUE_MAX];
+	volatile unsigned event_queue_head;
+	volatile unsigned event_queue_tail;
+	volatile uint64_t command_trb;
+	volatile bool command_pending;
 	uint16_t vendor;
 	Spinlock* usb_lock;
 	AuThread* usbThread;
@@ -490,6 +508,7 @@ extern XHCISlot* XHCIGetSlotByID(XHCIDevice* dev, uint8_t slot_id);
  * data structure
  */
 extern XHCIDevice* XHCIGetHost();
+extern void XHCIReleaseQuarantine(XHCISlot* slot);
 
 /*
  * XHCIAddSlot -- adds a slot structure to slot list
@@ -518,7 +537,10 @@ extern void XHCIRingDoorbellHost(XHCIDevice* dev);
 * @return trb_event_index -- index of the trb on event_ring_segment
 */
 extern int XHCIPollEvent(XHCIDevice* usb_device, int trb_type);
-
+extern int XHCIPollDeviceEvent(XHCIDevice* usb_device, int trb_type, void** slot_ref);
+extern bool XHCIWaitDisableSlot(XHCIDevice* dev, uint64_t command, uint8_t slot);
+extern Spinlock xhciEventLock;
+extern void XHCIHandleEventInterrupt(void);
 /*
 * XHCIRingDoorbellSlot -- rings the doorbell by slot
 * @param dev -- Pointer to usb structure
@@ -538,7 +560,7 @@ extern void XHCIRingDoorbellSlot(XHCIDevice* dev, uint8_t slot, uint32_t endpoin
 * @param status -- status of TRB
 * @param ctrl -- control for TRB
 */
-extern void XHCISendCmdToHost(XHCIDevice* dev, uint32_t param1, uint32_t param2, uint32_t status, uint32_t ctrl);
+extern uint64_t XHCISendCmdToHost(XHCIDevice* dev, uint32_t param1, uint32_t param2, uint32_t status, uint32_t ctrl);
 
 /*
 * XHCISendCmdOtherEP -- sends command to endpoint trb
@@ -619,7 +641,7 @@ extern void XHCIEnableSlot(XHCIDevice* dev, uint8_t slot_type);
 * @param dev -- Pointer to usb device structure
 * @param slot_num -- slot id to disable
 */
-extern void XHCIDisableSlot(XHCIDevice* dev, uint8_t slot_num);
+extern uint64_t XHCIDisableSlot(XHCIDevice* dev, uint8_t slot_num);
 
 /* XHCISendNoopCmd -- Send No operation command
 * @param dev -- Pointer to USB structure

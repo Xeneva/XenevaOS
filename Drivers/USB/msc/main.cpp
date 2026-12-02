@@ -31,10 +31,14 @@
 #include <Drivers/usb.h>
 #include <Mm/kmalloc.h>
 #include <Mm/pmmngr.h>
+#include <Mm/vmmngr.h>
 #include <aucon.h>
 #include <Fs/vdisk.h>
 #include <Hal/serial.h>
 #include <stdio.h>
+#include <limits.h>
+#include <Sync/spinlock.h>
+#include <emmintrin.h>
 
 
 
@@ -43,7 +47,6 @@
 #define SCSI_CMD_FLAG_OUTPUT 0x00
 #define SCSI_CMD_STATUS_SIGNATURE 0x53425355
 #define SCSI_STATUS_FAILED 1
-#define SCSI_STATUS_PHASE_ERR 2
 
 #pragma pack(push,1)
 typedef struct _scsi_cmd_ {
@@ -81,343 +84,233 @@ typedef struct _scsi_inquiry_resp_ {
 #pragma pack(pop)
 
 #pragma pack(push,1)
-typedef struct _scsi_read_capacity_ {
-	uint8_t opcode;
-	uint8_t resv[7];
-	uint8_t ctrl;
-}SCSIReadCapacity;
-#pragma pack(pop)
-
-#pragma pack(push,1)
 typedef struct _scsi_capacity_resp_ {
 	uint32_t lbaCount;
 	uint32_t blockSize;
 }SCSICapacityResponse;
 #pragma pack(pop)
 
-#pragma pack(push,1)
-typedef struct _scsi_read_10_ {
-	uint8_t opcode;
-	uint8_t flags;
-	uint32_t lba;
-	uint8_t resv;
-	uint16_t transferLen;
-	uint8_t ctrl;
-}SCSIRead10;
-#pragma pack(pop)
+static_assert(sizeof(SCSICommand) == 31 && sizeof(SCSIStatus) == 13, "BOT wire sizes");
+static_assert(PAGE_SIZE <= UINT16_MAX, "bulk callback length is 16-bit");
 
-/* here 10 refers to the size of SCSIWrite command
- * because SCSI comes with different command sizes
- * for example SCSIWrite16 has 16 byte command that
- * is used for very large disk
- */
-#pragma pack(push,1)
-typedef struct _scsi_write_10_ {
-	uint8_t opcode;
-	uint8_t flags;
-	uint32_t lba;
-	uint8_t reserved;
-	uint16_t transferLen;
-	uint8_t control;
-}SCSIWrite10;
-#pragma pack(pop)
+/* The legacy wait API is host-wide.  The host now matches each wait against
+ * this command's exact terminal TRB; never overlap commands here. */
+static bool mscActive;
+static bool mscRetired;
+static uint32_t mscTag;
+static AuVDisk* mscDisk;
+static Spinlock mscCommandLock;
 
-void* bulkIn;
-void* bulkOut;
+static void mscReleaseCommand() {
+	uint64_t irq = AuAcquireSpinlockIrqSave(&mscCommandLock);
+	mscActive = false;
+	AuReleaseSpinlockIrqRestore(&mscCommandLock, irq);
+}
+
+static void mscStopCommands() {
+	uint64_t irq = AuAcquireSpinlockIrqSave(&mscCommandLock);
+	mscRetired = true;
+	AuReleaseSpinlockIrqRestore(&mscCommandLock, irq);
+}
 /*
 * AuUSBDriverUnload -- deattach the driver from
 * aurora system
 */
-AU_EXTERN AU_EXPORT int AuDriverUnload(AuUSBDeviceStruc* dev) {
-
+AU_EXTERN AU_EXPORT int AuUSBDriverUnload(AuUSBDeviceStruc* dev) {
+	(void)dev;
+	mscStopCommands();
+	/* Retire removes the mount/registry entry but deliberately leaves old
+	 * vdisk handles stale.  Never revive this object on a later plug. */
+	if (mscDisk) {
+		AuVDiskRetire(mscDisk);
+		mscDisk = NULL;
+	}
 	return 0;
 }
 
 extern "C" int _fltused = 1;
 
-/*
- * AuUSBMSCSendCommand -- send a command to MSC device
- * @param dev -- Pointer to USB device struc
- * @param bulkIn -- Bulk IN Endpoint
- * @param bulkOut -- Bulk OUT Endpoint
- * @param cbw -- SCSI Command to submit
- * @param resp -- Response buffer
- * @param respSize -- Response size
- */
-void AuUSBMSCSendCommand(AuUSBDeviceStruc *dev, void* bulkIn, void* bulkOut, SCSICommand* cbw, void* resp, uint32_t respSize) {
-	dev->AuBulkTranfer(dev, (uint64_t)cbw, sizeof(SCSICommand), bulkOut);
-	dev->AuUSBWait(dev, USB_WAIT_EVENT_TRANSFER);
-
-	if (respSize > 0) {
-		dev->AuBulkTranfer(dev, (uint64_t)resp, respSize, bulkIn);
-		dev->AuUSBWait(dev, USB_WAIT_EVENT_TRANSFER);
+/* The host matches each bulk TD's completion. A timeout does not cancel
+ * DMA, so use owned pages and require a tag-matched CSW before reuse. */
+static bool mscCommand(AuUSBDeviceStruc* dev, const uint8_t* cmd, uint8_t cmdBytes,
+					   void* buffer, uint16_t bytes, bool write) {
+	if (!cmd || !cmdBytes || cmdBytes > sizeof(SCSICommand::cmd))
+		return false;
+	if (!dev || !dev->AuGetBulkEndpoint || !dev->AuBulkTranfer || !dev->AuUSBWait ||
+		!buffer || !bytes || bytes > PAGE_SIZE)
+		return false;
+	uint64_t irq = AuAcquireSpinlockIrqSave(&mscCommandLock);
+	bool unavailable = mscActive || mscRetired;
+	if (!unavailable)
+		mscActive = true;
+	AuReleaseSpinlockIrqRestore(&mscCommandLock, irq);
+	if (unavailable)
+		return false;
+	void* bulkIn = dev->AuGetBulkEndpoint(dev, 1);
+	void* bulkOut = dev->AuGetBulkEndpoint(dev, 0);
+	if (!bulkIn || !bulkOut) {
+		mscReleaseCommand();
+		return false;
 	}
-	SCSIStatus* csw = (SCSIStatus*)P2V((uint64_t)AuPmmngrAllocPage(AURORA_PAGE_NORMAL));
-	memset(csw, 0, sizeof(SCSIStatus));
-	dev->AuBulkTranfer(dev, V2P((uint64_t)csw), sizeof(SCSIStatus), bulkIn);
-	dev->AuUSBWait(dev, USB_WAIT_EVENT_TRANSFER);
 
-	if (csw->signature == SCSI_CMD_STATUS_SIGNATURE) {
-		SeTextOut("USB MSC -- Command submitted successfully \r\n");
+	/* A single data page avoids both the callback's uint16_t truncation
+	 * and reliance on contiguous allocations from the legacy PMM. */
+	uint64_t ctrlPhys = AuPmmngrAllocPage(AURORA_PAGE_NORMAL);
+	uint64_t dataPhys = AuPmmngrAllocPage(AURORA_PAGE_NORMAL);
+	if (!ctrlPhys || ctrlPhys == UINT64_MAX || !dataPhys || dataPhys == UINT64_MAX) {
+		if (ctrlPhys && ctrlPhys != UINT64_MAX)
+			AuPmmngrReleasePage(ctrlPhys);
+		if (dataPhys && dataPhys != UINT64_MAX)
+			AuPmmngrReleasePage(dataPhys);
+		mscReleaseCommand();
+		return false;
 	}
-	AuPmmngrReleasePage((uint64_t)V2P((uint64_t)csw));
+	const uint64_t cswPhys = ctrlPhys + 64;
+	auto* cbw = (SCSICommand*)P2V(ctrlPhys);
+	auto* csw = (volatile SCSIStatus*)P2V(cswPhys);
+	void* data = (void*)P2V(dataPhys);
+	const uint32_t tag = ++mscTag;
+	memset(cbw, 0, sizeof(*cbw));
+	cbw->signature = SCSI_CMD_BLK_SIGNATURE;
+	cbw->tag = tag;
+	cbw->dataBytes = bytes;
+	cbw->flags = write ? SCSI_CMD_FLAG_OUTPUT : SCSI_CMD_FLAG_INPUT;
+	cbw->cmdBytes = cmdBytes;
+	memcpy(cbw->cmd, cmd, cmdBytes);
+	csw->signature = UINT32_MAX;
+	csw->tag = ~tag;
+	csw->residue = UINT32_MAX;
+	csw->status = 0xFF;
+	if (write)
+		memcpy(data, buffer, bytes);
+	else
+		memset(data, 0, bytes);
+
+	_mm_mfence();
+	dev->AuBulkTranfer(dev, ctrlPhys, sizeof(*cbw), bulkOut);
+	bool gotEvent = dev->AuUSBWait(dev, USB_WAIT_EVENT_TRANSFER) >= 0;
+	if (gotEvent) {
+		dev->AuBulkTranfer(dev, dataPhys, bytes, write ? bulkOut : bulkIn);
+		gotEvent = dev->AuUSBWait(dev, USB_WAIT_EVENT_TRANSFER) >= 0;
+	}
+	if (gotEvent) {
+		dev->AuBulkTranfer(dev, cswPhys, sizeof(*csw), bulkIn);
+		gotEvent = dev->AuUSBWait(dev, USB_WAIT_EVENT_TRANSFER) >= 0;
+	}
+	_mm_mfence();
+	const uint8_t status = csw->status;
+	const uint32_t residue = csw->residue;
+	const bool valid = gotEvent && csw->signature == SCSI_CMD_STATUS_SIGNATURE &&
+		csw->tag == tag && residue <= bytes && status <= SCSI_STATUS_FAILED;
+	const bool ok = valid && status == 0 && residue == 0;
+	if (gotEvent) {
+		/* The host matched the terminal CSW event to this exact TRB, so
+		 * all three TDs are quiescent even when the CSW contents are
+		 * malformed or report command failure. */
+		if (ok && !write)
+			memcpy(buffer, data, bytes);
+		AuPmmngrReleasePage(dataPhys);
+		AuPmmngrReleasePage(ctrlPhys);
+		if (!valid)
+			mscStopCommands();
+	} else {
+		/* No exact terminal completion: DMA ownership is unknown.  Transfer
+		 * both pages to the host's quarantine; it may reclaim them only
+		 * after exact Disable Slot quiescence. */
+		if (dev->AuUSBQuarantineDMA) {
+			dev->AuUSBQuarantineDMA(dev, dataPhys);
+			dev->AuUSBQuarantineDMA(dev, ctrlPhys);
+		}
+		mscStopCommands();
+		SeTextOut("USB MSC -- completion unconfirmed; DMA memory quarantined\r\n");
+	}
+	mscReleaseCommand();
+	return ok;
 }
 
-uint32_t convEndian(uint32_t value) {
+static uint32_t cpuBe32(uint32_t value) {
 	return ((value >> 24) & 0x000000FF) |
 		((value >> 8) & 0x0000FF00) |
 		((value << 8) & 0x00FF0000) |
 		((value << 24) & 0xFF000000);
 }
 
-uint32_t cpuBe32(uint32_t value) {
-	return ((value >> 24) & 0x000000FF) |
-		((value >> 8) & 0x0000FF00) |
-		((value << 8) & 0x00FF0000) |
-		((value << 24) & 0xFF000000);
+static int mscIO(AuVDisk* disk, uint64_t lba, uint32_t count,
+				 uint64_t* buffer, bool write) {
+	if (!disk || !disk->online || !disk->data || !buffer || !count || lba > UINT32_MAX ||
+		count - 1ULL > UINT32_MAX - lba ||
+		lba >= disk->max_blocks || count > disk->max_blocks - lba)
+		return 0;
+	const uint64_t blockSize = disk->blockSize;
+	if (!blockSize || blockSize > PAGE_SIZE || count > INT_MAX / blockSize)
+		return 0;
+	const uint32_t maxBlocks = PAGE_SIZE / blockSize;
+	auto* dev = (AuUSBDeviceStruc*)disk->data;
+	/* Legacy vdisk callbacks take a physical buffer; only the driver's
+	 * staging pages, never the caller's buffer, are submitted to xHCI. */
+	if ((uint64_t)buffer > UINT64_MAX - (count * blockSize - 1))
+		return 0;
+	auto* data = (uint8_t*)P2V((uint64_t)buffer);
+	uint32_t done = 0;
+	while (done < count) {
+		uint32_t chunk = count - done;
+		if (chunk > maxBlocks)
+			chunk = maxBlocks;
+		uint32_t sector = (uint32_t)(lba + done);
+		uint8_t cmd[10] = {
+			(uint8_t)(write ? 0x2A : 0x28), 0,
+			(uint8_t)(sector >> 24), (uint8_t)(sector >> 16),
+			(uint8_t)(sector >> 8), (uint8_t)sector, 0,
+			(uint8_t)(chunk >> 8), (uint8_t)chunk, 0
+		};
+		if (!mscCommand(dev, cmd, sizeof(cmd), data + done * blockSize,
+						(uint16_t)(chunk * blockSize), write))
+			break;
+		done += chunk;
+	}
+	return write ? (int)(done * blockSize) : (int)done;
 }
 
-/*
- * AuUSBMSCRead -- read a block from MSC device
- * @param dev -- Pointer to USB device
- * @param lba -- LBA number to read
- * @param numBlocks -- Number of blocks to read
- * @param blockSz -- Size of a block -- 512
- * @param buffer -- Buffer address where to store the data
- */
-void AuUSBMSCRead(AuUSBDeviceStruc* dev, uint32_t lba, uint16_t numBlocks, uint32_t blockSz, uint64_t* buffer) {
-	SCSICommand* cbw = (SCSICommand*)P2V((uint64_t)AuPmmngrAllocPage(AURORA_PAGE_NORMAL));
-	memset(cbw, 0, 4096);
-	cbw->signature = SCSI_CMD_BLK_SIGNATURE;
-	cbw->tag = 0x12345678;
-	cbw->dataBytes = numBlocks * blockSz;
-	cbw->flags = 0x80;
-	cbw->lun = 0;
-	cbw->cmdBytes = sizeof(SCSIRead10);
-
-	SCSIRead10 read;
-	read.opcode = 0x28;
-	read.lba = cpuBe32(lba);
-	read.transferLen = (numBlocks >> 8) | ((numBlocks & 0xFF) << 8);
-	memcpy(&cbw->cmd, &read, sizeof(SCSIRead10));
-
-	AuUSBMSCSendCommand(dev, bulkIn, bulkOut, (SCSICommand*)V2P((uint64_t)cbw), buffer, numBlocks * blockSz);
-
-	AuPmmngrReleasePage((uint64_t)V2P((uint64_t)cbw));
-
+int AuUSBVDiskRead(AuVDisk* disk, uint64_t lba, uint32_t count, uint64_t* buffer) {
+	return mscIO(disk, lba, count, buffer, false);
 }
 
-/*
- * AuUSBMSCWrite -- write data to msc drive block
- * @param dev -- Pointer to USB Device struc
- * @param lba -- Linear Block number
- * @param nummBlocks -- number of block to write to
- * @param blockSz -- block size of the msc device
- * @param buffer -- buffer to write
- */
-void AuUSBMSCWrite(AuUSBDeviceStruc* dev, uint32_t lba, uint16_t numBlocks, uint32_t blockSz, uint64_t* buffer) {
-	SCSICommand* cbw = (SCSICommand*)P2V((uint64_t)AuPmmngrAllocPage(AURORA_PAGE_NORMAL));
-	memset(cbw, 0, 4096);
-	cbw->signature = SCSI_CMD_BLK_SIGNATURE;
-	cbw->tag = 0x12345678;
-	cbw->dataBytes = numBlocks * blockSz;
-	cbw->flags = 0x80;
-	cbw->lun = 0;
-	cbw->cmdBytes = sizeof(SCSIWrite10);
-
-	SCSIWrite10 write;
-	write.opcode = 0x2A;
-	write.lba = cpuBe32(lba);
-	write.transferLen = (numBlocks >> 8) | ((numBlocks & 0xFF) << 8);
-	memcpy(&cbw->cmd, &write, sizeof(SCSIWrite10));
-
-	/* send the command first to bulkOut*/
-	dev->AuBulkTranfer(dev, V2P((uint64_t)cbw), sizeof(SCSICommand), bulkOut);
-	dev->AuUSBWait(dev, USB_WAIT_EVENT_TRANSFER);
-
-	/* send the buffer to bulkOut */
-	dev->AuBulkTranfer(dev, (uint64_t)buffer, numBlocks * blockSz, bulkOut);
-	dev->AuUSBWait(dev, USB_WAIT_EVENT_TRANSFER);
-
-	/* read the status from bulkIn */
-	SCSIStatus* csw = (SCSIStatus*)P2V((uint64_t)AuPmmngrAllocPage(AURORA_PAGE_NORMAL));
-	memset(csw, 0, sizeof(SCSIStatus));
-	dev->AuBulkTranfer(dev, V2P((uint64_t)csw), sizeof(SCSIStatus), bulkIn);
-	dev->AuUSBWait(dev, USB_WAIT_EVENT_TRANSFER);
-
-	if (csw->signature == SCSI_CMD_STATUS_SIGNATURE) {
-		SeTextOut("USB MSC -- write successfull \r\n");
-	};
-
-	AuPmmngrReleasePage((uint64_t)V2P((uint64_t)cbw));
-	AuPmmngrReleasePage((uint64_t)V2P((uint64_t)csw));
-
-}
-
-/*
- * AuUSBVDiskRead -- vdisk read interface
- * @param disk -- Pointer to VDisk structure
- * @param lba -- LBA number 
- * @param count -- number of blocks to read
- * @param buffer -- Pointer to buffer
- */
- int AuUSBVDiskRead(AuVDisk* disk, uint64_t lba, uint32_t count, uint64_t* buffer) {
-	 if (!disk->data)
-		 return -1;
-	 AuUSBDeviceStruc* dev = (AuUSBDeviceStruc*)disk->data;
-	 if (disk->blockSize == 0) {
-		 SeTextOut("USB MSC-Read: Block size not defined, assigning default 512 bytes \r\n");
-		 disk->blockSize = 512;
-	 }
-	 AuUSBMSCRead(dev, lba, count, disk->blockSize, buffer);
-	 return count;
-}
-
- /*
- * AuUSBVDiskRead -- vdisk write interface
- * @param disk -- Pointer to VDisk structure
- * @param lba -- LBA number
- * @param count -- number of blocks to read
- * @param buffer -- buffer to write
- */
- int AuUSBVDiskWrite(AuVDisk* disk, uint64_t lba, uint32_t count, uint64_t* buffer) {
-	 if (!disk->data)
-		 return -1;
-	 AuUSBDeviceStruc* dev = (AuUSBDeviceStruc*)disk->data;
-	 if (disk->blockSize == 0) {
-		 SeTextOut("USB MSC-Write: Block size not defined, assigning default 512 bytes \r\n");
-		 disk->blockSize = 512;
-	 }
-	 AuUSBMSCWrite(dev, lba, count, disk->blockSize, buffer);
-	 return count;
+int AuUSBVDiskWrite(AuVDisk* disk, uint64_t lba, uint32_t count, uint64_t* buffer) {
+	return mscIO(disk, lba, count, buffer, true);
 }
 /*
 * AuUSBDriverMain -- Main entry for USB driver 
 */
 AU_EXTERN AU_EXPORT int AuUSBDriverMain(AuUSBDeviceStruc* dev) {
-	if (dev->classCode == 0x08 && dev->subClassCode == 0x6 && dev->protocol == 0x50) {
-		AuTextOut("USB-MSC class attached \n");
-	}
+	if (!dev)
+		return -1;
 
-	uint8_t mscInterfaceNumber = 0;
-	AuUSBConfigDesc* config = (AuUSBConfigDesc*)dev->descriptor;
-	AuUSBInterfaceDesc* interface_desc = raw_offset<AuUSBInterfaceDesc*>(config, config->bLength);
-
-	/* 
-	 * Extract the interface number for Mass Storage class 
-	 * it will reside in Interface Class 0x08
-	 */
-	AuUSBInterfaceDesc* iface = interface_desc;
-	for (int i = 0; i < config->bNumInterfaces; i++) {
-		if (iface->bInterfaceClass == 0x08) {
-			mscInterfaceNumber = iface->bInterfaceNumber;
-		}
-		iface = raw_offset<AuUSBInterfaceDesc*>(iface, iface->bLength);
-	}
-
-	AuUSBEndpointDesc* endp = raw_offset<AuUSBEndpointDesc*>(interface_desc, interface_desc->bLength);
-	while (raw_diff(endp, config) < config->wTotalLength) {
-		uint8_t endpointAddr = endp->bEndpointAddress;
-		uint8_t attrib = endp->bmAttributes;
-		if ((attrib & 0x03) == 0x02) { //Bulk transfer
-			if (endpointAddr & 0x80) {
-				AuTextOut("Bulk IN/ endpoint found \n");
-				AuTextOut("Bulk IN max pack -> %d \n", (endp->wMaxPacketSize & 0x7FFF));
-			}
-			else {
-				AuTextOut("Bulk OUT/ endpoint found \n");
-				AuTextOut("BULK OUT MaxPACk -> %d \n", (endp->wMaxPacketSize & 0x7FFF));
-
-			}
-		}
-
-		endp = raw_offset<AuUSBEndpointDesc*>(endp, endp->bLength);
-	}
-
-	void* ep_bulk_in = dev->AuGetBulkEndpoint(dev, 1);
-	if (ep_bulk_in) {
-		AuTextOut("USB MSC Bulk-in ep found \n");
-	}
-
-	bulkIn = ep_bulk_in;
-
-	void* ep_bulk_out = dev->AuGetBulkEndpoint(dev, 0);
-	if (ep_bulk_out)
-		AuTextOut("USB MSC Bulk-out ep found \n");
-
-	bulkOut = ep_bulk_out;
-
-	/* Reset the USB MSC Device */
-	AuUSBRequestPacket pack;
-	pack.request_type = 0x21;
-	pack.request = 0xFF;
-	pack.value = 0x0000;
-	pack.index = mscInterfaceNumber;
-	pack.length = 0x0000;
-	dev->AuControlTransfer(dev, &pack, 0, 0);
-	int t_idx = -1;
-	t_idx = dev->AuUSBWait(dev, USB_WAIT_EVENT_TRANSFER);
-
-	SCSICommand* cbw = (SCSICommand*)P2V((uint64_t)AuPmmngrAllocPage(AURORA_PAGE_NORMAL));
-	SCSIInquiryResponse* resp = (SCSIInquiryResponse*)P2V((uint64_t)AuPmmngrAllocPage(AURORA_PAGE_NORMAL));
-	memset(resp, 0, sizeof(SCSIInquiryResponse));
-	memset(cbw, 0, sizeof(SCSICommand));
-
-	cbw->signature = SCSI_CMD_BLK_SIGNATURE;
-	cbw->tag = 0x12345678;
-	cbw->dataBytes = sizeof(SCSIInquiryResponse);
-	cbw->flags = SCSI_CMD_FLAG_INPUT;
-	cbw->lun = 0;
-	cbw->cmdBytes = 6;
-	cbw->cmd[0] = 0x12;
-	cbw->cmd[4] = sizeof(SCSIInquiryResponse);
-
-	AuUSBMSCSendCommand(dev, ep_bulk_in, ep_bulk_out, (SCSICommand*)V2P((uint64_t)cbw), 
-		(void*)V2P((uint64_t)resp), sizeof(SCSIInquiryResponse));
-	AuTextOut("\nUSB Mass Storage device : %s \n", resp->vendorID);
+	/* Probe with the same DMA ownership and CSW checks used for disk I/O. */
+	const uint8_t inquiry[6] = {0x12, 0, 0, 0, sizeof(SCSIInquiryResponse), 0};
+	SCSIInquiryResponse resp;
+	if (!mscCommand(dev, inquiry, sizeof(inquiry), &resp, sizeof(resp), false))
+		return -1;
+	const uint8_t capacity[10] = {0x25};
+	SCSICapacityResponse capresp;
+	if (!mscCommand(dev, capacity, sizeof(capacity), &capresp, sizeof(capresp), false))
+		return -1;
+	const uint32_t lastLba = cpuBe32(capresp.lbaCount);
+	const uint32_t blockSz = cpuBe32(capresp.blockSize);
+	if (lastLba == UINT32_MAX || !blockSz || blockSz > PAGE_SIZE)
+		return -1;
+	const uint64_t blocks = (uint64_t)lastLba + 1;
+	AuTextOut("USB MSC Capacity %f GB \n", (double)(blocks * blockSz) / (1024 * 1024 * 1024));
 
 	AuVDisk* disk = AuCreateVDisk();
-	memset(disk->diskname, 0, 40);
-
-	char* usbdiskname = (char*)kmalloc(4);
-	memset(usbdiskname, 0, 40);
-	strcpy(usbdiskname, "USB ");
-	for (int i = 0; i < 4; i++)
-		disk->diskname[i] = usbdiskname[i];
-	for (int i = 0; i < 16; i++)
-		disk->diskname[4 + i] = resp->productID[i];
-
-	kfree(usbdiskname);
-	//strcpy(disk->diskname,resp->productID);
-
-	memset(cbw, 0, 4096);
-	cbw->signature = SCSI_CMD_BLK_SIGNATURE;
-	cbw->tag = 0x12345678;
-	cbw->dataBytes = sizeof(SCSICapacityResponse);
-	cbw->flags = 0x80; //device-to-host
-	cbw->lun = 0;
-	cbw->cmdBytes = sizeof(SCSIReadCapacity);
-	SCSIReadCapacity readcap;
-	readcap.opcode = 0x25; //read capacity 10
-	memcpy(&cbw->cmd, &readcap, sizeof(SCSIReadCapacity));
-
-	memset(resp, 0, 4096);
-	SCSICapacityResponse* capresp = (SCSICapacityResponse*)resp;
-
-	AuUSBMSCSendCommand(dev, ep_bulk_in, ep_bulk_out, (SCSICommand*)V2P((uint64_t)cbw),
-		(void*)V2P((uint64_t)capresp), sizeof(SCSICapacityResponse));
-
-	uint32_t lbaCount = convEndian(capresp->lbaCount);
-	uint32_t blockSz = convEndian(capresp->blockSize);
-
-	uint64_t totalSz = ((uint64_t)lbaCount + 1) * blockSz;
-	AuTextOut("USB MSC Capacity %f GB \n", ((double)totalSz / (1024 * 1024 * 1024)));
+	if (!disk)
+		return -1;
+	strcpy(disk->diskname, "USB ");
+	memcpy(disk->diskname + 4, resp.productID, sizeof(resp.productID));
+	disk->diskname[4 + sizeof(resp.productID)] = '\0';
 
 	
 	disk->data = dev;
-	disk->Read =0;
-	disk->Write =0;
-	disk->max_blocks = lbaCount;
+	disk->max_blocks = blocks;
 	disk->currentLBA = 0;
 	disk->blockSize = blockSz;
 	disk->Read = AuUSBVDiskRead;
@@ -430,8 +323,7 @@ AU_EXTERN AU_EXPORT int AuUSBDriverMain(AuUSBDeviceStruc* dev) {
 	int offset = strlen(filename);
 	sztoa(diskID, filename + offset, 10);
 
-	char* fspath = (char*)kmalloc(32);
-	memset(fspath, 0, 32);
+	char fspath[32] = {};
 	AuVDiskCreateStorageFile(fspath);
 
 	strcpy(disk->diskPath, fspath);
@@ -442,14 +334,14 @@ AU_EXTERN AU_EXPORT int AuUSBDriverMain(AuUSBDeviceStruc* dev) {
 
 	AuTextOut("USB MSC Diskpath -> %s \n", disk->diskPath);
 
-	kfree(fspath);
+	if (AuVDiskRegister(disk) != 0) {
+		kfree(disk);
+		return -1;
+	}
+	mscDisk = disk;
 
-	AuVDiskRegister(disk);
 
-
-	AuPmmngrReleasePage((uint64_t)V2P((uint64_t)resp));
-	AuPmmngrReleasePage((uint64_t)V2P((uint64_t)cbw));
-	AuTextOut("USB MSC driver initialised %d \n", t_idx);
+	AuTextOut("USB MSC driver initialised \n");
 
 	return 0;
 }

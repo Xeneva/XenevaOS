@@ -430,15 +430,15 @@ def main():
             # realized scsi-hd, and its BOT target answers the follow-up
             # REQUEST SENSE with LOGICAL UNIT NOT SUPPORTED for a non-zero
             # LUN, so LUN 1 cannot probe on the first attach.  The warm-up
-            # attach below takes that hit; the second attach publishes both
-            # LUNs and the third must reuse both vdisks.
+            # attach below takes that hit; both later attaches must publish
+            # every LUN after retiring the preceding disks.
             #
             # The boot topology leaves two free full-speed hub ports and
             # the keyboard replug above claims one of them, so the bot uses
             # the port the msc replug below needs and releases it again.
             nlun = 2 if bot_lun1_image else 1
-            vdisks = log_count(log, "[xhci-msc]: vdisk USB")
-            reuses = log_count(log, "[xhci-msc]: vdisk reuse slot")
+            fresh = log_count(log, "[xhci-msc]: vdisk fresh slot")
+            retired = log_count(log, "[xhci-msc]: vdisk retired")
             if not add_raw_backend("bot", bot_image):
                 return 5
             if bot_lun1_image and not add_raw_backend("botlun",
@@ -462,16 +462,12 @@ def main():
             def bot_attached(value):
                 return set_attached("bot-replug0", value)
 
-            def bot_detach():
-                disconnects = log_count(
-                    log, "[xhci-hotplug]: disconnect on port")
+            def bot_detach(count):
                 if not bot_attached(False):
                     return False
                 if not wait_for_count(
-                        log, "[xhci-hotplug]: disconnect on port",
-                        disconnects + 1, 15):
-                    print("dcl_input_inject: guest did not release the bot "
-                          "disks")
+                        log, "[xhci-msc]: vdisk retired", count, 15):
+                    print("dcl_input_inject: guest did not retire the bot disks")
                     return False
                 return True
 
@@ -480,8 +476,8 @@ def main():
             # Warm-up: LUN 0 is claimed while LUN 1 loses READ CAPACITY to
             # the stale unit attention.  The failed probe must leave LUN 0
             # and the shared transport up.
-            if not wait_for_count(log, "[xhci-msc]: vdisk USB",
-                                  vdisks + 1, 25):
+            if not wait_for_count(log, "[xhci-msc]: vdisk fresh slot",
+                                  fresh + 1, 25):
                 print("dcl_input_inject: warm-up bot did not claim lun 0")
                 return 5
             if bot_lun1_image and not wait_for_text(
@@ -490,42 +486,28 @@ def main():
                       "expected lun 1 failure")
                 return 5
 
-            # Two clean re-plugs: the first publishes both LUNs, the second
-            # reuses both of their vdisks.
-            for vdisk_target, reuse_target in (
-                    (vdisks + 1 + nlun, reuses + 1),
-                    (vdisks + 1 + 2 * nlun, reuses + nlun + 1)):
-                if not bot_detach() or not bot_attached(True):
+            for i in range(2):
+                if not bot_detach(retired + 1 + i * nlun) or not bot_attached(True):
                     return 5
-                if not wait_for_count(log, "[xhci-msc]: vdisk USB",
-                                      vdisk_target, 25):
-                    print("dcl_input_inject: guest did not reclaim the bot "
-                          "disks")
-                    return 5
-                if not wait_for_count(log, "[xhci-msc]: vdisk reuse slot",
-                                      reuse_target, 10):
-                    print("dcl_input_inject: reattached bot disks did not "
-                          "reuse their vdisks")
+                if not wait_for_count(log, "[xhci-msc]: vdisk fresh slot",
+                                      fresh + 1 + (i + 1) * nlun, 25):
+                    print("dcl_input_inject: guest did not publish replugged bot LUNs")
                     return 5
             if bot_lun1_image and not wait_for_text(
                     log, ["[xhci-msc]: vdisk USB BOTRPLUG1 L1"], 10):
                 print("dcl_input_inject: reattached bot did not publish lun 1")
                 return 5
 
-            # Unplug the controller: QOM detach keeps its port reserved, and
-            # the msc replug below needs 4.7.  The guest disconnect proves
-            # the xHCI release; the QOM poll waits for QEMU to return the
-            # port itself.
-            disconnects = log_count(log,
-                                    "[xhci-hotplug]: disconnect on port")
+            # QOM detach keeps the port reserved. Retire both LUNs before
+            # the usb-storage check takes over this port.
             for lun in reversed(luns):
                 if not qmp_ok("device_del", {"id": lun["id"]}):
                     return 5
             if not qmp_ok("device_del", {"id": "bot-replug0"}):
                 return 5
-            if not wait_for_count(log, "[xhci-hotplug]: disconnect on port",
-                                  disconnects + 1, 15):
-                print("dcl_input_inject: guest did not release the bot disks")
+            if not wait_for_count(log, "[xhci-msc]: vdisk retired",
+                                  retired + 1 + 2 * nlun, 15):
+                print("dcl_input_inject: guest did not retire the bot disks")
                 return 5
             for lun in luns:
                 if not wait_for_qom_gone(qmp, lun["id"]):
@@ -538,10 +520,9 @@ def main():
         if msc_image:
             # A usb-storage attached with -drive disappears when QEMU removes
             # it, so build a blockdev backend here and keep it across both
-            # plug events.  The second attach must reuse the vdisk the first
-            # one registered instead of adding another one.
-            vdisks = log_count(log, "[xhci-msc]: vdisk USB")
-            reuses = log_count(log, "[xhci-msc]: vdisk reuse slot")
+            # plug events, while the guest creates a fresh disk on each.
+            fresh = log_count(log, "[xhci-msc]: vdisk fresh slot")
+            retired = log_count(log, "[xhci-msc]: vdisk retired")
             if not add_raw_backend("msc", msc_image):
                 return 5
 
@@ -554,18 +535,16 @@ def main():
                        "port": "4.7"}
             if not qmp_ok("device_add", storage):
                 return 5
-            if not wait_for_count(log, "[xhci-msc]: vdisk USB",
-                                  vdisks + 1, 20):
+            if not wait_for_count(log, "[xhci-msc]: vdisk fresh slot",
+                                  fresh + 1, 20):
                 print("dcl_input_inject: guest did not claim the added disk")
                 return 5
 
-            disconnects = log_count(log,
-                                    "[xhci-hotplug]: disconnect on port")
             if not qmp_ok("device_del", {"id": "msc-replug0"}):
                 return 5
-            if not wait_for_count(log, "[xhci-hotplug]: disconnect on port",
-                                  disconnects + 1, 15):
-                print("dcl_input_inject: guest did not release the disk")
+            if not wait_for_count(log, "[xhci-msc]: vdisk retired",
+                                  retired + 1, 15):
+                print("dcl_input_inject: guest did not retire the disk")
                 return 5
             if not wait_for_qom_gone(qmp, "msc-replug0"):
                 print("dcl_input_inject: msc controller did not unplug")
@@ -574,27 +553,20 @@ def main():
             storage["id"] = "msc-replug1"
             if not qmp_ok("device_add", storage):
                 return 5
-            if not wait_for_count(log, "[xhci-msc]: vdisk USB",
-                                  vdisks + 2, 20):
-                print("dcl_input_inject: guest did not reclaim the disk")
-                return 5
-            if not wait_for_count(log, "[xhci-msc]: vdisk reuse slot",
-                                  reuses + 1, 5):
-                print("dcl_input_inject: reattached disk did not reuse its "
-                      "vdisk")
+            if not wait_for_count(log, "[xhci-msc]: vdisk fresh slot",
+                                  fresh + 2, 20):
+                print("dcl_input_inject: guest did not publish the replugged disk")
                 return 5
 
         if uas_image:
             # usb-uas is a SCSI controller with child LUNs, so remove the
             # LUNs before the controller.  The replacement lands on the same
-            # xHCI slot and must reuse the disk entries that the first one
-            # registered, streams and all.  A second LUN also proves its
-            # shared transport entry is rebuilt on the next claim.  It uses
+            # xHCI slot and must publish fresh disks for both LUNs. It uses
             # root port 1 because a SuperSpeed device cannot sit behind the
             # full-speed hub, and the keyboard replug above freed that path.
             nlun = 2 if uas_lun1_image else 1
-            vdisks = log_count(log, "[xhci-uas]: vdisk USB")
-            reuses = log_count(log, "[xhci-uas]: vdisk reuse slot")
+            fresh = log_count(log, "[xhci-uas]: vdisk fresh slot")
+            retired = log_count(log, "[xhci-uas]: vdisk retired")
             streams = log_count(log, "[xhci-uas]: streams enabled")
             if not add_raw_backend("uas", uas_image):
                 return 5
@@ -616,8 +588,8 @@ def main():
                     return 5
             if not set_attached("uas-replug0", True):
                 return 5
-            if not wait_for_count(log, "[xhci-uas]: vdisk USB",
-                                  vdisks + nlun, 20):
+            if not wait_for_count(log, "[xhci-uas]: vdisk fresh slot",
+                                  fresh + nlun, 20):
                 print("dcl_input_inject: guest did not claim the added uas "
                       "disk")
                 return 5
@@ -626,16 +598,14 @@ def main():
                 print("dcl_input_inject: hotplugged uas did not use streams")
                 return 5
 
-            disconnects = log_count(log,
-                                    "[xhci-hotplug]: disconnect on port")
             for lun in reversed(luns):
                 if not qmp_ok("device_del", {"id": lun["id"]}):
                     return 5
             if not qmp_ok("device_del", {"id": "uas-replug0"}):
                 return 5
-            if not wait_for_count(log, "[xhci-hotplug]: disconnect on port",
-                                  disconnects + 1, 15):
-                print("dcl_input_inject: guest did not release the uas disk")
+            if not wait_for_count(log, "[xhci-uas]: vdisk retired",
+                                  retired + nlun, 15):
+                print("dcl_input_inject: guest did not retire the uas LUNs")
                 return 5
             for lun in luns:
                 if not wait_for_qom_gone(qmp, lun["id"]):
@@ -656,26 +626,15 @@ def main():
                     return 5
             if not set_attached("uas-replug1", True):
                 return 5
-            if not wait_for_count(log, "[xhci-uas]: vdisk USB",
-                                  vdisks + 2 * nlun, 20):
-                print("dcl_input_inject: guest did not reclaim the uas disk")
-                return 5
-            if not wait_for_count(log, "[xhci-uas]: vdisk reuse slot",
-                                  reuses + nlun, 5):
-                print("dcl_input_inject: reattached uas disk did not reuse "
-                      "its vdisk")
+            if not wait_for_count(log, "[xhci-uas]: vdisk fresh slot",
+                                  fresh + 2 * nlun, 20):
+                print("dcl_input_inject: guest did not publish replugged uas LUNs")
                 return 5
     finally:
         qmp.sock.close()
 
     print("dcl_input_inject: keyboard and tablet events reached both bridges, "
           "including hotplug")
-    if msc_image:
-        print("dcl_input_inject: mass-storage replug reused its vdisk")
-    if uas_image:
-        print("dcl_input_inject: uas replug reused its vdisk")
-    if bot_image:
-        print("dcl_input_inject: bot multi-lun replug reused its vdisks")
     return 0
 
 

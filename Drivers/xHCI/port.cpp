@@ -296,16 +296,23 @@ void XHCIPortInitialise(XHCIDevice* dev, unsigned int port) {
 	if ((this_port->port_sc & 1) == 0) {
 		/* Handle device disconnection */
 		XHCISlot* slot = XHCIGetSlot(dev, port);
-		uint8_t slot_id = slot->slot_id;
-
-		AuUSBDevice* usbdev = (AuUSBDevice*)AuUSBGetDeviceStruc(slot);
-
-		/* disable the slot */
-		XHCIDisableSlot(dev, slot_id);
-		int idx = XHCIPollEvent(dev, TRB_EVENT_CMD_COMPLETION);
-		if (idx == -1)
+		if (!slot)
 			return;
-
+		uint8_t slot_id = slot->slot_id;
+		AuUSBDevice* usbdev = (AuUSBDevice*)AuUSBGetDeviceStruc(slot);
+		uint64_t irq = AuAcquireSpinlockIrqSave(&xhciEventLock);
+		slot->disconnecting = true;
+		AuReleaseSpinlockIrqRestore(&xhciEventLock, irq);
+		if (usbdev)
+			AuUSBDeviceDisconnect((AuUSBDeviceStruc*)usbdev);
+		const uint64_t command = XHCIDisableSlot(dev, slot_id);
+		if (!XHCIWaitDisableSlot(dev, command, slot_id))
+			return;
+		irq = AuAcquireSpinlockIrqSave(&xhciEventLock);
+		if (usbdev)
+			usbdev->data = NULL;
+		AuReleaseSpinlockIrqRestore(&xhciEventLock, irq);
+		XHCIReleaseQuarantine(slot);
 		dev->dev_ctx_base_array[slot_id] = 0;
 
 		AuPmmngrReleasePage((uint64_t)slot->input_context_phys);
@@ -318,11 +325,6 @@ void XHCIPortInitialise(XHCIDevice* dev, unsigned int port) {
 	
 		XHCISlotRemove(dev, slot_id);
 
-		if (!usbdev)
-			return; //will cause critical error
-		
-		/*Report it to USB Stack */
-		AuUSBDeviceDisconnect((AuUSBDeviceStruc*)usbdev);
 
 		/* Here we need to pass this notification to, Aurora
 		* that device is disconnected */

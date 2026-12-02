@@ -227,6 +227,13 @@ void FatInvalidateCaches(AuVFSNode* fsys) {
 	fs->__LastIndexInFat = 0;
 }
 
+/* The VFS close hook is also the volume detach/reattach cleanup hook. */
+static int FatFSClose(AuVFSNode* fs, AuVFSNode* file) {
+	(void)file;
+	FatInvalidateCaches(fs);
+	return 0;
+}
+
 /*
  * FatReadFAT -- read the file allocation table
  * @param vdisk -- pointer to vdisk
@@ -404,7 +411,9 @@ size_t FatRead(AuVFSNode* fsys, AuVFSNode* file, uint64_t* buf) {
 		return 0;
 
 	uint32 lba = FatClusterToSector32(fs, file->current);
-	AuVDiskRead(vdisk, lba, fs->__SectorPerCluster, buf);
+	if (AuVDiskRead(vdisk, lba, fs->__SectorPerCluster, buf) !=
+		(size_t)fs->__SectorPerCluster * fs->__BytesPerSector)
+		return 0;
 
 	uint32_t value = FatReadFAT(fsys, file->current);
 
@@ -464,8 +473,8 @@ size_t FatReadFile(AuVFSNode* fsys, AuVFSNode* file, uint64_t* buffer, uint32_t 
 		avail = fs->cluster_sz_in_bytes - skip;
 		to_copy = (length < avail) ? length : avail;
 
-		//	memset(buff, 0, PAGE_SIZE);
-		FatRead(fsys, file, buff);
+		if (FatRead(fsys, file, buff) == 0)
+			break;
 		memcpy(aligned_buffer, (uint8_t*)buff + skip, to_copy);
 		aligned_buffer += to_copy;
 		length -= to_copy;
@@ -495,9 +504,8 @@ AuVFSNode* FatLocateSubDir(AuVFSNode* fsys, AuVFSNode* kfile, const char* filena
 			if (kfile->eof) {
 				break;
 			}
-			//memset(buf, 0, PAGE_SIZE);
-
-			FatRead(fsys, kfile, buf);
+			if (FatRead(fsys, kfile, buf) == 0)
+				break;
 
 			FatDir* pkDir = (FatDir*)buf;
 			for (unsigned int i = 0; i < (16 * _fs->__SectorPerCluster); ++i) {
@@ -716,6 +724,7 @@ size_t FatGetClusterFor(AuVFSNode* fs, AuVFSNode* file, uint64_t offset) {
 	if (!FAT_IS_EOC(cluster) && file->eof == 1)
 		file->eof = 0;
 	file->pos = offset;
+	file->current = cluster;
 	file->last_resolved_index = index;
 	file->last_resolved_cluster = cluster;
 	return cluster;
@@ -865,8 +874,17 @@ AuVFSNode* FatInitialise(AuVDisk* vdisk, char* mountname) {
 	fsys->opendir = FatOpenDir;
 	fsys->read_dir = FatDirectoryRead;
 	fsys->setattr = FatSetAttribute;
+	fsys->close = FatFSClose;
+	if (AuVFSAddFileSystem(fsys) != 0) {
+		AuPmmngrReleasePage(V2P((uint64_t)fs->_scratchBuffer));
+		AuPmmngrReleasePage(V2P((uint64_t)fs->__FatCache));
+		AuPmmngrReleasePage(V2P((uint64_t)fs->__DirCache));
+		AuPmmngrReleasePage(V2P((uint64_t)buffer));
+		kfree(fsys);
+		kfree(fs);
+		return NULL;
+	}
 	vdisk->fsys = fsys;
-	AuVFSAddFileSystem(fsys);
 	AuVFSRegisterRoot(fsys);
 	UARTDebugOut("[fat]: %s mounted at %s oem %s\r\n", vdisk->diskname,
 				 mountname, fs->oemid);

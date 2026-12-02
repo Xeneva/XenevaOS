@@ -37,285 +37,310 @@
 #include <Mm/kmalloc.h>
 #include <Fs/Dev/devfs.h>
 #include <Hal/serial.h>
+#include <Hal/hal.h>
 #include <Hal/x86_64_sched.h>
 #include <Hal/x86_64_lowlevel.h>
+#include <Sync/spinlock.h>
+#include <emmintrin.h>
 
+static constexpr uint32_t AHCI_TIMEOUT_US = 10000000U;
+static constexpr uint32_t AHCI_STOP_TIMEOUT_US = 1000000U;
+
+struct AHCIPortState {
+	HBA_PORT* port;
+	Spinlock lock;
+	AuVDisk* disk;
+	uint64_t dma[4];
+	bool offline;
+};
+
+static AHCIPortState ahciPorts[32];
+
+static AHCIPortState* ahciPortState(HBA_PORT* port, bool create) {
+	if (!port)
+		return nullptr;
+	for (size_t i = 0; i < 32; ++i) {
+		if (ahciPorts[i].port == port)
+			return &ahciPorts[i];
+	}
+	if (!create)
+		return nullptr;
+	for (size_t i = 0; i < 32; ++i) {
+		if (!ahciPorts[i].port) {
+			ahciPorts[i].port = port;
+			return &ahciPorts[i];
+		}
+	}
+	return nullptr;
+}
+
+static uint64_t ahciClockUs() {
+	timeval tv = {};
+	if (AuGetTimeOfTheDay(&tv) != 0)
+		return 0;
+	return (uint64_t)tv.tv_sec * 1000000ULL + tv.tv_usec;
+}
+
+static bool ahciTimedOut(uint64_t start, uint64_t timeout_us) {
+	const uint64_t now = ahciClockUs();
+	return now >= start && now - start >= timeout_us;
+}
 
 void AHCISleep(uint32_t ms) {
-	uint32_t tick = ms + AuGetSystemTimerTick();
-	while (tick > AuGetSystemTimerTick())
-		;
+	const uint64_t start = ahciClockUs();
+	while (!ahciTimedOut(start, (uint64_t)ms * 1000))
+		_mm_pause();
 }
 /*
  * AuAHCIStopCmd -- stops ahci dma engine
  * @param port - sata drive port
  */
-void AuAHCIStopCmd(HBA_PORT* port) {
-	port->cmd &= ~PX_CMD_START;
-	port->cmd &= ~PX_CMD_FRE;
-	while (1) {
-		if (port->cmd & PX_CMD_FR)
-			continue;
-		if (port->cmd & PX_CMD_CR)
-			continue;
-		break;
+static bool AuAHCIStopCmd(HBA_PORT* port) {
+	if (!port)
+		return false;
+	volatile HBA_PORT* regs = port;
+	regs->cmd &= ~PX_CMD_START;
+	const uint64_t start = ahciClockUs();
+	while (regs->cmd & PX_CMD_CR) {
+		if (ahciTimedOut(start, AHCI_STOP_TIMEOUT_US))
+			return false;
+		_mm_pause();
 	}
+	regs->cmd &= ~PX_CMD_FRE;
+	const uint64_t fr_start = ahciClockUs();
+	while (regs->cmd & PX_CMD_FR) {
+		if (ahciTimedOut(fr_start, AHCI_STOP_TIMEOUT_US))
+			return false;
+		_mm_pause();
+	}
+	return true;
 }
 
 /*
  * AuAHCIStartCmd -- starts command dma engine
  * @param port -- sata drive port
  */
-void AuAHCIStartCmd(HBA_PORT* port) {
-	while (port->cmd & PX_CMD_CR)
-		;
-	port->cmd |= PX_CMD_FRE;
-	port->cmd |= PX_CMD_START;
+static bool AuAHCIStartCmd(HBA_PORT* port) {
+	if (!port)
+		return false;
+	volatile HBA_PORT* regs = port;
+	const uint64_t start = ahciClockUs();
+	while (regs->cmd & PX_CMD_CR) {
+		if (ahciTimedOut(start, AHCI_STOP_TIMEOUT_US))
+			return false;
+		x64_pause();
+	}
+	regs->cmd |= PX_CMD_FRE;
+	regs->cmd |= PX_CMD_START;
+	return true;
 }
 
-uint32_t AuAHCIDiskFindSlot(HBA_PORT* port) {
-	uint32_t slots = (port->sact | port->ci);
-	for (int i = 0; i < 32; i++) {
-		if ((slots & 1) == 0)
-			return i;
-		slots >>= 1;
-	}
+static void ahciMarkOffline(AHCIPortState* state) {
+	if (!state)
+		return;
+	state->offline = true;
+	if (state->disk)
+		state->disk->online = 0;
 }
 
-void AuAHCIDiskRead(HBA_PORT* port, uint64_t lba, uint32_t count, uint64_t* buffer) {
-	int spin = 0;
-	HBA_CMD_HEADER* cmd_list = (HBA_CMD_HEADER*)P2V(port->clb);
-	uint64_t buffer_while = (uint64_t)buffer;
-
-	cmd_list->cfl = sizeof(FIS_REG_H2D) / sizeof(uint32_t);
-	cmd_list->w = 0;
-	cmd_list->prdtl = 1;
-
-	uint32_t cmd_slot = AuAHCIDiskFindSlot(port);
-
-	HBA_CMD_TABLE* tbl = (HBA_CMD_TABLE*)P2V(cmd_list[cmd_slot].ctba);
-
-	int i = 0;
-	tbl->prdt[0].data_base_address = buffer_while & UINT32_MAX;
-	tbl->prdt[0].dbau = (buffer_while >> 32) & UINT32_MAX;
-	tbl->prdt[0].data_byte_count = 512 * count - 1;
-	tbl->prdt[0].i = 1;
-
-	FIS_REG_H2D* fis = (FIS_REG_H2D*)tbl->cmd_fis;
-	memset(fis, 0, sizeof(FIS_REG_H2D));
-	fis->fis_type = FIS_TYPE_REG_H2D;
-	fis->c = 1;
-	fis->command = ATA_CMD_READ_DMA_EXT;
-	fis->lba0 = lba & 0xff;
-	fis->lba1 = (lba >> 8) & 0xff;
-	fis->lba2 = (lba >> 16) & 0xff;
-	fis->device = 1 << 6;
-	fis->lba3 = (lba >> 24) & 0xff;
-	fis->lba4 = (lba >> 32) & 0xff;
-	fis->lba5 = (lba >> 40) & 0xff;
-	fis->countl = count & 0xff;
-	fis->counth = (count >> 8) & 0xff;
-
-	while ((port->tfd & (ATA_SR_BSY | ATA_SR_DRQ))) {
-		spin++;
+static bool ahciRecover(AHCIPortState* state) {
+	if (!state || !state->port)
+		return false;
+	if (!AuAHCIStopCmd(state->port)) {
+		ahciMarkOffline(state);
+		return false;
 	}
+	volatile HBA_PORT* regs = state->port;
+	if (regs->ci || regs->sact) {
+		ahciMarkOffline(state);
+		return false;
+	}
+	regs->ci = 0;
+	regs->sact = 0;
+	regs->serr = UINT32_MAX;
+	regs->is = UINT32_MAX;
+	if (!AuAHCIStartCmd(state->port)) {
+		ahciMarkOffline(state);
+		return false;
+	}
+	return true;
+}
 
-	port->ci = 1 << cmd_slot;
-	while (1) {
-		if ((port->ci & (1 << cmd_slot)) == 0)
-			break;
-		if (port->is & (1 << 30)) {
-			break;
+static constexpr uint32_t AHCI_SECTOR_BYTES = 512;
+static constexpr uint32_t AHCI_PRD_MAX_BYTES = 1U << 22;
+static constexpr uint64_t AHCI_LBA_LIMIT = 1ULL << 48;
+static constexpr uint32_t AHCI_PORT_ERRORS =
+	(1U << 31) | HBA_PX_IS_TFES | (1U << 29) | (1U << 28) |
+	(1U << 27) | (1U << 26) | (1U << 24);
+
+/* Non-NCQ polled commands share task-file and port status. Serialize each
+ * port independently; a busy port queues callers instead of dropping them. */
+static int ahciTransferLocked(HBA_PORT* port, uint64_t lba, uint32_t count,
+						uint64_t phys, uint8_t opcode) {
+	if (!port || !phys || (phys & 1) || !count ||
+		count > AHCI_PRD_MAX_BYTES / AHCI_SECTOR_BYTES ||
+		lba >= AHCI_LBA_LIMIT || count > AHCI_LBA_LIMIT - lba)
+		return 0;
+	const uint32_t bytes = count * AHCI_SECTOR_BYTES;
+	if (phys > UINT32_MAX - (bytes - 1))
+		return 0;
+	AHCIPortState* state = ahciPortState(port, true);
+	if (!state || state->offline)
+		return 0;
+	volatile HBA_PORT* regs = port;
+	if (!(regs->cmd & PX_CMD_START) || regs->ci || regs->sact)
+		return 0;
+	const uint32_t busy = ATA_SR_BSY | ATA_SR_DRQ;
+	const uint64_t waitStart = ahciClockUs();
+	while (regs->tfd & busy) {
+		if (ahciTimedOut(waitStart, AHCI_TIMEOUT_US)) {
+			ahciRecover(state);
+			return 0;
 		}
+		_mm_pause();
 	}
-
-	while (port->tfd & (ATA_SR_BSY | ATA_SR_DRQ))
-		;
-
-}
-
-
-/*
-* AuAHCIDiskWrite -- Writes data to SATA disk
-* @param port -- SATA port
-* @param lba -- LBA value
-* @param count -- number of sectors to use
-* @param buffer -- memory buffer
-*/
-void AuAHCIDiskWrite(HBA_PORT* port, uint64_t lba, uint32_t count, uint64_t* buffer) {
-	int spin = 0;
-	
-	HBA_CMD_HEADER* cmd_list = (HBA_CMD_HEADER*)P2V(port->clb);
-	uint64_t buffer_whole = (uint64_t)buffer;
-
-	cmd_list->cfl = sizeof(FIS_REG_H2D) / sizeof(uint32_t);
-	cmd_list->w = 1;
-	cmd_list->prdtl = 1;
-
-	uint32_t command_slot = AuAHCIDiskFindSlot(port);
-
-	HBA_CMD_TABLE* tbl = (HBA_CMD_TABLE*)P2V(cmd_list[command_slot].ctba);
-
-	int i = 0;
-	tbl->prdt[0].data_base_address = buffer_whole & 0xffffffff;
-	tbl->prdt[0].dbau = buffer_whole >> 32;
-	tbl->prdt[0].data_byte_count = 512 * count - 1;
-	tbl->prdt[0].i = 1;
-
+	const uint64_t listPhys = ((uint64_t)regs->clbu << 32) | regs->clb;
+	HBA_CMD_HEADER* cmd = (HBA_CMD_HEADER*)P2V(listPhys);
+	const uint64_t tblPhys = ((uint64_t)cmd->ctbau << 32) | cmd->ctba;
+	HBA_CMD_TABLE* tbl = (HBA_CMD_TABLE*)P2V(tblPhys);
+	cmd->cfl = sizeof(FIS_REG_H2D) / sizeof(uint32_t);
+	cmd->w = opcode == ATA_CMD_WRITE_DMA_EXT;
+	cmd->prdtl = 1;
+	cmd->prdbc = 0;
+	memset(tbl, 0, sizeof(*tbl));
+	tbl->prdt[0].data_base_address = (uint32_t)phys;
+	tbl->prdt[0].data_byte_count = bytes - 1;
 	FIS_REG_H2D* fis = (FIS_REG_H2D*)tbl->cmd_fis;
-	memset(fis, 0, sizeof(FIS_REG_H2D));
 	fis->fis_type = FIS_TYPE_REG_H2D;
 	fis->c = 1;
-	fis->command = ATA_CMD_WRITE_DMA_EXT;
-	fis->lba0 = lba & 0xff;
-	fis->lba1 = (lba >> 8) & 0xff;
-	fis->lba2 = (lba >> 16) & 0xff;
-	fis->device = 1 << 6;
-	fis->lba3 = (lba >> 24) & 0xff;
-	fis->lba4 = (lba >> 32) & 0xff;
-	fis->lba5 = (lba >> 40) & 0xff;
-	fis->countl = count & 0xff;
-	fis->counth = (count >> 8) & 0xff;
-	fis->control = 0x8;
-
-	while ((port->tfd & (ATA_SR_BSY | ATA_SR_DRQ)) && spin < 1000000) {
-		spin++;
+	fis->command = opcode;
+	if (opcode != ATA_CMD_IDENTIFY) {
+		fis->lba0 = lba & 0xff;
+		fis->lba1 = (lba >> 8) & 0xff;
+		fis->lba2 = (lba >> 16) & 0xff;
+		fis->lba3 = (lba >> 24) & 0xff;
+		fis->lba4 = (lba >> 32) & 0xff;
+		fis->lba5 = (lba >> 40) & 0xff;
+		fis->device = 1 << 6;
+		fis->countl = count & 0xff;
+		fis->counth = (count >> 8) & 0xff;
 	}
-	if (spin == 1000000)
-		AuTextOut("[AHCI]:Port Hung\n");
-
-	port->ci = 1 << command_slot;
-	while (1) {
-		if ((port->ci & (1 << command_slot)) == 0)
-			break;
-		if (port->is & (1 << 30)) {
-			SeTextOut("[AHCI]: Port error \r\n");
-			break;
+	regs->is = UINT32_MAX;
+	_mm_mfence();
+	const uint32_t slot = 1U;
+	const uint64_t issueStart = ahciClockUs();
+	regs->ci = slot;
+	while (regs->ci & slot) {
+		if ((regs->is & AHCI_PORT_ERRORS) ||
+			ahciTimedOut(issueStart, AHCI_TIMEOUT_US)) {
+			/* Never release a caller buffer while the controller may DMA. */
+			ahciRecover(state);
+			return 0;
 		}
+		_mm_pause();
 	}
+	_mm_mfence();
+	const uint32_t tfd = regs->tfd;
+	const bool ok = !(regs->is & AHCI_PORT_ERRORS) &&
+		!(tfd & (busy | ATA_SR_ERR | ATA_SR_DF)) &&
+		((volatile HBA_CMD_HEADER*)cmd)->prdbc == bytes;
+	return ok ? (int)bytes : 0;
+}
 
-	while (port->tfd & (ATA_SR_BSY | ATA_SR_DRQ))
-		;
-
+static int ahciTransfer(HBA_PORT* port, uint64_t lba, uint32_t count,
+						uint64_t phys, uint8_t opcode) {
+	AHCIPortState* state = ahciPortState(port, true);
+	if (!state)
+		return 0;
+	uint64_t irq_state = AuAcquireSpinlockIrqSave(&state->lock);
+	const int result = ahciTransferLocked(port, lba, count, phys, opcode);
+	AuReleaseSpinlockIrqRestore(&state->lock, irq_state);
+	return result;
 }
 
 
 
-/*
-* AuAHCIDiskIdentify -- identify the disk information
-* @param port -- SATA Drive port
-* @param lba -- Logical Block Address, for identification set this to 0
-* @param count -- count --> 1
-* @param buffer -- memory area to store the information
-*/
-void AuAHCIDiskIdentify(HBA_PORT* port, uint64_t lba, uint32_t count, uint64_t* buffer) {
-	int spin = 0;
-	HBA_CMD_HEADER* cmd_list = (HBA_CMD_HEADER*)port->clb;
-	uint64_t buffer_whole = (uint64_t)buffer;
-
-	cmd_list->cfl = sizeof(FIS_REG_H2D) / sizeof(uint32_t);
-	cmd_list->w = 0;
-	cmd_list->prdtl = (uint16_t)((count - 1) >> 4) + 1;
-
-	uint32_t command_slot = AuAHCIDiskFindSlot(port);
-
-	HBA_CMD_TABLE* tbl = (HBA_CMD_TABLE*)cmd_list[command_slot].ctba;
-	int i = 0;
-	uint8_t* buffer_aligned = (uint8_t*)buffer;
-	for (i = 0; i < cmd_list->prdtl; i++) {
-		tbl->prdt[i].data_base_address = buffer_whole & 0xffffffff;
-		tbl->prdt[i].dbau = buffer_whole >> 32;
-		tbl->prdt[i].data_byte_count = (512 * count) - 1;
-		tbl->prdt[i].i = 1;
-		buffer_aligned += 512 * static_cast<uint64_t>(count);
-		buffer_whole = (uint64_t)buffer_aligned;
+static int ahciTransferBuffer(HBA_PORT* port, uint64_t lba, uint32_t count,
+							uint64_t buffer, uint8_t opcode) {
+	if (!buffer || !count || (buffer & 1))
+		return 0;
+	AHCIPortState* state = ahciPortState(port, false);
+	if (!state || !state->dma[3])
+		return 0;
+	const uint32_t sectors_per_page = PAGE_SIZE / AHCI_SECTOR_BYTES;
+	uint32_t done = 0;
+	uint64_t irq_state = AuAcquireSpinlockIrqSave(&state->lock);
+	if (state->offline) {
+		AuReleaseSpinlockIrqRestore(&state->lock, irq_state);
+		return 0;
 	}
-	tbl->prdt[i].data_base_address = buffer_whole & 0xffffffff;
-	tbl->prdt[i].dbau = buffer_whole >> 32;
-	tbl->prdt[i].data_byte_count = (512 * count) - 1;
-	tbl->prdt[i].i = 1;
-
-	FIS_REG_H2D* fis = (FIS_REG_H2D*)tbl->cmd_fis;
-	fis->fis_type = FIS_TYPE_REG_H2D;
-	fis->c = 1;
-	fis->command = ATA_CMD_IDENTIFY;
-	fis->lba0 = lba & 0xff;
-	fis->lba1 = (lba >> 8) & 0xff;
-	fis->lba2 = (lba >> 16) & 0xff;
-	fis->device = 1 << 6;
-	fis->lba3 = (lba >> 24) & 0xff;
-	fis->lba4 = (lba >> 32) & 0xff;
-	fis->lba5 = (lba >> 40) & 0xff;
-	fis->countl = count & 0xff;
-	fis->counth = (count >> 8) & 0xff;
-
-	while ((port->tfd & (ATA_SR_BSY | ATA_SR_DRQ)) && spin < 1000000) {
-		spin++;
-	}
-	if (spin == 1000000)
-		AuTextOut("[AHCI]:Port Hung\n");
-
-	port->ci = 1 << command_slot;
-	while (1) {
-		if ((port->ci & (1 << command_slot)) == 0)
+	while (done < count) {
+		const uint32_t chunk = (count - done > sectors_per_page) ?
+			sectors_per_page : count - done;
+		const uint32_t bytes = chunk * AHCI_SECTOR_BYTES;
+		const uint64_t caller_phys = buffer +
+			(uint64_t)done * AHCI_SECTOR_BYTES;
+		if (opcode == ATA_CMD_WRITE_DMA_EXT)
+			memcpy((void*)P2V(state->dma[3]), (void*)P2V(caller_phys), bytes);
+		const int result = ahciTransferLocked(port, lba + done, chunk,
+			state->dma[3], opcode);
+		if (result != (int)bytes)
 			break;
-		if (port->is & (1 << 30))
-			break;
+		if (opcode == ATA_CMD_READ_DMA_EXT)
+			memcpy((void*)P2V(caller_phys), (void*)P2V(state->dma[3]), bytes);
+		done += chunk;
 	}
+	AuReleaseSpinlockIrqRestore(&state->lock, irq_state);
+	return (int)(done * AHCI_SECTOR_BYTES);
 }
 
+int AuAHCIDiskWrite(HBA_PORT* port, uint64_t lba, uint32_t count, uint64_t* buffer) {
+	return ahciTransferBuffer(port, lba, count, (uint64_t)buffer,
+		ATA_CMD_WRITE_DMA_EXT);
+}
 
 int AuAHCIVDiskRead(AuVDisk* disk, uint64_t lba, uint32_t count, uint64_t* buffer) {
-	HBA_PORT* port = (HBA_PORT*)disk->data;
-	AuAHCIDiskRead(port, lba, count, buffer);
-	return count;
+	if (!disk || !disk->online)
+		return 0;
+	const int bytes = ahciTransferBuffer((HBA_PORT*)disk->data, lba, count,
+		(uint64_t)buffer, ATA_CMD_READ_DMA_EXT);
+	return bytes / AHCI_SECTOR_BYTES;
 }
 
 int AuAHCIVDiskWrite(AuVDisk* disk, uint64_t lba, uint32_t count, uint64_t* buffer) {
-	HBA_PORT* port = (HBA_PORT*)disk->data;
-	AuAHCIDiskWrite(port, lba, count, buffer);
-	return count;
+	if (!disk || !disk->online)
+		return 0;
+	return AuAHCIDiskWrite((HBA_PORT*)disk->data, lba, count, buffer);
 }
 
 size_t AHCIDiskWrite(AuVFSNode* _node_, AuVFSNode* file, uint64_t* buffer, uint32_t len) {
-	/* here avoid using _node_ as file, because it contains the
-	 * address to VDisk structure */
-	if (!file)
+	if (!file || !buffer || !len || len > PAGE_SIZE ||
+		len % AHCI_SECTOR_BYTES || file->pos % AHCI_SECTOR_BYTES)
 		return 0;
-
-	if (len > PAGE_SIZE)
+	const uint64_t phys = AuPmmngrAllocPage(AURORA_PAGE_NORMAL);
+	if (!phys)
 		return 0;
-
-    uint64_t lba = file->pos / 512;
-	uint64_t lba_bytes = static_cast<uint64_t>(len) * 512;
-	AuVDisk* disk = (AuVDisk*)file->device;
-	uint64_t* buff = (uint64_t*)P2V((size_t)AuPmmngrAllocPage(AURORA_PAGE_NORMAL));
-	memset(buff, 0, PAGE_SIZE);
-	memcpy(buff, buffer, lba_bytes);
-	AuAHCIVDiskWrite(disk, lba, len,(uint64_t*)V2P((size_t)buff));
-	AuPmmngrReleasePage((uint64_t)V2P((size_t)buff));
-	return lba_bytes;
+	memcpy((void*)P2V(phys), buffer, len);
+	const int written = AuAHCIVDiskWrite((AuVDisk*)file->device,
+		file->pos / AHCI_SECTOR_BYTES, len / AHCI_SECTOR_BYTES, (uint64_t*)phys);
+	AuPmmngrReleasePage(phys);
+	return written;
 }
 
 size_t AHCIDiskRead(AuVFSNode* _node_, AuVFSNode* file, uint64_t* buffer, uint32_t len) {
-	/* here avoid using _node_ as file, because it contains the
-	 * address to VDisk structure */
-	if (!file)
+	if (!file || !buffer || !len || len > PAGE_SIZE ||
+		len % AHCI_SECTOR_BYTES || file->pos % AHCI_SECTOR_BYTES)
 		return 0;
-
-	if (len > PAGE_SIZE)
+	const uint64_t phys = AuPmmngrAllocPage(AURORA_PAGE_NORMAL);
+	if (!phys)
 		return 0;
-
-	uint64_t lba = file->pos / 512;
-	uint64_t lba_bytes = static_cast<uint64_t>(len) * 512;
-	AuVDisk* disk = (AuVDisk*)file->device;
-	uint64_t* buff = (uint64_t*)P2V((size_t)AuPmmngrAllocPage(AURORA_PAGE_NORMAL));
-	memset(buff, 0, PAGE_SIZE);
-	AuAHCIVDiskRead(disk, lba, len, (uint64_t*)V2P((size_t)buff));
-	memcpy(buffer,buff, lba_bytes);
-	
-	AuPmmngrReleasePage((uint64_t)V2P((size_t)buff));
-	return lba_bytes;
+	const int read = AuAHCIVDiskRead((AuVDisk*)file->device,
+		file->pos / AHCI_SECTOR_BYTES, len / AHCI_SECTOR_BYTES, (uint64_t*)phys);
+	const size_t bytes = read * AHCI_SECTOR_BYTES;
+	if (bytes)
+		memcpy(buffer, (void*)P2V(phys), bytes);
+	AuPmmngrReleasePage(phys);
+	return bytes;
 }
 
 /*
@@ -324,89 +349,83 @@ size_t AHCIDiskRead(AuVFSNode* _node_, AuVFSNode* file, uint64_t* buffer, uint32
 * @param slot -- slot number
 */
 void AHCIDiskInitialise(AHCIController *controller,HBA_PORT* port) {
-
-	/* stop the DMA engine */
-	AuAHCIStopCmd(port);
-
-	uint64_t phys;
-
-	/* Allocate command list */
-	phys = (uint64_t)AuPmmngrAllocPage(AURORA_PAGE_NORMAL);
-	port->clb = phys & 0xffffffff;
-	port->clbu = phys >> 32;
-
-	HBA_CMD_HEADER* cmd_list = (HBA_CMD_HEADER*)phys;
-	memset((void*)phys, 0, 4096);
-
-	/* Allocate FIS */
-	phys = (uint64_t)AuPmmngrAllocPage(AURORA_PAGE_NORMAL);
-	port->fb = phys & 0xffffffff;
-	port->fbu = (phys >> 32);
-
-	HBA_FIS* fis_dev = (HBA_FIS*)phys;
-	memset((void*)phys, 0, 4096);
-
-	uint8_t cold_presence = port->cmd & (1 << 20);
-	if (cold_presence) {
-		AuTextOut("ahci Port Supports cold presence %d\n", cold_presence);
+	AHCIPortState* state = ahciPortState(port, true);
+	if (!state)
+		return;
+	if (!AuAHCIStopCmd(port)) {
+		ahciMarkOffline(state);
+		return;
 	}
+	volatile HBA_PORT* regs = port;
+	regs->ie = 0;
+	regs->is = UINT32_MAX;
 
-	for (int i = 0; i < 31; i++) {
-		cmd_list[i].prdtl = 1;
-		phys = (uint64_t)AuPmmngrAllocPage(AURORA_PAGE_NORMAL);
-		cmd_list[i].ctba = phys & 0xffffffff;
-		cmd_list[i].ctbau = phys >> 32;
-		cmd_list[i].p = 1;
-		cmd_list[i].cfl = 0x10;
-		memset((void*)phys, 0, 4096);
+	/* Allocate all DMA storage before enabling an engine. The legacy PMM
+	 * cannot guarantee an address ceiling, so reject unsuitable pages. */
+	uint64_t dma[4] = {};
+	for (uint32_t i = 0; i < 4; ++i) {
+		dma[i] = AuPmmngrAllocPage(AURORA_PAGE_NORMAL);
+		if (!dma[i] || dma[i] > UINT32_MAX - (PAGE_SIZE - 1)) {
+			for (uint32_t j = 0; j <= i; ++j) {
+				if (dma[j] && dma[j] != UINT64_MAX)
+					AuPmmngrReleasePage(dma[j]);
+			}
+			return;
+		}
+		memset((void*)P2V(dma[i]), 0, PAGE_SIZE);
 	}
-
-	port->serr = 0xffffffff;
-
-	port->cmd &= ~HBA_PX_CMD_ICC;
-	port->cmd |= PX_CMD_POD | PX_CMD_SUD | HBA_PX_CMD_ICC_ACTIVE;
-
-
-	port->ie = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) |
-		(1 << 7) | (1 << 22) | (1 << 23) | (1 << 24) | (1 << 26) | (1 << 27) | (1 << 28) |
-		(1 << 29) | (1 << 30) | (1 << 31);
-
-	/* start the command DMA engine */
-	AuAHCIStartCmd(port);
-
-	uint8_t current_slot = port->cmd & (1 << 8);
-
-	uint64_t* addr = (uint64_t*)AuPmmngrAllocPage(AURORA_PAGE_NORMAL);
-	memset(addr, 0, 4096);
-	AuAHCIDiskIdentify(port, 0, 1, addr);
-	char ata_device_name[40];
-	uint8_t* ide_buf = (uint8_t*)addr;
-	uint16_t* aligned_buf = (uint16_t*)addr;
-	for (int i = 0; i < 40; i += 2)
-	{
-		ata_device_name[i] = ide_buf[54 + i + 1];
-		ata_device_name[i + 1] = ide_buf[54 + i];
+	state->dma[0] = dma[0];
+	state->dma[1] = dma[1];
+	state->dma[2] = dma[2];
+	state->dma[3] = dma[3];
+	state->offline = false;
+	state->disk = nullptr;
+	regs->clb = (uint32_t)dma[0];
+	regs->clbu = 0;
+	regs->fb = (uint32_t)dma[1];
+	regs->fbu = 0;
+	HBA_CMD_HEADER* cmd = (HBA_CMD_HEADER*)P2V(dma[0]);
+	cmd->ctba = (uint32_t)dma[2];
+	regs->serr = UINT32_MAX;
+	regs->cmd &= ~HBA_PX_CMD_ICC;
+	regs->cmd |= PX_CMD_POD | PX_CMD_SUD | HBA_PX_CMD_ICC_ACTIVE;
+	_mm_mfence();
+	if (!AuAHCIStartCmd(port) ||
+		!ahciTransfer(port, 0, 1, dma[3], ATA_CMD_IDENTIFY)) {
+		if (AuAHCIStopCmd(port)) {
+			for (uint32_t i = 0; i < 4; ++i)
+				AuPmmngrReleasePage(dma[i]);
+			state->dma[0] = state->dma[1] = state->dma[2] =
+				state->dma[3] = 0;
+		} else {
+			ahciMarkOffline(state);
+		}
+		return;
 	}
-	uint64 max_sectors = 0;
-
-	/* not correct */
-	uint16_t offset_83 = aligned_buf[83];
-
-	if (offset_83 & (1 << 10)) {
-		max_sectors = (uint16_t)aligned_buf[100];
-	}
-	else {
-		max_sectors = aligned_buf[60] + aligned_buf[61];
-	}
+	const uint8_t* ide_buf = (const uint8_t*)P2V(dma[3]);
+	char ata_device_name[sizeof(((AuVDisk*)0)->diskname)] = {};
+	for (size_t i = 0; i + 1 < sizeof(ata_device_name); i++)
+		ata_device_name[i] = ide_buf[54 + (i ^ 1U)];
 
 	AuVDisk* disk = AuCreateVDisk();
+	if (!disk) {
+		if (AuAHCIStopCmd(port)) {
+			for (uint32_t i = 0; i < 4; ++i)
+				AuPmmngrReleasePage(dma[i]);
+			state->dma[0] = state->dma[1] = state->dma[2] =
+				state->dma[3] = 0;
+		} else {
+			ahciMarkOffline(state);
+		}
+		return;
+	}
 	strcpy(disk->diskname, ata_device_name);
 	disk->data = port;
 	disk->Read = AuAHCIVDiskRead;
 	disk->Write = AuAHCIVDiskWrite;
 	disk->max_blocks = 0;
 	disk->currentLBA = 0;
-	
+	disk->online = 1;
 
 	int diskID = controller->CurrentPortID;
 	char filename[32];
@@ -420,9 +439,27 @@ void AHCIDiskInitialise(AHCIController *controller,HBA_PORT* port) {
 	offset = strlen(disk->diskPath);
 	strcpy(disk->diskPath + offset, filename);
 
-	AuVDiskRegister(disk);
+	if (AuVDiskRegister(disk) != 0) {
+		kfree(disk);
+		if (AuAHCIStopCmd(port)) {
+			for (uint32_t i = 0; i < 4; ++i)
+				AuPmmngrReleasePage(dma[i]);
+			state->dma[0] = state->dma[1] = state->dma[2] =
+				state->dma[3] = 0;
+		} else {
+			ahciMarkOffline(state);
+		}
+		return;
+	}
+	state->disk = disk;
 
 	AuVFSNode* file = (AuVFSNode*)kmalloc(sizeof(AuVFSNode));
+	if (!file) {
+		/* Keep the registered disk and DMA storage coherent; callers can
+		 * still observe it as offline instead of using freed command data. */
+		ahciMarkOffline(state);
+		return;
+	}
 	memset(file, 0, sizeof(AuVFSNode));
 	strcpy(file->filename, filename);
 	file->flags = FS_FLAG_DEVICE;
@@ -432,6 +469,4 @@ void AHCIDiskInitialise(AHCIController *controller,HBA_PORT* port) {
 
 	AuDevFSAddFile(controller->devfs, controller->controllerpath, file);
 	controller->CurrentPortID++;
-
-	AuPmmngrReleasePage((uint64_t)addr);
 }

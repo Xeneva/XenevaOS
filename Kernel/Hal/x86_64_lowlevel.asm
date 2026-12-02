@@ -103,6 +103,13 @@ x64_pause:
      pause
 	 ret
 
+global x64_save_and_mask_irqs
+x64_save_and_mask_irqs:
+     pushfq
+	 cli
+	 pop rax
+	 ret
+
 ;---------------------------------------------------------
 ; GS Base and FS Base
 ;---------------------------------------------------------

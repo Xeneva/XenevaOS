@@ -249,6 +249,8 @@ size_t Ext2Read(AuVFSNode* node, AuVFSNode* file, uint64_t* buffer, uint32_t len
 	}
 
 	Ext2Fs* fs = (Ext2Fs*)node->device;
+	if (!AuVDiskCanIO((AuVDisk*)fs->vdisk))
+		return 0;
 	Ext2Inode* inode = (Ext2Inode*)file->private_data;
 
 	uint64_t current_pos = file->pos;
@@ -344,7 +346,9 @@ size_t Ext2Read(AuVFSNode* node, AuVFSNode* file, uint64_t* buffer, uint32_t len
 
 		uint64_t target_lba = physical_block * sector_per_block;
 		memset(bounce_page, 0, 4096);
-		AuVDiskRead((AuVDisk*)fs->vdisk, target_lba, sector_per_block, bounce_page);
+		if (AuVDiskRead((AuVDisk*)fs->vdisk, target_lba, sector_per_block, bounce_page)
+			!= block_size)
+			break;
 
 		uint32_t chunk = block_size - internal_offset;
 		if (chunk > (length - bytes_read))
@@ -488,15 +492,20 @@ AuVFSNode* Ext2Open(AuVFSNode* fsys, char* path) {
 * @param mountname -- mount file system name
 */
 AuVFSNode* Ext2Initialise(AuVDisk* vdisk, char* mountname) {
-	uint64_t* buffer = (uint64_t*)P2V((uint64_t)AuPmmngrAllocPage(AURORA_PAGE_NORMAL));
-	memset(buffer, 0, 4096);
-
-	AuVDiskRead(vdisk, 2, 2, buffer);
+	uint64_t phys = AuPmmngrAllocPage(AURORA_PAGE_NORMAL);
+	if (phys == PMM_INVALID_PHYS)
+		return NULL;
+	uint64_t* buffer = (uint64_t*)P2V(phys);
+	if (AuVDiskRead(vdisk, 2, 2, buffer) != 1024) {
+		UARTDebugOut("[ext2]: incomplete superblock read\r\n");
+		AuPmmngrReleasePage(phys);
+		return NULL;
+	}
 
 	Ext2Fs* fs = (Ext2Fs*)kmalloc(sizeof(Ext2Fs));
 	if (!fs) {
 		AuTextOut("[ext2]: out of memory during file system initialization.\r\n");
-		kfree(fs);
+		AuPmmngrReleasePage(phys);
 		return NULL;
 	}
 	memset(fs, 0, sizeof(Ext2Fs));
@@ -505,18 +514,17 @@ AuVFSNode* Ext2Initialise(AuVDisk* vdisk, char* mountname) {
 	fs->superblock = (Ext2Superblock*)kmalloc(sizeof(Ext2Superblock));
 	if (!fs->superblock) {
 		AuTextOut("[ext2]: out of memory during superblock allocation.\r\n");
-		kfree(fs->superblock);
+		kfree(fs);
+		AuPmmngrReleasePage(phys);
 		return NULL;
 	}
 	memcpy(fs->superblock, buffer, sizeof(Ext2Superblock));
 
 	if (fs->superblock->magic != EXT2_SUPER_BLOCK_MAGIC) {
-		AuPmmngrReleasePage((uint64_t)V2P((uint64_t)buffer));
+		AuPmmngrReleasePage(phys);
 		kfree(fs->superblock);
 		kfree(fs);
 		AuTextOut("[ext2]: EXT2 magic mismatch \n");
-		for (;;)
-			;
 		return NULL;
 	}
 
@@ -544,6 +552,8 @@ AuVFSNode* Ext2Initialise(AuVDisk* vdisk, char* mountname) {
 	}
 
 	fs->block_desc = (Ext2BlockDescriptor*)kmalloc(fs->block_size * fs->bgd_block_span);
+	if (!fs->block_desc)
+		goto fail_superblock;
 	memset(fs->block_desc, 0, fs->block_size * fs->bgd_block_span);
 
 	uint32_t sectors_per_block = fs->block_size / 512;
@@ -551,12 +561,15 @@ AuVFSNode* Ext2Initialise(AuVDisk* vdisk, char* mountname) {
 		memset(buffer, 0, 4096);
 		uint64_t target_lba = (fs->bgd_offset + i) * sectors_per_block;
 
-		AuVDiskRead(vdisk, target_lba, sectors_per_block, buffer);
+		if (AuVDiskRead(vdisk, target_lba, sectors_per_block, buffer) != fs->block_size)
+			goto fail_descriptors;
 
 		memcpy((uint8_t*)fs->block_desc + (i * fs->block_size), buffer, fs->block_size);
 	}
 
 	AuVFSNode* fsys = (AuVFSNode*)kmalloc(sizeof(AuVFSNode));
+	if (!fsys)
+		goto fail_descriptors;
 	memset(fsys, 0, sizeof(AuVFSNode));
 
 	strcpy(fsys->filename, mountname);
@@ -573,13 +586,23 @@ AuVFSNode* Ext2Initialise(AuVDisk* vdisk, char* mountname) {
 	fsys->create_dir = NULL;
 	fsys->create_file = NULL;
 
+	if (AuVFSAddFileSystem(fsys) != 0) {
+		kfree(fsys);
+		goto fail_descriptors;
+	}
 	vdisk->fsys = fsys;
 	fs->root_node = fsys;
-
-	AuVFSAddFileSystem(fsys);
 	AuVFSRegisterRoot(fsys);
 
-	AuPmmngrReleasePage((uint64_t)V2P((uint64_t)buffer));
+	AuPmmngrReleasePage(phys);
 
 	return fsys;
+
+fail_descriptors:
+	kfree(fs->block_desc);
+fail_superblock:
+	kfree(fs->superblock);
+	kfree(fs);
+	AuPmmngrReleasePage(phys);
+	return NULL;
 }

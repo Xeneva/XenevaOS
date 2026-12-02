@@ -196,6 +196,7 @@ typedef uint8_t(*get_endpoint_attrib)(struct _au_usb_dev_* dev, void* ep);
 typedef AuUSBDescriptor* (*get_descriptor_callback)(struct _au_usb_dev_* dev, uint8_t type);
 typedef void (*set_config_val_callback)(struct _au_usb_dev_* dev, uint8_t config_val);
 typedef int (*poll_wait_callback)(struct _au_usb_dev_* dev, int poll_wait);
+typedef void (*quarantine_dma_callback)(struct _au_usb_dev_* dev, uint64_t phys);
 
 #pragma pack(push,1)
 typedef struct _au_usb_dev_ {
@@ -228,6 +229,8 @@ typedef struct _au_usb_dev_ {
 	poll_wait_callback AuUSBWait;
 	au_usb_drv_entry ClassEntry;
 	au_usb_drv_unload ClassUnload;
+	/* Transfers ownership of a page after an unconfirmed transfer. */
+	quarantine_dma_callback AuUSBQuarantineDMA;
 }AuUSBDeviceStruc;
 #pragma pack(pop)
 

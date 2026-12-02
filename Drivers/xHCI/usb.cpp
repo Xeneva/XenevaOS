@@ -33,6 +33,7 @@
 #include <_null.h>
 #include <aucon.h>
 #include <Mm/kmalloc.h>
+#include <Mm/pmmngr.h>
 #include <string.h>
 
 /*
@@ -193,9 +194,12 @@ void* USBGetEndpoint(AuUSBDevice* usbdev, uint8_t ep_type) {
 void* USBGetBulkEndpoint(AuUSBDevice* usbdev, uint8_t dir) {
 	if (!usbdev)
 		return NULL;
+	uint64_t irq = AuAcquireSpinlockIrqSave(&xhciEventLock);
 	XHCISlot* slot = (XHCISlot*)usbdev->data;
-	if (!slot)
+	if (!slot || slot->disconnecting) {
+		AuReleaseSpinlockIrqRestore(&xhciEventLock, irq);
 		return NULL;
+	}
 	XHCIEndpoint* ep_ = NULL;
 	for (int i = 0; i < slot->endpoints->pointer; i++) {
 		XHCIEndpoint* ep = (XHCIEndpoint*)list_get_at(slot->endpoints, i);
@@ -206,6 +210,7 @@ void* USBGetBulkEndpoint(AuUSBDevice* usbdev, uint8_t dir) {
 			}
 		}
 	}
+	AuReleaseSpinlockIrqRestore(&xhciEventLock, irq);
 	return (void*)ep_;
 }
 /*
@@ -248,25 +253,41 @@ void USBControlTransfer(AuUSBDevice* usbdev,const USB_REQUEST_PACKET* request, u
  */
 void USBBulkTransfer(AuUSBDevice* usbdev, uint64_t buffer, uint16_t data_len, void* ep) {
 	XHCIDevice* dev = XHCIGetHost();
-	if (!dev)
+	if (!dev || !usbdev || !ep || !data_len)
 		return;
+	uint64_t irq = AuAcquireSpinlockIrqSave(&xhciEventLock);
 	XHCISlot* slot = (XHCISlot*)usbdev->data;
-	if (!slot)
-		return;
-	XHCIEndpoint* ep_ = (XHCIEndpoint*)ep;
-	if (!ep_)
-		return;
+	if (slot && !slot->disconnecting && !slot->transfer_pending)
+		XHCIBulkTransfer(dev, slot, buffer, data_len, (XHCIEndpoint*)ep);
+	AuReleaseSpinlockIrqRestore(&xhciEventLock, irq);
 
-	XHCIBulkTransfer(dev, slot, buffer, data_len, ep_);
+}
+static void USBQuarantineDMA(AuUSBDevice* usbdev, uint64_t phys) {
+	if (!usbdev || !phys)
+		return;
+	uint64_t irq = AuAcquireSpinlockIrqSave(&xhciEventLock);
+	XHCISlot* slot = (XHCISlot*)usbdev->data;
+	if (slot && slot->quarantine_count < XHCI_QUARANTINE_MAX)
+		slot->quarantine_phys[slot->quarantine_count++] = phys;
+	AuReleaseSpinlockIrqRestore(&xhciEventLock, irq);
+	/* The host clears data only after the Disable Slot completion. */
+	if (!slot)
+		AuPmmngrReleasePage(phys);
 }
 
+void XHCIReleaseQuarantine(XHCISlot* slot) {
+	if (!slot)
+		return;
+	for (uint8_t i = 0; i < slot->quarantine_count; i++)
+		AuPmmngrReleasePage(slot->quarantine_phys[i]);
+	slot->quarantine_count = 0;
+}
 
 int USBPollWait(AuUSBDevice* usb, int poll_type) {
 	XHCIDevice* dev = XHCIGetHost();
-	if (!dev)
+	if (!dev || !usb)
 		return -1;
-	int t_idx = XHCIPollEvent(dev, poll_type);
-	return t_idx;
+	return XHCIPollDeviceEvent(dev, poll_type, &usb->data);
 }
 
 /*
@@ -326,4 +347,5 @@ void USBDeviceSetFunctions(AuUSBDevice* dev) {
 	dev->control_transfer = USBControlTransfer;
 	dev->bulk_transfer = USBBulkTransfer;
 	dev->poll_wait = USBPollWait;
+	dev->quarantine_dma = USBQuarantineDMA;
 }

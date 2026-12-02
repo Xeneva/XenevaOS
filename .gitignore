@@ -110,3 +110,6 @@ Drivers/USB/dwc3/*.lib
 # python caches
 __pycache__/
 *.pyc
+Drivers/virtioblk/virtblk.lib
+Drivers/virtioblk/**/.virtblk-board
+Drivers/virtioblk/**/.virtblk-board.tmp

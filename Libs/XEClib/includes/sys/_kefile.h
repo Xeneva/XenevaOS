@@ -45,6 +45,9 @@ XE_EXTERN {
 #define FILE_OPEN_WRITE		(1 << 2)
 #define FILE_OPEN_CREAT		(1 << 3)
 
+/* Persist completed writes through the backing device; no argument. */
+#define FILE_IOCTL_SYNC		0x5901
+
 #define FILE_DIRECTORY	 (1 << 1)
 #define FILE_GENERAL	 (1 << 2)
 #define FILE_DEVICE		 (1 << 3)

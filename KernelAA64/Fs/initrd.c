@@ -133,7 +133,7 @@ void AuInitrdInitialize(KERNEL_BOOT_INFO* info) {
 		 * are all identity mapped, so everything is all set.
 		 */
 		ramdisk_start = P2V((uint64_t)info->driver_entry1);
-		ramdisk_end = ramdisk_start + (info->hid - 1);
+		ramdisk_end = ramdisk_start + info->hid;
 	}
 
 	if (ramdisk_start == 0) {
@@ -157,6 +157,7 @@ void AuInitrdInitialize(KERNEL_BOOT_INFO* info) {
 	disk->max_blocks = (ramdisk_end - ramdisk_start) / 512;
 	disk->currentLBA = 0;
 	disk->startingLBA = 0;
+	disk->last_lba = disk->max_blocks ? disk->max_blocks - 1ULL : 0;
 	disk->blockSize = RAMDISK_SECTOR_SIZE;
 
 	strcpy(disk->diskPath, diskpath);
@@ -165,7 +166,11 @@ void AuInitrdInitialize(KERNEL_BOOT_INFO* info) {
 	offset = strlen(disk->diskPath);
 	strcpy(disk->diskPath + offset, "ramdisc");
 
-	AuVDiskRegister(disk);
+	if (AuVDiskRegister(disk) != 0) {
+		kfree(disk);
+		kfree(diskpath);
+		return;
+	}
 
 	AuVFSNode* file = (AuVFSNode*)kmalloc(sizeof(AuVFSNode));
 	memset(file, 0, sizeof(AuVFSNode));

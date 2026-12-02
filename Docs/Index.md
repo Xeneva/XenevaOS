@@ -38,9 +38,11 @@ Use the Table of Contents below to navigate through the project's documentation.
 - [**XELoader (Dynamic Linker)**](XELoader.md) — The XenevaOS user-space PE linker and dynamic loading mechanism.
 - [**Application Development**](Development/ApplicationDevelopment.md) — Writing user-space applications (GUI, Terminal) for XenevaOS.
 - [**Driver Development**](Development/DriverDevelopment.md) — Developing dynamic drivers and interacting with kernel APIs.
+- [**XFS v5 Driver**](Development/XFS-ReadOnly.md) — Accepted XFS v5 subset, on-disk checks, VFS mapping, the in-place and one-block allocation milestone, fixtures, and the transaction/log handoff.
 - [**Project Architecture(MSVC)**](Development/ProjectArchitecture(MSVC).md)- Discusses various artifacts and project inter dependencies.
 - [**DeodhaiXR Guide**](Development/DeodhaiXR-Guide.md) — Complete study guide for the DeodhaiXR window compositor and XR shell: surfaces, the shared-memory atomic door, damage algebra, composition passes, the frame loop, and the three present paths.
 - [**Memory System Guide**](Development/MemorySystem-Guide.md) — Complete study guide for the AArch64 memory system: the TLSF kernel heap, its kmalloc wiring layer, the region-aware buddy physical allocator, the verification harness, and the x86 contrast set (bitmap PMM, list heap, `#if 0` buddy draft).
+- [**Filesystem-Free AI Research**](Development/RawNVMe-AI-Research.md) — Raw NVMe and RAM inference architecture for games/XR: quantized model images, DMA safety, residency, streaming, hardware limits, and an evaluation protocol. Research proposal, not an implemented subsystem.
 - [**Live demo**](Development/demo.md) — Boot the real desktop in QEMU with the USB stick, nested hub, and Wacom tablet, plus a recording shot list and the limits of what the demo proves.
 - [**USB POC runbook**](Development/usb-poc.md) — One-command demo and gate checks for the USB mass-storage and HID proof, plus a pull-request summary.
 - [**Maibra (design proposal)**](Development/Maibra.md) — Dragging a live widget, with its code, data and state, from one application into another, locally or over Wi-Fi and Bluetooth: the MaibraCapsule plugin host, element blocks, the `/dev/maibra` broker, and the roadmap.

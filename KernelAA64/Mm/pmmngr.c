@@ -570,6 +570,21 @@ static void boot_self_test(void) {
 	   if (!AuPmmngrReleasePage(singles[i])) 
 	      fatal("self-test free", i, singles[i]);
 
+	if (higher_half) {
+		uint64_t stage = AuPmmngrAllocPages(3, 1, 0, AURORA_PAGE_DMA_STAGE);
+		if (stage == PMM_INVALID_PHYS)
+			fatal("self-test allocate DMA stage", PMM_NO_PAGE, 0);
+		const void* tail = (void*)P2V(stage + PAGE_SIZE);
+		/* The buddy rounded up to four pages; DMA must not use the slack. */
+		if (AuPmmngrPinDmaStage(tail, 3 * PAGE_SIZE) != PMM_INVALID_PHYS ||
+			AuPmmngrPinDmaStage(tail, 2 * PAGE_SIZE) != stage + PAGE_SIZE ||
+			AuPmmngrReleasePages(stage))
+			fatal("self-test DMA stage bounds and pin", stage >> PAGE_SHIFT, 0);
+		AuPmmngrUnpinDmaStage(stage + PAGE_SIZE);
+		if (!AuPmmngrReleasePages(stage))
+			fatal("self-test DMA stage release", stage >> PAGE_SHIFT, 0);
+	}
+
 	AuPmmngrGetStats(&after);
 
 	if (memcmp(&before, &after, sizeof(before)) || !AuPmmngrValidate())
@@ -834,6 +849,48 @@ bool AuPmmngrRetainPage(uint64_t phys) {
 	}
 	unlock(); 
 	return retained;
+}
+
+/* pmm_lock held. Never borrow arbitrary caller or user pages. */
+static PmmPageDesc* dma_stage_head_locked(uint64_t page) {
+	PmmPageDesc* d = &page_desc[page];
+	if ((d->state != PMM_PAGE_ALLOC_HEAD && d->state != PMM_PAGE_ALLOC_TAIL) ||
+		d->page_type != AURORA_PAGE_DMA_STAGE)
+		return NULL;
+	PmmPageDesc* head = &page_desc[d->owner];
+	return head->requested_pages > 1 ? head : NULL;
+}
+
+uint64_t AuPmmngrPinDmaStage(const void* buffer, size_t bytes) {
+	uint64_t va = (uintptr_t)buffer;
+	if (!higher_half || va < direct_map_base || !bytes ||
+		((va | bytes) & (PAGE_SIZE - 1)))
+		return PMM_INVALID_PHYS;
+	uint64_t phys = va - direct_map_base;
+	uint64_t page = phys >> PAGE_SHIFT;
+	if (!valid_page(page) ||
+		(direct_map_size && (phys >= direct_map_size || bytes > direct_map_size - phys)))
+		return PMM_INVALID_PHYS;
+	lock();
+	PmmPageDesc* head = dma_stage_head_locked(page);
+	uint64_t offset = head ? page - head->owner : 0;
+	bool ok = head && head->refcount == 1 && offset < head->requested_pages &&
+		bytes / PAGE_SIZE <= head->requested_pages - offset;
+	if (ok)
+		head->refcount++;
+	unlock();
+	return ok ? phys : PMM_INVALID_PHYS;
+}
+
+void AuPmmngrUnpinDmaStage(uint64_t phys) {
+	uint64_t page = phys >> PAGE_SHIFT;
+	if ((phys & (PAGE_SIZE - 1)) || !valid_page(page))
+		return;
+	lock();
+	PmmPageDesc* head = dma_stage_head_locked(page);
+	if (head && head->refcount == 2)
+		head->refcount--;
+	unlock();
 }
 
 uint16_t AuPmmngrPageRefcount(uint64_t phys) {

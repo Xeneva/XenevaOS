@@ -954,7 +954,7 @@ __attribute__((noinline)) static void tracked_GICRegisterSPIHandler(void* fptr, 
 
 __attribute__((noinline)) static uint64_t tracked_AuPmmngrAllocPage(uint8_t type) {
 	uint64_t p = AuPmmngrAllocPage(type);
-	if (p)
+	if (p && p != PMM_INVALID_PHYS)
 		AuDriverTrack(AU_CALLER_DRIVER(), AU_RES_PHYS_PAGE, p, 0, 0);
 	return p;
 }
@@ -962,7 +962,7 @@ __attribute__((noinline)) static uint64_t tracked_AuPmmngrAllocPage(uint8_t type
 __attribute__((noinline)) static uint64_t tracked_AuPmmngrAllocPages(uint32_t pages,
 	uint32_t alignment, uint64_t ceiling, uint8_t type) {
 	uint64_t p = AuPmmngrAllocPages(pages, alignment, ceiling, type);
-	if (p)
+	if (p && p != PMM_INVALID_PHYS)
 		AuDriverTrack(AU_CALLER_DRIVER(), AU_RES_PHYS_RUN, p, pages, 0);
 	return p;
 }
