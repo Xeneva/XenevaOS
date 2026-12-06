@@ -42,6 +42,10 @@
 #include <Mm/shm.h>
 #include <Hal/sched.h>
 #include <_null.h>
+#ifdef ARCH_ARM64
+#include <Hal/linux_mm.h>
+#include <Hal/linux_signal.h>
+#endif
 
 static void AuCleanThread(AuThread* thr) {
 	/* its stack is freed below */
@@ -115,6 +119,14 @@ void AuProcessClean(AuProcess* parent, AuProcess* killable) {
 	killable->cr3 = NULL;
 	AuCleanList(killable->vmareas);
 	killable->vmareas = NULL;
+#ifdef ARCH_ARM64
+	AuLinuxMmFree(killable);
+	AuLinuxSignalFree(killable);
+	if (killable->linux_exe) {
+		kfree(killable->linux_exe);
+		killable->linux_exe = NULL;
+	}
+#endif
 	AuProcessWakeWaiters(killable);
 
 	/* Keep the process alive until diagnostics have read its PID/name.

@@ -66,4 +66,10 @@ extern VOID XECloseFile(XEFile* file);
  */
 extern bool XEFileExists(EFI_HANDLE ImageHandle, CHAR16* Filename);
 
+/*
+ * XELz4Inflate -- an LZ4 frame file (lz4.cpp) decompressed in its place;
+ * the compressed pages are freed. 0 when it is not a valid frame
+ */
+extern XEFile* XELz4Inflate(XEFile* in);
+
 #endif

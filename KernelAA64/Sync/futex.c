@@ -101,7 +101,7 @@ static void futex_wake_one(AuThread* thr) {
 	 * the futex_active hook in AuScheduleThread. */
 	if (thr->futex_frame_valid && thr->sp) {
 		AuRegisters* frame = (AuRegisters*)thr->sp;
-		AU_REGS_SET_RETURN(frame, 0);
+		AU_REGS_SET_RETURN_ABI(frame, 0, thr->futex_linux);
 		thr->futex_frame_valid = 0;
 	}
 	AuThreadMakeReady(thr);
@@ -144,6 +144,7 @@ int AuFutexWait(AuProcess* proc, AuThread* thr, uint32_t* uaddr,
 	thr->futex_result = timed ? timeout_result : 0;
 	thr->futex_active = 1;
 	thr->futex_frame_valid = 0;
+	thr->futex_linux = (proc->type_flags & PROCESS_TYPE_LINUX) != 0;
 	__atomic_store_n(&thr->futex_waiting, 1, __ATOMIC_RELEASE);
 
 	if (timed)

@@ -117,6 +117,16 @@ typedef struct _win_ {
 	uint32_t* glassTmp;
 	uint32_t* glassBlur;
 	bool glassBlurValid;
+	/* drop shadow (shadow.cpp): its image, and the rectangle it was last
+	 * painted at, so a change repaints the old and new place */
+	uint32_t* dropShadow;
+	int dropShadowImgW;
+	int dropShadowImgH;
+	bool dropShadowOn;
+	int dropShadowX;
+	int dropShadowY;
+	int dropShadowW;
+	int dropShadowH;
 	int glassBlurX;
 	int glassBlurY;
 	int glassBlurW;
@@ -215,4 +225,9 @@ extern void ReleaseWindowEffects(Window* win);
 */
 extern Window*
 CreateWindow(int x, int y, int w, int h, uint16_t flags, uint16_t ownerId, char* title);
+/*
+ * DeodhaiAllocShmKey -- a shared memory key from the compositor's range
+ */
+extern uint16_t DeodhaiAllocShmKey();
+
 #endif

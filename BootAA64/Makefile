@@ -11,6 +11,12 @@ endif
 TOOLCHAIN ?= gcc
 
 BLEED ?= 0
+# EL2_OWN_TABLES=1: leave EL2 with the loader's own EL1 tables already live
+# (always on for BOARD=imx8mp, see paging.h); lets QEMU virt exercise it
+EL2_OWN_TABLES ?= 0
+ifeq ($(EL2_OWN_TABLES),1)
+    BLEED_FLAGS += -D__XENEVA_EL2_OWN_TABLES__
+endif
 ifeq ($(BLEED),1)
     BLEED_FLAGS = -D__XENEVA_BLEED__ -O2
 endif
@@ -21,7 +27,7 @@ llvm:
 	@$(MAKE) TOOLCHAIN=llvm all
 
 # Source files
-CPP_SRCS = clib.cpp devicetree.cpp file.cpp mem.cpp paging.cpp pe.cpp physm.cpp uart0.cpp vector.cpp video.cpp xnldr.cpp xnout.cpp
+CPP_SRCS = clib.cpp devicetree.cpp file.cpp lz4.cpp mem.cpp paging.cpp pe.cpp physm.cpp uart0.cpp vector.cpp video.cpp xnldr.cpp xnout.cpp
 ASM_SRCS = lowlevel.s vectoraa64.s
 
 # Object directory
@@ -37,13 +43,20 @@ INCLUDES = -I../BaseHdr -I../Boot/include -I../Boot/include/AArch64 -I$(GNU_EFI_
 BOARD ?= qemu_virt
 ifeq ($(BOARD), rpi3)
 	BOARD_FLAG = -D__TARGET_BOARD_RPI3__
+else ifeq ($(BOARD), imx8mp)
+	# Toradex Verdin iMX8M Plus, started by U-Boot's bootefi
+	BOARD_FLAG = -D__TARGET_BOARD_IMX8MP_VERDIN_DAHLIA__
+	CPP_SRCS += imx8mp/imx8mp_uartc.cpp
+	OBJDIR = obj-imx8mp
+	BUILD_DIR = Build-imx8mp
 else
 	BOARD_FLAG = -D__TARGET_BOARD_QEMU_VIRT__
 endif
 
 # Output paths
 SO_OUTPUT  = $(TARGET_SO)
-EFI_OUTPUT = Build/EFI/BOOT/$(TARGET_EFI)
+BUILD_DIR ?= Build
+EFI_OUTPUT = $(BUILD_DIR)/EFI/BOOT/$(TARGET_EFI)
 
 # Object files
 CPP_OBJS = $(patsubst %.cpp,$(OBJDIR)/%.o,$(CPP_SRCS))
@@ -125,7 +138,7 @@ endif
 
 # Compile C++ source files
 $(OBJDIR)/%.o: %.cpp
-	@mkdir -p $(OBJDIR)
+	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 # Assemble ASM source files
@@ -134,4 +147,4 @@ $(OBJDIR)/%.o: %.s
 	$(CC) $(CXXFLAGS) -c $< -o $@
 
 clean:
-	rm -rf $(OBJDIR) Build $(TARGET_SO)
+	rm -rf $(OBJDIR) $(BUILD_DIR) $(TARGET_SO)

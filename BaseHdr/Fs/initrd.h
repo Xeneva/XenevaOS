@@ -34,11 +34,22 @@
 
 #include <stdint.h>
 #include <aurora.h>
+#include <Fs/vdisk.h>
 
 /**
  * @brief AuInitrdInitialize -- initialize ramdisk
  * @param info -- Pointer to Kernel Boot information
  */
 extern void AuInitrdInitialize(KERNEL_BOOT_INFO* info);
+
+/*
+ * AuRamdiskSectorPhys -- the physical address of a sector of the ramdisk,
+ * 0 when disk is not the ramdisk. Files on it are in memory already: their
+ * pages can be mapped where they are (Hal/linux_mm.c).
+ */
+extern uint64_t AuRamdiskSectorPhys(AuVDisk* disk, uint64_t lba);
+
+/* AuRamdiskContains -- is phys one of the ramdisk's pages */
+extern bool AuRamdiskContains(uint64_t phys);
 
 #endif

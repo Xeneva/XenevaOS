@@ -44,3 +44,4 @@ Use the Table of Contents below to navigate through the project's documentation.
 - [**Live demo**](Development/demo.md) — Boot the real desktop in QEMU with the USB stick, nested hub, and Wacom tablet, plus a recording shot list and the limits of what the demo proves.
 - [**USB POC runbook**](Development/usb-poc.md) — One-command demo and gate checks for the USB mass-storage and HID proof, plus a pull-request summary.
 - [**Maibra (design proposal)**](Development/Maibra.md) — Dragging a live widget, with its code, data and state, from one application into another, locally or over Wi-Fi and Bluetooth: the MaibraCapsule plugin host, element blocks, the `/dev/maibra` broker, and the roadmap.
+- [**Android AOSP Apps**](../Android/README.md)-- XenevaOS runs unmodified Android AOSP applications as normal XenevaOS windows. Please check the document for more information.

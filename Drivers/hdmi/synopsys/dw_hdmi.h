@@ -84,6 +84,7 @@
 #define HDMI_VP_STATUS  0x0800
 #define DW_HDMI_VP_PR_CD   0x0801
 #define DW_HDMI_VP_STUFF   0x0802
+#define DW_HDMI_VP_REMAP   0x0803
 #define DW_HDMI_VP_CONF    0x0804
 #define DW_HDMI_VP_STAT    0x0805
 #define DW_HDMI_VP_INT     0x0806

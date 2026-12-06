@@ -189,6 +189,10 @@ void AuVmmAsidInitialize(void) {
 	bool asid16 = ((mmfr0 >> 4) & 0xF) == 2;
 	uint64_t tcr = read_tcr_el1();
 	tcr &= ~(1ULL << 22); /* A1 = 0: the ASID comes from TTBR0 */
+	/* TBI0: the top byte of user (TTBR0) addresses is ignored, as Linux
+	 * does on arm64. Android's allocator (Scudo) tags its chunk header
+	 * pointers there and relies on it. */
+	tcr |= (1ULL << 37);
 	if (asid16)
 		tcr |= (1ULL << 36); /* AS = 1: 16 bit ASIDs */
 	else
@@ -534,13 +538,21 @@ AuVPage* AuVmmngrGetPage(uint64_t virt_addr, uint8_t _flags, uint8_t mode) {
  * @param page_count -- number of pages
  * @return Pointer to newly mapped virtual mmio address
  */
+/* drivers map from several cores at once (a driver's AuDriverMain on the
+ * boot core while the USB poll thread maps xHCI rings on another). Unlocked,
+ * two callers read the same _MMIOBase and get the same virtual pages: the
+ * later PTE write wins and one driver's stores land in the other's memory
+ * (seen as an audio ring aliasing xHCI ring pages); two callers creating the
+ * same missing page table lose one of the tables' entries the same way */
+static Spinlock s_mmio_lock __attribute__((aligned(8)));
+
 void* AuMapMMIO(uint64_t phys_addr, size_t page_count) {
+	uint64_t d = AuAcquireSpinlockIrqSave(&s_mmio_lock);
 	uint64_t out = (uint64_t)_MMIOBase;
+	_MMIOBase = (uint64_t*)(out + (page_count * 4096));
 	for (size_t i = 0; i < page_count; i++)
 		AuMapPage(phys_addr + i * 4096, out + i * 4096, PTE_DEVICE_MEM);
-
-	uint64_t address = out;
-	_MMIOBase = (uint64_t*)(address + (page_count * 4096));
+	AuReleaseSpinlockIrqRestore(&s_mmio_lock, d);
 	return (void*)out;
 }
 

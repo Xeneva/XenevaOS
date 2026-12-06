@@ -30,7 +30,7 @@
 **/
 
 #ifndef __IMX8MP_GPC_H__
-#define __IMX8MP_GPC_G__
+#define __IMX8MP_GPC_H__
 
 enum _power_domain_id_ {
 	IMX8MP_POWER_DOMAIN_MIPI_PHY1,
@@ -60,4 +60,5 @@ enum _power_domain_id_ {
  */
 extern void imx8mp_gpc_init();
 extern int imx8mp_gpc_powerup(uint8_t id);
+extern int imx8mp_gpc_check_hsk(uint8_t id);
 #endif

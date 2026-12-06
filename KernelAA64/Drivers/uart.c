@@ -132,6 +132,33 @@ void uartPutc(char c) {
 }
 
 /**
+ * @brief uartGetcNonBlocking -- read one received character from the
+ * console UART if one is waiting
+ * @return the character, -1 when nothing arrived
+ */
+int uartGetcNonBlocking(void) {
+#if defined(__TARGET_BOARD_IMX8MP_VERDIN_DAHLIA__) || defined(__TARGET_BOARD_IMX8MP_SOC__)
+	return au_imx8mp_uart_getc_nb();
+#elif defined(__TARGET_BOARD_RPI3__)
+	volatile uint32_t* aux =
+		(volatile uint32_t*)(_uart_mapped ? (uint64_t)uartMMIO : (uint64_t)RPI_CONSOLE_UART);
+	if (!(aux[RPI_AUX_MU_LSR / 4] & 1u)) /* data ready */
+		return -1;
+	return (int)(aux[RPI_AUX_MU_IO / 4] & 0xFF);
+#else
+	/* PL011: FR.RXFE (bit 4) set while the receive FIFO is empty */
+	volatile uint32_t* uart0 =
+		(volatile uint32_t*)(_uart_mapped ? (uint64_t)uartMMIO : (uint64_t)UART0_BASE);
+	if (uart0[0x18 / 4] & (1u << 4))
+		return -1;
+	uint32_t dr = uart0[0];
+	if (dr & 0xF00) /* framing, parity, break, overrun */
+		return -1;
+	return (int)(dr & 0xFF);
+#endif
+}
+
+/**
  * @brief uartPuts --serial output interface
  * @param s -- String
  */
@@ -147,17 +174,15 @@ extern void AuUartPutString(const char* s);
  * @param text -- text to output
  */
 static void UARTDebugOut_CallUnlocked(const char* format, void* reg_save_area, void* entry_sp) {
-#ifdef __GNUC__
-	/* x1..x7 sit in the save area; from the 8th argument on, AAPCS64 (and
-	 * Windows ARM64 variadics) pass them on the caller's stack at entry_sp */
+	/* x1..x7 sit in the save area; from the 8th argument on, AAPCS64 and
+	 * Windows ARM64 variadics both pass them on the caller's stack at
+	 * entry_sp. The save area is the stub's own frame, not contiguous with
+	 * that stack, so a va_list over it read garbage from the 9th value of
+	 * a call on (the MSVC-ABI build, which has no __GNUC__, used one). */
 	uint64_t* arg_ptr = (uint64_t*)((uint8_t*)reg_save_area + 8);
 	uint64_t* arg_reg_end = (uint64_t*)((uint8_t*)reg_save_area + 64);
-#define AU_VA_ARG(type)                                                                            \
-	((arg_ptr == arg_reg_end ? (arg_ptr = (uint64_t*)entry_sp) : 0), (type)(*arg_ptr++))
-#else
-	va_list args = ((va_list)reg_save_area + 8);
-#define AU_VA_ARG(type) va_arg(args, type)
-#endif
+#define AU_VA_SLOT() ((arg_ptr == arg_reg_end ? (arg_ptr = (uint64_t*)entry_sp) : 0), *arg_ptr++)
+#define AU_VA_ARG(type) ((type)AU_VA_SLOT())
 	while (*format) {
 		if (*format == '%') {
 			++format;
@@ -202,7 +227,15 @@ static void UARTDebugOut_CallUnlocked(const char* format, void* reg_save_area, v
 					return;
 				uartPuts(x);
 			} else if (*format == 'f') {
+#ifdef __GNUC__
 				double x = AU_VA_ARG(double);
+#else
+				/* Windows ARM64 passes variadic doubles in the integer
+				 * registers / stack slots: same bits, reinterpret them */
+				uint64_t bits = AU_VA_SLOT();
+				double x;
+				memcpy(&x, &bits, sizeof(x));
+#endif
 				uartPuts(ftoa(x, 2));
 			} else if (*format == '%') {
 				uartPuts("%");
@@ -221,9 +254,8 @@ static void UARTDebugOut_CallUnlocked(const char* format, void* reg_save_area, v
 		}
 		++format;
 	}
-#ifndef __GNUC__
-	va_end(args);
-#endif
+#undef AU_VA_ARG
+#undef AU_VA_SLOT
 }
 
 /* UART print lock: one message at a time across cores. Recursive on the

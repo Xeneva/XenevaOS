@@ -117,6 +117,8 @@ typedef uint32_t CapRights;
 #define XENEVA_KERNEL_MACHINE "aarch64_rpi3"
 #elif __TARGET_BUILD_RPI5__
 #define XENEVA_KERNEL_MACHINE "aarch64_rpi5"
+#elif defined(__TARGET_BOARD_IMX8MP_VERDIN_DAHLIA__) || defined(__TARGET_BOARD_IMX8MP_SOC__)
+#define XENEVA_KERNEL_MACHINE "aarch64_imx8mp"
 #endif
 
 #elif ARCH_RISCV64

@@ -29,6 +29,8 @@
 *
 **/
 
+#include <Hal/linux_mm.h>
+#include <Hal/linux_signal.h>
 #include <stdint.h>
 #include <Hal/AA64/aa64lowlevel.h>
 #include <Hal/AA64/aa64cpu.h>
@@ -52,6 +54,9 @@ extern void AuSyscallHandler(AuRegisters* regs);
 #include <audrv.h>
 #include <timer.h>
 #include <fixup.h>
+#if defined(__TARGET_BOARD_IMX8MP_VERDIN_DAHLIA__) || defined(__TARGET_BOARD_IMX8MP_SOC__)
+#include <Board/imx8mp/imx8mp_wdog.h>
+#endif
 
 extern uint64_t read_sp();
 extern uint64_t read_sp_el1();
@@ -118,6 +123,66 @@ void sync_el1_handler(AA64Registers* regs) {
 			__asm__ volatile("msr spsr_el1, %0" ::"r"(spsr));
 			/* keep the BKL: kernel code continues at EL1 and drops it
 			 * in AuProcessEntSubThread before aa64_enter_user */
+			return;
+		}
+	}
+
+	/* Linux guests' memory comes on first touch (Hal/linux_mm.c): a
+	 * translation fault inside one of their areas -- from the guest, or
+	 * from the kernel copying into it during a syscall -- gets its page
+	 * and the instruction runs again */
+	if (ec == 0x20 || ec == 0x24 || ec == 0x25) {
+		uint32_t fsc = esr & 0x3F;
+		bool wnr = ec != 0x20 && (esr & (1u << 6)) && !(esr & (1u << 8));
+		/* translation faults: demand paging; permission faults on a write:
+		 * copy on write of a shared file page (the guest's write, or the
+		 * kernel's into its memory during a syscall) */
+		if ((fsc & 0x3C) == 0x04 || ((fsc & 0x3C) == 0x0C && wnr)) {
+			bool exec = ec == 0x20;
+			bool write = wnr;
+			uint64_t far = read_far_el1();
+			/* TBI0: a user address may carry a tag in its top byte */
+			if (!(far & (1ULL << 55)))
+				far &= 0x00FFFFFFFFFFFFFFULL;
+			if (AuLinuxMmFault(far, write, exec)) {
+				if (from_el0)
+					AuBKLUnlock();
+				return;
+			}
+		}
+	}
+
+	/* a Linux guest's own fault is a signal for the thread: its handler
+	 * runs (ART's null checks, stack overflow checks), or the default
+	 * action ends the process with the signal as its status */
+	if (from_el0) {
+		int lsig = 0, lcode = 1;
+		uint64_t laddr = (uint64_t)regs->elr;
+		uint32_t lfsc = esr & 0x3F;
+		if (ec == 0x20 || ec == 0x24) {
+			laddr = read_far_el1();
+			if (!(laddr & (1ULL << 55)))
+				laddr &= 0x00FFFFFFFFFFFFFFULL;
+			if (lfsc == 0x21) {
+				lsig = 7; /* SIGBUS, BUS_ADRALN */
+			} else {
+				lsig = 11; /* SIGSEGV: SEGV_ACCERR for permission, else SEGV_MAPERR */
+				lcode = ((lfsc & 0x3C) == 0x0C) ? 2 : 1;
+			}
+		} else if (ec == 0x22) {
+			lsig = 7; /* PC alignment */
+		} else if (ec == 0x26) {
+			lsig = 7; /* SP alignment */
+			laddr = (uint64_t)regs->EL0SP;
+		} else if (ec == 0x00 || ec == 0x0E) {
+			lsig = 4; /* SIGILL, ILL_ILLOPC */
+		} else if (ec == 0x3C) {
+			lsig = 5; /* SIGTRAP, TRAP_BRKPT */
+		} else if (ec == 0x2C) {
+			lsig = 8; /* SIGFPE */
+		}
+		if (lsig && AuLinuxSignalFault(regs, lsig, lcode, laddr)) {
+			AuBKLUnlock();
 			return;
 		}
 	}
@@ -471,6 +536,11 @@ void irq_el1_handler(AA64Registers* regs) {
 			return;
 		}
 
+#if defined(__TARGET_BOARD_IMX8MP_VERDIN_DAHLIA__) || defined(__TARGET_BOARD_IMX8MP_SOC__)
+		/* WDOG1 (started by U-Boot, cannot be stopped) */
+		if (!cpu || (cpu->tick_count & 31) == 0)
+			imx8mp_wdog_ping();
+#endif
 		/* timekeeping has its own lock and runs every tick */
 		AuroraTimerUpdateClock();
 		/* timer callbacks and polling are kernel code: BKL, or deferred

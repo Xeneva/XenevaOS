@@ -109,6 +109,11 @@ void AuUartPutc(char c) {
 	aux[RPI_AUX_MU_IO / 4] = (uint32_t)(uint8_t)c;
 	return;
 #endif
+#if defined(__TARGET_BOARD_IMX8MP_VERDIN_DAHLIA__) || defined(__TARGET_BOARD_IMX8MP_SOC__)
+	/* i.MX UART, not a PL011: +0x18 is inside the RX FIFO mirror */
+	au_imx8mp_uart_putc(c);
+	return;
+#endif
 	/* volatile 32-bit accesses: the BCM2837 peripheral bus does not do
 	 * byte reads of FR / byte writes of DR (QEMU tolerates them) */
 	volatile uint32_t* uart0 = (volatile uint32_t*)UART0;

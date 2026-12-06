@@ -130,6 +130,7 @@ typedef struct _aa64_task_ {
 	int futex_result;
 	uint8_t futex_active;
 	uint8_t futex_frame_valid;
+	uint8_t futex_linux; /* a Linux guest: the result goes to x0 only */
 	/** absolute wake-up time (system us) of a sleeping thread; see AuSleepThread */
 	uint64_t sleep_until_us;
 	uint8_t blocked_on_poll;

@@ -1,0 +1,36 @@
+####################################
+# from generate-common-build-props
+# These properties identify this partition image.
+####################################
+ro.product.system_ext.brand=Android
+ro.product.system_ext.device=emu64a
+ro.product.system_ext.manufacturer=unknown
+ro.product.system_ext.model=Android SDK built for arm64
+ro.product.system_ext.name=sdk_phone64_arm64
+ro.system_ext.build.date=Fri Sep 13 21:23:02 UTC 2024
+ro.system_ext.build.date.utc=1726262582
+ro.system_ext.build.fingerprint=Android/sdk_phone64_arm64/emu64a:15/AE3A.240806.019/12368160:userdebug/test-keys
+ro.system_ext.build.id=AE3A.240806.019
+ro.system_ext.build.tags=test-keys
+ro.system_ext.build.type=userdebug
+ro.system_ext.build.version.incremental=12368160
+ro.system_ext.build.version.release=15
+ro.system_ext.build.version.release_or_codename=15
+ro.system_ext.build.version.sdk=35
+####################################
+# from build/make/target/board/gsi_system_ext.prop
+####################################
+# GSI always generate dex pre-opt in system image
+ro.cp_system_other_odex=0
+# GSI always disables adb authentication
+ro.adb.secure=0
+# GSI disables non-AOSP nnapi extensions on product partition
+ro.nnapi.extensions.deny_on_product=true
+# TODO(b/120679683): disable RescueParty before all problem apps solved
+persist.sys.disable_rescue=true
+# TODO(b/78105955): disable privapp_permissions checking before the bug solved
+ro.control_privapp_permissions=disable
+####################################
+# from variable PRODUCT_SYSTEM_EXT_PROPERTIES
+####################################
+# end of file

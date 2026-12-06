@@ -1,0 +1,42 @@
+# Android's boot class path on XenevaOS (Android derives it at boot from the
+# APEXes): read by Android/java/build.sh (apprun's BOOTCLASSPATH) and
+# Android/tools/bootimage.sh. The first six are the core libraries the
+# primary boot image holds; the rest make its framework extension.
+/apex/com.android.art/javalib/core-oj.jar
+/apex/com.android.art/javalib/core-libart.jar
+/apex/com.android.art/javalib/okhttp.jar
+/apex/com.android.art/javalib/bouncycastle.jar
+/apex/com.android.art/javalib/apache-xml.jar
+/apex/com.android.i18n/javalib/core-icu4j.jar
+/system/framework/framework.jar
+/system/framework/framework-graphics.jar
+/system/framework/framework-location.jar
+/system/framework/ext.jar
+/system/framework/telephony-common.jar
+/system/framework/voip-common.jar
+/system/framework/ims-common.jar
+/apex/com.android.adservices/javalib/framework-adservices.jar
+/apex/com.android.adservices/javalib/framework-sdksandbox.jar
+/apex/com.android.appsearch/javalib/framework-appsearch.jar
+/apex/com.android.btservices/javalib/framework-bluetooth.jar
+/apex/com.android.configinfrastructure/javalib/framework-configinfrastructure.jar
+/apex/com.android.conscrypt/javalib/conscrypt.jar
+/apex/com.android.devicelock/javalib/framework-devicelock.jar
+/apex/com.android.healthfitness/javalib/framework-healthfitness.jar
+/apex/com.android.ipsec/javalib/android.net.ipsec.ike.jar
+/apex/com.android.media/javalib/updatable-media.jar
+/apex/com.android.mediaprovider/javalib/framework-mediaprovider.jar
+/apex/com.android.nfcservices/javalib/framework-nfc.jar
+/apex/com.android.ondevicepersonalization/javalib/framework-ondevicepersonalization.jar
+/apex/com.android.os.statsd/javalib/framework-statsd.jar
+/apex/com.android.permission/javalib/framework-permission.jar
+/apex/com.android.permission/javalib/framework-permission-s.jar
+/apex/com.android.profiling/javalib/framework-profiling.jar
+/apex/com.android.scheduling/javalib/framework-scheduling.jar
+/apex/com.android.sdkext/javalib/framework-sdkextensions.jar
+/apex/com.android.tethering/javalib/framework-connectivity.jar
+/apex/com.android.tethering/javalib/framework-connectivity-t.jar
+/apex/com.android.tethering/javalib/framework-tethering.jar
+/apex/com.android.uwb/javalib/framework-uwb.jar
+/apex/com.android.virt/javalib/framework-virtualization.jar
+/apex/com.android.wifi/javalib/framework-wifi.jar

@@ -53,6 +53,34 @@ typedef struct _elf64_phdr_ {
 	uint64_t p_align;
 } Elf64_Phdr;
 
+extern int hwrng_read_bytes(void* buf, unsigned int max);
+
+/* Linux HWCAP bits for what this CPU has: FP, ASIMD, AES, PMULL, SHA1,
+ * SHA2, CRC32, ATOMICS (ID_AA64PFR0_EL1, ID_AA64ISAR0_EL1) */
+static uint64_t elf_hwcap(void) {
+	uint64_t pfr0, isar0, cap = 0;
+	__asm__ volatile("mrs %0, id_aa64pfr0_el1" : "=r"(pfr0));
+	__asm__ volatile("mrs %0, id_aa64isar0_el1" : "=r"(isar0));
+	if (((pfr0 >> 16) & 0xF) != 0xF)
+		cap |= 1ULL << 0; /* FP */
+	if (((pfr0 >> 20) & 0xF) != 0xF)
+		cap |= 1ULL << 1; /* ASIMD */
+	uint64_t aes = (isar0 >> 4) & 0xF;
+	if (aes >= 1)
+		cap |= 1ULL << 3; /* AES */
+	if (aes >= 2)
+		cap |= 1ULL << 4; /* PMULL */
+	if ((isar0 >> 8) & 0xF)
+		cap |= 1ULL << 5; /* SHA1 */
+	if ((isar0 >> 12) & 0xF)
+		cap |= 1ULL << 6; /* SHA2 */
+	if ((isar0 >> 16) & 0xF)
+		cap |= 1ULL << 7; /* CRC32 */
+	if (((isar0 >> 20) & 0xF) >= 2)
+		cap |= 1ULL << 8; /* ATOMICS (LSE) */
+	return cap;
+}
+
 /* Page list is appended in pageIndex order. hint walks forward with the file. */
 static AuMMPageCache* elf_find_page(AuMMFileBack* fb, AuMMPageCache** hint, size_t page_index) {
 	AuMMPageCache* cache = (hint && *hint) ? *hint : fb->pageCache;
@@ -197,6 +225,19 @@ uint64_t AuLinuxBuildUserStack(AuUserEntry* uentry) {
 
 	uint64_t argv_user[32];
 	memset(argv_user, 0, sizeof(argv_user));
+	int envc = uentry->linux_envc;
+	if (envc < 0 || !uentry->linux_envp)
+		envc = 0;
+	if (envc > 48)
+		envc = 48;
+	uint64_t envp_user[48];
+	for (int i = envc - 1; i >= 0; i--) {
+		const char* e = uentry->linux_envp[i] ? uentry->linux_envp[i] : "";
+		size_t len = strlen(e) + 1;
+		sp -= len;
+		memcpy((void*)sp, e, len);
+		envp_user[i] = sp;
+	}
 	for (int i = argc - 1; i >= 0; i--) {
 		char* str = uentry->argvs ? uentry->argvs[i] : "";
 		if (!str)
@@ -207,26 +248,52 @@ uint64_t AuLinuxBuildUserStack(AuUserEntry* uentry) {
 		argv_user[i] = sp;
 	}
 
-	static const char execfn[] = "/guest.elf";
-	sp -= sizeof(execfn);
-	memcpy((void*)sp, execfn, sizeof(execfn));
+	/* argv's strings, argv[0] lowest: /proc/<pid>/cmdline reads them */
+	{
+		AuThread* self = AuGetCurrentThread();
+		AuProcess* lp = self ? (AuProcess*)self->procSlot : NULL;
+		if (lp && argc > 0) {
+			lp->linux_arg_start = (uint64_t)argv_user[0];
+			lp->linux_arg_end = (uint64_t)argv_user[argc - 1] + strlen((char*)argv_user[argc - 1]) + 1;
+		}
+	}
+
+	const char* execfn = uentry->linux_execfn ? uentry->linux_execfn : "/guest.elf";
+	size_t execfn_len = strlen(execfn) + 1;
+	sp -= execfn_len;
+	memcpy((void*)sp, execfn, execfn_len);
 	uint64_t execfn_user = sp;
 
+	static const char platform[] = "aarch64";
+	sp -= sizeof(platform);
+	memcpy((void*)sp, platform, sizeof(platform));
+	uint64_t platform_user = sp;
+
+	/* AT_RANDOM: bionic seeds its stack protector and pointer guard from
+	 * these 16 bytes, so they come from the hardware generator when there
+	 * is one (mixed with the counter otherwise) */
 	sp -= 16;
 	uint64_t random_user = sp;
 	uint64_t* rnd = (uint64_t*)sp;
-	rnd[0] = 0xA5A5A5A5A5A5A5A5ULL ^ uentry->entrypoint;
-	rnd[1] = 0x1234567890ABCDEFULL ^ (uint64_t)argc;
+	uint64_t cnt;
+	__asm__ volatile("mrs %0, cntvct_el0" : "=r"(cnt));
+	rnd[0] = 0xA5A5A5A5A5A5A5A5ULL ^ uentry->entrypoint ^ (cnt * 0x9E3779B97F4A7C15ULL);
+	rnd[1] = 0x1234567890ABCDEFULL ^ (uint64_t)argc ^ (cnt << 17);
+	hwrng_read_bytes(rnd, 16);
 
 	sp &= ~(uint64_t)15;
 
-	/* argc, argv, empty envp, auxv. AT_HWCAP advertises FP and ASIMD only. */
-	uint64_t words[48];
+	/* argc, argv, envp, auxv. AT_HWCAP from the CPU's ID registers
+	 * (bionic picks its string and memory routines by it); AT_SECURE 0
+	 * (bionic aborts when the kernel gives none) */
+	uint64_t words[160];
 	int n = 0;
 	words[n++] = (uint64_t)argc;
 	for (int i = 0; i < argc; i++)
 		words[n++] = argv_user[i];
 	words[n++] = 0;
+	for (int i = 0; i < envc; i++)
+		words[n++] = envp_user[i];
 	words[n++] = 0;
 	words[n++] = 3;
 	words[n++] = uentry->linux_phdr;
@@ -236,8 +303,10 @@ uint64_t AuLinuxBuildUserStack(AuUserEntry* uentry) {
 	words[n++] = uentry->linux_phnum;
 	words[n++] = 6;
 	words[n++] = PAGE_SIZE;
-	words[n++] = 9;
-	words[n++] = uentry->entrypoint;
+	words[n++] = 7; /* AT_BASE: the interpreter, 0 without one */
+	words[n++] = uentry->linux_base;
+	words[n++] = 9; /* AT_ENTRY: the program's own entry */
+	words[n++] = uentry->linux_entry ? uentry->linux_entry : uentry->entrypoint;
 	words[n++] = 11;
 	words[n++] = 0;
 	words[n++] = 12;
@@ -247,7 +316,13 @@ uint64_t AuLinuxBuildUserStack(AuUserEntry* uentry) {
 	words[n++] = 14;
 	words[n++] = 0;
 	words[n++] = 16;
-	words[n++] = 3;
+	words[n++] = elf_hwcap();
+	words[n++] = 15;
+	words[n++] = platform_user;
+	words[n++] = 23;
+	words[n++] = 0;
+	words[n++] = 26;
+	words[n++] = 0;
 	words[n++] = 17;
 	words[n++] = 100;
 	words[n++] = 25;
@@ -264,38 +339,193 @@ uint64_t AuLinuxBuildUserStack(AuUserEntry* uentry) {
 	return sp;
 }
 
+/* where a program's interpreter (the dynamic linker) is placed: above the
+ * mmap window of Hal/linux_mm.c, below the sigreturn page */
+#define ELF_INTERP_BASE 0x00007F7000000000ULL
+
+/* a whole file in the page cache (as the loader keeps programs), for the
+ * interpreter */
+static int elf_cache_file(const char* path, AuMMFileBack** out, size_t* len) {
+	AuMMFileBack* fb = AuMmngrFileCacheLookup(path);
+	if (fb && fb->readComplete && fb->file) {
+		*out = fb;
+		*len = fb->file->size;
+		return 0;
+	}
+	AuVFSNode* fsys = AuVFSFind((char*)path);
+	AuVFSNode* file = AuVFSOpen((char*)path);
+	if (!fsys || !file || (file->flags & FS_FLAG_DIRECTORY))
+		return -1;
+	if (!fb) {
+		fb = (AuMMFileBack*)kmalloc(sizeof(AuMMFileBack));
+		if (!fb)
+			return -1;
+		memset(fb, 0, sizeof(AuMMFileBack));
+		file->flags |= FS_FLAG_CACHED;
+		fb->file = file;
+		AuMmngrAddFileBack(fb);
+	}
+	/* one block at a time through a 64 KiB bounce (blocks are clusters) */
+	uint64_t bounce = AuPmmngrAllocPages(16, 1, 0, AURORA_PAGE_NORMAL);
+	if (!bounce || bounce == PMM_INVALID_PHYS)
+		return -1;
+	uint8_t* buf = (uint8_t*)P2V(bounce);
+	size_t file_offset = 0;
+	while (file->eof != 1) {
+		size_t got = AuVFSNodeReadBlock(fsys, file, (uint64_t*)buf);
+		if (!got)
+			break;
+		size_t copied = 0;
+		while (copied < got) {
+			size_t index = (file_offset + copied) / PAGE_SIZE;
+			size_t page_off = (file_offset + copied) % PAGE_SIZE;
+			size_t chunk = PAGE_SIZE - page_off;
+			if (chunk > got - copied)
+				chunk = got - copied;
+			AuMMPageCache* cache = NULL;
+			if (fb->pageCacheLast && fb->pageCacheLast->pageIndex == index)
+				cache = fb->pageCacheLast;
+			if (!cache) {
+				uint64_t phys = (uint64_t)AuPmmngrAllocPage(AURORA_PAGE_NORMAL);
+				memset((void*)P2V(phys), 0, PAGE_SIZE);
+				cache = AuMmngrPageCacheCreate();
+				cache->physicalPage = phys;
+				cache->diskBlock = 0;
+				cache->pageIndex = index;
+				AuMmngrFileBackAddPageCache(fb, cache);
+			}
+			memcpy((uint8_t*)P2V(cache->physicalPage) + page_off, buf + copied, chunk);
+			copied += chunk;
+		}
+		file_offset += got;
+	}
+	AuPmmngrReleasePages(bounce);
+	fb->readComplete = true;
+	*out = fb;
+	*len = file->size ? file->size : file_offset;
+	return 0;
+}
+
+/* the interpreter's PT_LOAD segments at ELF_INTERP_BASE; its entry */
+static int elf_load_interp(AuProcess* proc, const char* path, uint64_t* entry) {
+	AuMMFileBack* fb = NULL;
+	size_t len = 0;
+	AuMMPageCache* hint = NULL;
+	if (elf_cache_file(path, &fb, &len) != 0) {
+		UARTDebugOut("[elf]: interpreter %s not found\r\n", path);
+		return -1;
+	}
+	Elf64_Ehdr eh;
+	if (len < sizeof(eh) || elf_cache_copy(fb, len, &hint, 0, &eh, sizeof(eh)) != 0)
+		return -1;
+	if (eh.e_ident[0] != ELF_MAG0 || eh.e_ident[1] != 'E' || eh.e_machine != EM_AARCH64 ||
+		eh.e_type != ET_DYN || eh.e_phentsize != sizeof(Elf64_Phdr) || !eh.e_phnum)
+		return -1;
+	size_t ph_bytes = (size_t)eh.e_phnum * sizeof(Elf64_Phdr);
+	Elf64_Phdr* ph = (Elf64_Phdr*)kmalloc(ph_bytes);
+	if (!ph || elf_cache_copy(fb, len, &hint, eh.e_phoff, ph, ph_bytes) != 0) {
+		if (ph)
+			kfree(ph);
+		return -1;
+	}
+	for (uint16_t i = 0; i < eh.e_phnum; i++) {
+		if (ph[i].p_type != PT_LOAD)
+			continue;
+		if (elf_map_segment(proc, fb, len, &hint, &ph[i], ELF_INTERP_BASE) != 0) {
+			kfree(ph);
+			return -1;
+		}
+	}
+	kfree(ph);
+	*entry = ELF_INTERP_BASE + eh.e_entry;
+	UARTDebugOut("[elf]: interpreter %s at %x, entry %x\r\n", path, ELF_INTERP_BASE, *entry);
+	return 0;
+}
+
+static int elf_load(AuProcess* proc, AuMMFileBack* fb, size_t image_len, int argc, char** argv,
+					const char* path, int envc, char** envp);
+
 int AuLoadElfImage(AuProcess* proc, AuMMFileBack* fb, size_t image_len, int argc, char** argv) {
+	return elf_load(proc, fb, image_len, argc, argv, argc > 0 && argv ? argv[0] : NULL, 0, NULL);
+}
+
+/* execve: the program at path into proc (its address space already the
+ * new, empty one), argv / envp kernel copies (argv array freed here) */
+int AuLinuxLoadProgram(AuProcess* proc, const char* path, int argc, char** argv, int envc,
+					   char** envp) {
+	AuMMFileBack* fb = NULL;
+	size_t len = 0;
+	if (elf_cache_file(path, &fb, &len) != 0)
+		return -1;
+	return elf_load(proc, fb, len, argc, argv, path, envc, envp);
+}
+
+uint64_t AuLinuxHwcap(void) {
+	return elf_hwcap();
+}
+
+int AuLinuxCheckProgram(const char* path) {
+	AuMMFileBack* fb = NULL;
+	AuMMPageCache* hint = NULL;
+	size_t len = 0;
+	Elf64_Ehdr eh;
+	if (!path || elf_cache_file(path, &fb, &len) != 0)
+		return -1;
+	if (len < sizeof(eh) || elf_cache_copy(fb, len, &hint, 0, &eh, sizeof(eh)) != 0)
+		return -2;
+	if (eh.e_ident[0] != ELF_MAG0 || eh.e_ident[1] != 'E' || eh.e_ident[2] != 'L' ||
+		eh.e_ident[3] != 'F' || eh.e_ident[4] != ELFCLASS64 || eh.e_machine != EM_AARCH64 ||
+		(eh.e_type != ET_EXEC && eh.e_type != ET_DYN))
+		return -2;
+	return 0;
+}
+
+/* a program that cannot load says where (the step number) */
+#define ELF_FAIL(step)                                                              \
+	do {                                                                            \
+		UARTDebugOut("[elf]: %s: cannot load (step %d) \r\n", path ? path : "?", step); \
+		return -1;                                                                  \
+	} while (0)
+
+static int elf_load(AuProcess* proc, AuMMFileBack* fb, size_t image_len, int argc, char** argv,
+					const char* path, int envc, char** envp) {
 	AuMMPageCache* hint = NULL;
 	Elf64_Ehdr eh;
 	if (!proc || !fb || image_len < sizeof(Elf64_Ehdr))
-		return -1;
+		ELF_FAIL(1);
 	if (elf_cache_copy(fb, image_len, &hint, 0, &eh, sizeof(eh)) != 0)
-		return -1;
+		ELF_FAIL(2);
 
 	if (eh.e_ident[0] != ELF_MAG0 || eh.e_ident[1] != 'E' || eh.e_ident[2] != 'L' ||
 		eh.e_ident[3] != 'F' || eh.e_ident[4] != ELFCLASS64 || eh.e_ident[5] != ELFDATA2LSB)
-		return -1;
+		ELF_FAIL(3);
 	if (eh.e_machine != EM_AARCH64 || (eh.e_type != ET_EXEC && eh.e_type != ET_DYN))
-		return -1;
+		ELF_FAIL(4);
 	if (eh.e_phentsize != sizeof(Elf64_Phdr) || eh.e_phnum == 0)
-		return -1;
+		ELF_FAIL(5);
 	if (eh.e_phoff > image_len || (size_t)eh.e_phnum * sizeof(Elf64_Phdr) > image_len - eh.e_phoff)
-		return -1;
+		ELF_FAIL(6);
 
 	size_t ph_bytes = (size_t)eh.e_phnum * sizeof(Elf64_Phdr);
 	Elf64_Phdr* ph = (Elf64_Phdr*)kmalloc(ph_bytes);
 	if (!ph)
-		return -1;
+		ELF_FAIL(7);
 	if (elf_cache_copy(fb, image_len, &hint, eh.e_phoff, ph, ph_bytes) != 0) {
 		kfree(ph);
-		return -1;
+		ELF_FAIL(8);
 	}
 
+	/* a dynamically linked program names its interpreter */
+	char interp[128];
+	interp[0] = 0;
 	for (uint16_t i = 0; i < eh.e_phnum; i++) {
 		if (ph[i].p_type == PT_INTERP) {
-			UARTDebugOut("[elf]: dynamic linker is not supported\r\n");
-			kfree(ph);
-			return -1;
+			size_t n = ph[i].p_filesz < sizeof(interp) - 1 ? ph[i].p_filesz : sizeof(interp) - 1;
+			if (elf_cache_copy(fb, image_len, &hint, ph[i].p_offset, interp, n) != 0) {
+				kfree(ph);
+				ELF_FAIL(9);
+			}
+			interp[n] = 0;
 		}
 	}
 
@@ -306,7 +536,7 @@ int AuLoadElfImage(AuProcess* proc, AuMMFileBack* fb, size_t image_len, int argc
 	}
 	if (min_va == ~0ULL) {
 		kfree(ph);
-		return -1;
+		ELF_FAIL(10);
 	}
 
 	uint64_t bias = 0;
@@ -318,7 +548,7 @@ int AuLoadElfImage(AuProcess* proc, AuMMFileBack* fb, size_t image_len, int argc
 			continue;
 		if (elf_map_segment(proc, fb, image_len, &hint, &ph[i], bias) != 0) {
 			kfree(ph);
-			return -1;
+			ELF_FAIL(11);
 		}
 	}
 	/* AT_PHDR is the virtual address of the phdr table, not the file offset.
@@ -348,6 +578,12 @@ int AuLoadElfImage(AuProcess* proc, AuMMFileBack* fb, size_t image_len, int argc
 	kfree(ph);
 
 	uint64_t entry = eh.e_entry + bias;
+	uint64_t program_entry = entry, interp_base = 0;
+	if (interp[0]) {
+		if (elf_load_interp(proc, interp, &entry) != 0)
+			ELF_FAIL(12);
+		interp_base = ELF_INTERP_BASE;
+	}
 	UARTDebugOut("[elf]: entry %x phdr %x\r\n", entry, phdr_va);
 
 	AuThread* thr = AuCreateKthread(AuProcessEntUser, proc->cr3, proc->name);
@@ -360,7 +596,23 @@ int AuLoadElfImage(AuProcess* proc, AuMMFileBack* fb, size_t image_len, int argc
 	uentry->linux_phdr = phdr_va;
 	uentry->linux_phent = eh.e_phentsize;
 	uentry->linux_phnum = eh.e_phnum;
+	uentry->linux_entry = program_entry;
+	uentry->linux_base = interp_base;
 	uentry->num_args = argc;
+	/* the program's path: AT_EXECFN and /proc/self/exe */
+	if (path) {
+		size_t plen = strlen(path) + 1;
+		uentry->linux_execfn = (char*)kmalloc(plen);
+		if (uentry->linux_execfn)
+			memcpy(uentry->linux_execfn, path, plen);
+		if (proc->linux_exe)
+			kfree(proc->linux_exe);
+		proc->linux_exe = (char*)kmalloc(plen);
+		if (proc->linux_exe)
+			memcpy(proc->linux_exe, path, plen);
+	}
+	uentry->linux_envc = envc;
+	uentry->linux_envp = envp;
 
 	if (argc > 0 && argv) {
 		char** kargv = (char**)kmalloc((size_t)argc * sizeof(char*));

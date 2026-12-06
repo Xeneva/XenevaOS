@@ -42,6 +42,7 @@
 #include <Hal/AA64/aa64lowlevel.h>
 #include <Hal/AA64/gic.h>
 #include <Hal/AA64/sched.h>
+#include <Hal/linux_signal.h>
 
 extern void aa64_store_context(AuThread* thr);
 extern void store_syscall(AuThread* thr);
@@ -159,6 +160,10 @@ static inline void schedArchFirstRun(AuThread* t) {
 
 /* resume a context stored from an exception frame, never returns */
 static inline void schedArchResumeFrame(AuThread* next, AuRegisters* frame) {
+	/* a Linux guest thread going back to EL0 takes its pending signal;
+	 * the C that set it up may have used the FP registers */
+	if (AuLinuxSignalResume(next, frame))
+		schedArchRestoreFp(next);
 	aa64_resume_exception_frame(frame, next->elr_el1, next->spsr_el1);
 }
 

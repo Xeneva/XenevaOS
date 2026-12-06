@@ -156,6 +156,7 @@ typedef struct {
 #define TRB_DATA			3
 #define TRB_STATUS			4
 #define TRB_LINK			6
+#define TRB_NOOP_XFER		8 /* No Op on a transfer ring */
 #define TRB_ENABLE_SLOT		9
 #define TRB_DISABLE_SLOT	10
 #define TRB_ADDRESS_DEVICE	11
@@ -188,10 +189,20 @@ typedef struct {
 
 /* ---- contexts (32 or 64 bytes each, HCCPARAMS1.CSZ) ---- */
 /* slot context dword 0 */
+#define SLOT_ROUTE(r)	 ((uint32_t)(r) & 0xFFFFF) /* hub port per tier, 4 bits each */
 #define SLOT_SPEED(s)	 ((uint32_t)(s) << 20)
+#define SLOT_MTT		 (1u << 25) /* a hub with one TT per port */
+#define SLOT_HUB		 (1u << 26)
 #define SLOT_ENTRIES(n)	 ((uint32_t)(n) << 27)
 /* slot context dword 1 */
 #define SLOT_ROOT_PORT(p) ((uint32_t)(p) << 16)
+#define SLOT_NUM_PORTS(n) ((uint32_t)(n) << 24) /* hubs */
+/* slot context dword 2: the high speed hub whose transaction translator
+ * carries a low/full speed device's traffic, and the TT think time of a
+ * high speed hub (in units of 8 FS bit times, minus one) */
+#define SLOT_TT_SLOT(s)	 ((uint32_t)(s))
+#define SLOT_TT_PORT(p)	 ((uint32_t)(p) << 8)
+#define SLOT_TT_TIME(t)	 ((uint32_t)(t) << 16)
 
 /* endpoint context dword 0 */
 #define EP_INTERVAL(i)	((uint32_t)(i) << 16)
@@ -219,6 +230,8 @@ typedef struct {
 #define DWC3_GCTL		   0xC110
 #define DWC3_GSNPSID	   0xC120
 #define DWC3_GUCTL1		   0xC11C
+#define DWC3_GUCTL		   0xC12C
+#define DWC3_GFLADJ		   0xC630
 #define DWC3_GUSB2PHYCFG0  0xC200
 #define DWC3_GUSB3PIPECTL0 0xC2C0
 
@@ -234,6 +247,15 @@ typedef struct {
 #define GUCTL1_PARKMODE_DISABLE_SS	 (1u << 17)
 #define GUCTL1_PARKMODE_DISABLE_HS	 (1u << 16)
 #define GUCTL1_PARKMODE_DISABLE_FSLS (1u << 15)
+#define GUCTL_REFCLKPER_SHIFT		 22 /* reference clock period, ns */
+#define GUCTL_REFCLKPER_MASK		 (0x3FFu << 22)
+#define GUCTL_HSTINAUTORETRY		 (1u << 14)
+#define GFLADJ_240MHZDECR_PLS1		 (1u << 31)
+#define GFLADJ_240MHZDECR_SHIFT		 24
+#define GFLADJ_240MHZDECR_MASK		 (0x7Fu << 24)
+#define GFLADJ_REFCLK_LPM_SEL		 (1u << 23)
+#define GFLADJ_REFCLK_FLADJ_SHIFT	 8
+#define GFLADJ_REFCLK_FLADJ_MASK	 (0x3FFFu << 8)
 
 /* GSNPSID: product id in the top half */
 #define DWC3_ID_USB3 0x5533

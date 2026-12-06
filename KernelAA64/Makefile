@@ -143,6 +143,18 @@ else ifeq ($(BOARD), rpi3)
     BOARD_FLAG = -D__TARGET_BOARD_RPI3__
 else ifeq ($(BOARD), rpi5)
     BOARD_FLAG = -D__TARGET_BUILD_RPI5__
+else ifeq ($(BOARD), imx8mp)
+    # Toradex Verdin iMX8M Plus (on Dahlia or any Verdin carrier). Own object
+    # tree and output name: a later QEMU "make" must never find these objects
+    # or a KernelAA64.elf that is newer than its own obj/ (it would not relink)
+    BOARD_FLAG = -D__TARGET_BOARD_IMX8MP_VERDIN_DAHLIA__
+    KERNEL_NAME = KernelAA64_imx8mp
+    OBJDIR = obj-imx8mp
+    # IMX8MP_NO_HDMI_POWER=1: skip the HDMIMIX power/clock bring-up at boot
+    # (Board/imx8mp/imx8mp_board.c), to tell a display problem from a boot one
+    ifeq ($(IMX8MP_NO_HDMI_POWER),1)
+        BOARD_FLAG += -D__IMX8MP_NO_HDMI_POWER__
+    endif
 else
     BOARD_FLAG = -D__TARGET_BOARD_QEMU_VIRT__
 endif
@@ -223,7 +235,7 @@ C_SRCS_COMMON = $(filter-out ./Mm/dlmalloc.c ./Mm/liballoc.c, $(filter-out ./Boa
 # the AArch64 Linux syscall ABI. Hal/x86_64/ holds the x86_64 counterparts,
 # Mm/x86_64/ the x86_64 page tables and TLB shootdown.
 ARM64_ONLY_C = ./Board/% ./Hal/aa64% ./Hal/gic.c ./Hal/vector.c ./Hal/serial.c \
-               ./Hal/smp_soak.c ./Hal/linux_abi.c ./Hal/basicacpi.c ./dtb.c ./Drivers/uart.c ./Drivers/sdio.c \
+               ./Hal/smp_soak.c ./Hal/linux_abi.c ./Hal/linux_mm.c ./Hal/linux_signal.c ./Hal/linux_proc.c ./Hal/linux_procfs.c ./Hal/linux_shm.c ./Hal/linux_props.c ./Ipc/binder.c ./Hal/basicacpi.c ./dtb.c ./Drivers/uart.c ./Drivers/sdio.c \
                ./Drivers/sdhci.c ./Drivers/rtcmmio.c ./Mm/vmmngr.c \
                ./Hal/AA64/%
 X86_64_ONLY_C = ./Hal/x86_64/% ./Mm/x86_64/%

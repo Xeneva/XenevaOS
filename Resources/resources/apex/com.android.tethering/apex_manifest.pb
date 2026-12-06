@@ -1,0 +1,2 @@
+
+com.android.tetheringορ§:/libcom.android.tethering.connectivity_native.so:&libcom.android.tethering.dns_helper.so:libnetd_updatable.soBlibandroid.soBlibbinder_ndk.soBlibc.soBlibdl.soB	liblog.soBlibm.soBlibmediandk.soBlibnativehelper.soBlibstatssocket.soBlibvndksupport.soBlibz.soJ>libandroid_net_connectivity_com_android_net_module_util_jni.soJlibcrypto.soJ libframework-connectivity-jni.soJ)libframework-connectivity-tiramisu-jni.soJ"libmainlinecronet.121.0.6167.71.soJlibservice-connectivity.soJlibservice-thread-jni.soJ	libssl.so

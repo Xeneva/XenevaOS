@@ -75,6 +75,12 @@ extern void UARTInitialize();
  */
 extern void uartPutc(char c);
 
+/**
+ * uartGetcNonBlocking -- one received character from the console UART,
+ * -1 when the receive FIFO is empty
+ */
+extern int uartGetcNonBlocking(void);
+
 /*
  * uartPuts --serial output interface
  * @param s -- String

@@ -90,12 +90,25 @@ typedef struct {
 
 struct xhci_hc;
 
+/* where a device sits in the tree: what its slot context needs */
+typedef struct {
+	uint32_t route;		/* route string: hub port per tier below the root port */
+	uint8_t root_port;	/* root hub port the tree hangs off */
+	uint8_t depth;		/* hubs between it and the root port */
+	uint8_t tt_slot;	/* low/full speed behind a high speed hub: that hub's slot */
+	uint8_t tt_port;	/* ... and its port the device's branch is on */
+	usb_device_t* parent; /* the hub it is on, NULL on a root port */
+	uint8_t parent_port;
+} xhci_route_t;
+
 typedef struct {
 	usb_device_t udev; /* first: the class drivers hold &udev */
 	struct xhci_hc* hc;
 	uint8_t slot;
 	uint8_t root_port;
 	uint8_t xspeed;
+	xhci_route_t route;
+	uint8_t hub_ports;	/* a hub: its downstream ports (xhci_hub_update) */
 	volatile uint8_t* in_ctx;
 	uint64_t in_ctx_phys;
 	volatile uint8_t* out_ctx;
@@ -136,15 +149,33 @@ typedef struct xhci_hc {
 
 /* bus address of CPU physical 0, set before the first controller starts */
 extern uint64_t xhci_dma_offset;
+/* highest CPU physical address the controller can reach (inclusive); 0 for
+ * no limit. i.MX8M Plus: its DWC3s only see the first 4 GiB */
+extern uint64_t xhci_dma_limit;
 
-/* dwc3_core.cpp */
-extern int dwc3_core_init(volatile uint8_t* base, int index);
+/* dwc3_core.cpp: per board quirks (device tree snps,* properties) */
+#define DWC3_QUIRK_DIS_RXDET_INP3	(1u << 0) /* snps,dis_rxdet_inp3_quirk */
+#define DWC3_QUIRK_PARKMODE_SS		(1u << 1) /* snps,parkmode-disable-ss-quirk */
+#define DWC3_QUIRK_PARKMODE_HS		(1u << 2) /* snps,parkmode-disable-hs-quirk */
+#define DWC3_QUIRK_PARKMODE_FSLS	(1u << 3)
+#define DWC3_QUIRK_GFLADJ_LPM_SEL	(1u << 4) /* snps,gfladj-refclk-lpm-sel-quirk */
+#define DWC3_QUIRK_HOST_IN_RETRY	(1u << 5) /* GUCTL.HSTINAUTORETRY, as Linux sets in host mode */
+
+typedef struct {
+	uint32_t quirks;
+	/* rate of the "ref" clock: programs the reference clock period and
+	 * frame length adjustment; 0 leaves them at reset */
+	uint32_t ref_clk_hz;
+} dwc3_config_t;
+
+extern int dwc3_core_init(volatile uint8_t* base, int index, const dwc3_config_t* cfg);
 
 /* xhci_hcd.cpp */
 extern volatile uint8_t* xhci_alloc_page(uint64_t* phys);
 extern int xhci_hc_init(xhci_hc_t* hc, volatile uint8_t* base, int index);
 extern int xhci_port_reset(xhci_hc_t* hc, uint32_t port, uint8_t* xspeed);
-extern xhci_device_t* xhci_address_device(xhci_hc_t* hc, uint32_t port, uint8_t xspeed);
+extern xhci_device_t* xhci_address_device(xhci_hc_t* hc, const xhci_route_t* rt, uint8_t xspeed);
+extern int xhci_hub_update(xhci_device_t* d, uint8_t nports, uint8_t tt_think, bool mtt);
 extern int xhci_set_ep0_mps(xhci_device_t* d, uint16_t mps0);
 extern int xhci_configure_endpoint(xhci_device_t* d, usb_endpoint_desc_t* ep);
 extern void xhci_release_device(xhci_device_t* d);

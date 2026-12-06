@@ -29,10 +29,10 @@
 *
 **/
 
-#ifdef __TARGET_BOARD_IMX8MP_VERDIN_DAHLIA__ || (__TARGET_BOARD_IMX8MP_SOC__)
+#if defined(__TARGET_BOARD_IMX8MP_VERDIN_DAHLIA__) || defined(__TARGET_BOARD_IMX8MP_SOC__)
 
 #include <Board/imx8mp/imx8mp_uart.h>
-#include "imx8mp/imx8mp_uartc.h"
+#include "imx8mp_uartc.h"
 #include <stdint.h>
 
 #define UART2_BAUD_RATE	  115200
@@ -109,7 +109,7 @@ void imx8mp_uart_clear_errors() {
  */
 int imx8mp_uart_getc() {
 	uint32_t data;
-	while (!(imx8mp_uart_read(IMX8MP_UART_USR2(__imx8mp_uart_base) & USR2_RDR)))
+	while (!(imx8mp_uart_read(IMX8MP_UART_USR2(__imx8mp_uart_base)) & USR2_RDR))
 		;
 
 	data = imx8mp_uart_read(IMX8MP_UART_URXD(__imx8mp_uart_base));

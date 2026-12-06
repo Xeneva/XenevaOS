@@ -76,6 +76,13 @@ typedef struct _uentry_ {
 	uint64_t linux_phdr;
 	uint16_t linux_phent;
 	uint16_t linux_phnum;
+	/* a dynamically linked program: it starts in its interpreter (at
+	 * linux_base); linux_entry is the program's own entry (AT_ENTRY) */
+	uint64_t linux_entry;
+	uint64_t linux_base;
+	char* linux_execfn; /* AT_EXECFN, kmalloc'd */
+	int linux_envc;		/* environment strings, kmalloc'd */
+	char** linux_envp;
 } AuUserEntry;
 //#pragma pack(pop)
 

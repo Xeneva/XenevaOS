@@ -27,45 +27,68 @@
 *
 **/
 
+/*
+ * Video Player: an MP4 file (H.264 video, AAC audio) in a window.
+ *
+ *   video  the i.MX8M Plus G1 decoder through /dev/vpu (vpudec.cpp) when
+ *          there is one; otherwise h264bsd on the CPU (Baseline profile
+ *          only). Pictures are converted to BGRA with NEON and scaled to
+ *          the window by the 2D GPU (ChGpuStretchOver), else by the CPU.
+ *   audio  AAC (libhelix) on a thread of its own, converted to what
+ *          /dev/sound plays (48 kHz stereo, 16 bit, 4096 byte blocks);
+ *          the sound card's pace is the audio clock.
+ *
+ * The sound card is the master clock: a picture is shown when the audio
+ * that goes with it is being heard (the k-th picture in display order
+ * takes the k-th sample's time, which holds for constant frame rate
+ * files); pictures already late are decoded but not shown. The card
+ * (imx8snd) holds at most AUDIO_QUEUE_PERIODS blocks of 1024 frames and a
+ * write waits for room, so right after a write that waited, the card has
+ * played exactly what was written minus that queue; between writes the
+ * clock runs on, never past what was written (an audio stall holds the
+ * picture instead of letting the two drift apart for good). Files without
+ * sound run on the wall clock. Space pauses, the window's close button
+ * ends playback.
+ *
+ * Usage: vidplr.exe [file.mp4]   (default /test.mp4)
+ */
+
 #define MINIMP4_IMPLEMENTATION 1
 #include "minimp4.h"
 #include <xe_neon.h>
 #include <chitralekha.h>
+#include <chgpu.h>
+#include <keycode.h>
 #include <widgets/window.h>
 #include <widgets/base.h>
 #include <sys/_keproc.h>
 #include <sys/_kefile.h>
+#include <sys/_ketime.h>
 #include <sys/iocodes.h>
+#include <sys/_keipcpostbox.h>
 #include <pthread.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
 extern "C" {
 #include "h264bsd/h264bsd_decoder.h"
 #include "libhelix-aac/aacdec.h"
 }
-#include <stdio.h>
-#include <string.h>
+#include "vpudec.h"
 
-typedef struct {
-	FILE* f;
-} Mp4File;
+#define PAD_Y CHITRALEKHA_WINDOW_DEFAULT_PAD_Y
+#define VIEW_X 1
 
-ChitralekhaApp* app;
-ChWindow* mainWin;
-int sound;
-
-#define FRAMEBUFFER_WIDTH  700
-#define FRAMEBUFFER_HEIGHT 500
-
-/**
- *  TODO: proper UI and refactoring
- *  
- */
-
-static const int16_t kYMul = 74;   /* 1.164 * 64 */
-static const int16_t kRVMul = 102; /* 1.596 * 64, uses V only for R */
-static const int16_t kGUMul = -25; /* -0.391 * 64 */
-static const int16_t kGVMul = -52; /* -0.813 * 64 */
-static const int16_t kBUMul = 129; /* 2.018 * 64 */
-static HAACDecoder aac_dec = nullptr;
+static ChitralekhaApp* app;
+static ChWindow* mainWin;
+static ChFont* font;
+static int view_w = 640, view_h = 360;
+static const char* path = "/test.mp4";
+static volatile bool quit;
+static volatile bool paused;
+static volatile uint64_t start_us;  /* the shared clock's zero, 0: not started */
+static volatile uint64_t paused_at; /* when the pause began */
+static char status_text[96];
 
 static inline uint64_t now_us() {
 	uint64_t cnt, frq;
@@ -74,612 +97,749 @@ static inline uint64_t now_us() {
 	return (cnt / frq) * 1000000ULL + ((cnt % frq) * 1000000ULL) / frq;
 }
 
-static void init_audio_decoder(MP4D_track_t* at) {
-	aac_dec = AACInitDecoder();
+/* the audio clock, kept by the audio thread (see the top) */
+#define AUDIO_QUEUE_PERIODS 5
+#define AUDIO_RATE 48000ULL
+static volatile bool audio_live;
+static volatile bool audio_expected; /* the file has sound and a thread plays it */
+static volatile uint64_t audio_anchor_us; /* played position at audio_anchor_at */
+static volatile uint64_t audio_anchor_at;
+static volatile uint64_t audio_written_us; /* everything written so far */
 
-	AACFrameInfo frameinfo;
-	memset(&frameinfo, 0, sizeof(frameinfo));
-	frameinfo.nChans = at->SampleDescription.audio.channelcount;
-	_KePrint("Num channel count : %d \r\n", at->SampleDescription.audio.channelcount);
-	frameinfo.sampRateCore = at->SampleDescription.audio.samplerate_hz;
-	frameinfo.profile = AAC_PROFILE_LC;
-	AACSetRawBlockParams(aac_dec, 0, &frameinfo);
+static uint64_t audio_clock() {
+	uint64_t c = audio_anchor_us + (now_us() - audio_anchor_at);
+	uint64_t w = audio_written_us;
+	return c > w ? w : c;
 }
 
-static uint32_t decode_audio_sample(const uint8_t* data, uint32_t size) {
-	static int16_t pcm[4096];
-	unsigned char* inbuf = (unsigned char*)data;
-	int bytes_left = (int)size;
-	uint32_t frames = 0;
-
-	while (bytes_left > 0) {
-		int err = AACDecode(aac_dec, &inbuf, &bytes_left, pcm);
-		if (err != ERR_AAC_NONE) {
-			_KePrint("aac decode error: %d \r\n", err);
-			break;
-		}
-
-		AACFrameInfo info;
-		AACGetLastFrameInfo(aac_dec, &info);
-		size_t pcm_bytes = (size_t)info.outputSamps * sizeof(int16_t);
-		_KeWriteFile(sound, pcm, pcm_bytes);
-		frames += info.outputSamps / info.nChans;
-	}
-	return frames;
-}
-void yuv420_to_bgra_neon(const uint8_t* y_plane,
-						 int y_stride,
-						 const uint8_t* u_plane,
-						 int u_stride,
-						 const uint8_t* v_plane,
-						 int v_stride,
-						 uint8_t* dst,
-						 int dst_stride,
-						 int width,
-						 int height) {
-	int16x8_t yc = vdupq_n_s16(kYMul);
-	int16x8_t rv = vdupq_n_s16(kRVMul);
-	int16x8_t gu = vdupq_n_s16(kGUMul);
-	int16x8_t gv = vdupq_n_s16(kGVMul);
-	int16x8_t bu = vdupq_n_s16(kBUMul);
-	uint8x8_t alpha = vdup_n_u8(0xFF);
-
-	for (int row = 0; row < height; row += 2) {
-		const uint8_t* yrow0 = y_plane + row * y_stride;
-		const uint8_t* yrow1 = yrow0 + y_stride;
-		const uint8_t* urow = u_plane + (row / 2) * u_stride;
-		const uint8_t* vrow = v_plane + (row / 2) * v_stride;
-		uint8_t* drow0 = dst + row * dst_stride;
-		uint8_t* drow1 = drow0 + dst_stride;
-
-		for (int col = 0; col < width; col += 16) {
-			uint8x8_t u8v = vld1_u8(urow + col / 2);
-			uint8x8_t v8v = vld1_u8(vrow + col / 2);
-			int16x8_t u16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(u8v)), vdupq_n_s16(128));
-			int16x8_t v16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(v8v)), vdupq_n_s16(128));
-
-			int16x8_t rd = vshrq_n_s16(vmulq_s16(v16, rv), 6);
-			int16x8_t gd = vshrq_n_s16(vaddq_s16(vmulq_s16(u16, gu), vmulq_s16(v16, gv)), 6);
-			int16x8_t bd = vshrq_n_s16(vmulq_s16(u16, bu), 6);
-
-			/* U/V deltas apply to a 2x2 luma block -> duplicate each lane
-             * so we get 16 deltas covering 16 luma samples. */
-			int16x8x2_t rd2 = vzipq_s16(rd, rd);
-			int16x8x2_t gd2 = vzipq_s16(gd, gd);
-			int16x8x2_t bd2 = vzipq_s16(bd, bd);
-
-			const uint8_t* yrows[2] = {yrow0, yrow1};
-			uint8_t* drows[2] = {drow0, drow1};
-
-			for (int r = 0; r < 2; r++) {
-				uint8x16_t y8 = vld1q_u8(yrows[r] + col);
-				int16x8_t yl16 = vshrq_n_s16(
-					vmulq_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(y8))),
-										vdupq_n_s16(16)),
-							  yc),
-					6);
-				int16x8_t yh16 = vshrq_n_s16(
-					vmulq_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(y8))),
-										vdupq_n_s16(16)),
-							  yc),
-					6);
-
-				uint8x8_t rL = vqmovun_s16(vaddq_s16(yl16, rd2.val[0]));
-				uint8x8_t gL = vqmovun_s16(vaddq_s16(yl16, gd2.val[0]));
-				uint8x8_t bL = vqmovun_s16(vaddq_s16(yl16, bd2.val[0]));
-				uint8x8_t rH = vqmovun_s16(vaddq_s16(yh16, rd2.val[1]));
-				uint8x8_t gH = vqmovun_s16(vaddq_s16(yh16, gd2.val[1]));
-				uint8x8_t bH = vqmovun_s16(vaddq_s16(yh16, bd2.val[1]));
-
-				uint8x8x4_t pixL = {bL, gL, rL, alpha};
-				uint8x8x4_t pixH = {bH, gH, rH, alpha};
-				vst4_u8(drows[r] + col * 4, pixL);
-				vst4_u8(drows[r] + (col + 8) * 4, pixH);
-			}
-		}
-	}
+/* the clock: microseconds of playback so far (frozen while paused) */
+static uint64_t clock_us() {
+	if (audio_live)
+		return audio_clock();
+	uint64_t s = start_us;
+	if (!s)
+		return 0;
+	return (paused ? paused_at : now_us()) - s;
 }
 
-static int mp4_read_cb(int64_t offset, void* buffer, size_t size, void* token) {
-	Mp4File* mf = (Mp4File*)token;
+static void clock_start() {
+	uint64_t zero = 0;
+	__atomic_compare_exchange_n(&start_us, &zero, now_us(), false, __ATOMIC_SEQ_CST,
+								__ATOMIC_SEQ_CST);
+}
 
-	if (fseek(mf->f, (long)offset, SEEK_SET) != 0)
+/* ---- the file ---- */
+
+typedef struct {
+	FILE* f;
+	MP4D_demux_t mp4;
+	int video, audio;
+} Movie;
+
+static int mp4_read(int64_t offset, void* buffer, size_t size, void* token) {
+	FILE* f = (FILE*)token;
+	if (fseek(f, (long)offset, SEEK_SET) != 0)
 		return 1;
-
-	size_t got = fread(buffer, 1, size, mf->f);
+	size_t got = fread(buffer, 1, size, f);
 	if (got != size) {
-		if (got > 0)
-			memset((uint8_t*)buffer + got, 0, size - got);
-		else
+		if (!got)
 			return 1;
+		memset((uint8_t*)buffer + got, 0, size - got);
 	}
 	return 0;
 }
 
-void blit_yuv420_to_fb(const uint8_t* y_plane,
-					   int y_stride,
-					   const uint8_t* u_plane,
-					   int u_stride,
-					   const uint8_t* v_plane,
-					   int v_stride,
-					   int vid_w,
-					   int vid_h,
-					   uint32_t* fb,
-					   int fb_width,
-					   int fb_height) {
-	static uint32_t* frame_buf = nullptr;
-	static int cached_w = 0, cached_h = 0;
-
-	if (!frame_buf || cached_w != vid_w || cached_h != vid_h) {
-		if (frame_buf)
-			free(frame_buf);
-		frame_buf = (uint32_t*)malloc((size_t)vid_w * vid_h * 4);
-		cached_w = vid_w;
-		cached_h = vid_h;
+static bool movie_open(Movie* m, const char* p) {
+	memset(m, 0, sizeof(*m));
+	m->video = m->audio = -1;
+	m->f = fopen(p, "rb");
+	if (!m->f)
+		return false;
+	fseek(m->f, 0, SEEK_END);
+	int64_t size = ftell(m->f);
+	fseek(m->f, 0, SEEK_SET);
+	if (!MP4D_open(&m->mp4, mp4_read, m->f, size)) {
+		fclose(m->f);
+		m->f = NULL;
+		return false;
 	}
+	for (int i = 0; i < (int)m->mp4.track_count; i++) {
+		unsigned type = m->mp4.track[i].object_type_indication;
+		if (type == MP4_OBJECT_TYPE_AVC && m->video < 0)
+			m->video = i;
+		if (type == MP4_OBJECT_TYPE_AUDIO_ISO_IEC_14496_3 && m->audio < 0)
+			m->audio = i;
+	}
+	return true;
+}
 
-	yuv420_to_bgra_neon(y_plane,
-						y_stride,
-						u_plane,
-						u_stride,
-						v_plane,
-						v_stride,
-						(uint8_t*)frame_buf,
-						vid_w * 4,
-						vid_w,
-						vid_h);
-	const int fb_stride_pixels = mainWin->info->width;
-	int dst_x = (fb_width - vid_w) / 2;
-	if (dst_x < 0)
-		dst_x = 0;
-	int dst_y = (fb_height - vid_h) / 2;
-	if (dst_y < 0)
-		dst_y = 0;
+static void movie_close(Movie* m) {
+	if (!m->f)
+		return;
+	MP4D_close(&m->mp4);
+	fclose(m->f);
+	m->f = NULL;
+}
 
-	int copy_w = (vid_w < fb_width - dst_x) ? vid_w : (fb_width - dst_x);
-	int copy_h = (vid_h < fb_height - dst_y) ? vid_h : (fb_height - dst_y);
+/* ---- pictures to the window ---- */
 
-	for (int row = 0; row < copy_h; row++) {
-		uint32_t* src_row = frame_buf + (size_t)row * vid_w;
-		uint32_t* dst_row = fb + (size_t)(dst_y + row) * fb_stride_pixels + dst_x;
-		memcpy(dst_row, src_row, copy_w * sizeof(uint32_t));
+static const int16_t kYMul = 74;	/* 1.164 * 64 */
+static const int16_t kRVMul = 102;	/* 1.596 * 64 */
+static const int16_t kGUMul = -25;	/* -0.391 * 64 */
+static const int16_t kGVMul = -52;	/* -0.813 * 64 */
+static const int16_t kBUMul = 129;	/* 2.018 * 64 */
+
+/* two rows of 16 pixels: BT.601 limited range YUV to BGRA */
+static inline void yuv_16x2(const uint8_t* y0, const uint8_t* y1, uint8x8_t u8v, uint8x8_t v8v,
+							uint8_t* d0, uint8_t* d1) {
+	int16x8_t u16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(u8v)), vdupq_n_s16(128));
+	int16x8_t v16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(v8v)), vdupq_n_s16(128));
+	int16x8_t rd = vshrq_n_s16(vmulq_s16(v16, vdupq_n_s16(kRVMul)), 6);
+	int16x8_t gd = vshrq_n_s16(
+		vaddq_s16(vmulq_s16(u16, vdupq_n_s16(kGUMul)), vmulq_s16(v16, vdupq_n_s16(kGVMul))), 6);
+	int16x8_t bd = vshrq_n_s16(vmulq_s16(u16, vdupq_n_s16(kBUMul)), 6);
+	int16x8x2_t rd2 = vzipq_s16(rd, rd), gd2 = vzipq_s16(gd, gd), bd2 = vzipq_s16(bd, bd);
+	const uint8_t* ys[2] = {y0, y1};
+	uint8_t* ds[2] = {d0, d1};
+	uint8x8_t alpha = vdup_n_u8(0xFF);
+	for (int r = 0; r < 2; r++) {
+		uint8x16_t y8 = vld1q_u8(ys[r]);
+		int16x8_t yl = vshrq_n_s16(
+			vmulq_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(y8))), vdupq_n_s16(16)),
+					  vdupq_n_s16(kYMul)),
+			6);
+		int16x8_t yh = vshrq_n_s16(
+			vmulq_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(y8))), vdupq_n_s16(16)),
+					  vdupq_n_s16(kYMul)),
+			6);
+		uint8x8x4_t lo = {{vqmovun_s16(vaddq_s16(yl, bd2.val[0])), vqmovun_s16(vaddq_s16(yl, gd2.val[0])),
+						   vqmovun_s16(vaddq_s16(yl, rd2.val[0])), alpha}};
+		uint8x8x4_t hi = {{vqmovun_s16(vaddq_s16(yh, bd2.val[1])), vqmovun_s16(vaddq_s16(yh, gd2.val[1])),
+						   vqmovun_s16(vaddq_s16(yh, rd2.val[1])), alpha}};
+		vst4_u8(ds[r], lo);
+		vst4_u8(ds[r] + 32, hi);
 	}
 }
 
-void test_demux(const char* path) {
-	printf("test_demux : %s \r\n", path);
-	Mp4File mf;
-	mf.f = fopen(path, "rb");
-	if (!mf.f) {
-		printf("mp4: failed to open %s\n", path);
-		return;
-	}
-
-	fseek(mf.f, 0, SEEK_END);
-	int64_t file_size = ftell(mf.f);
-	fseek(mf.f, 0, SEEK_SET);
-
-	MP4D_demux_t mp4;
-	if (!MP4D_open(&mp4, mp4_read_cb, &mf, file_size)) {
-		printf("mp4: MP4D_open failed (bad/unsupported file) \r\n");
-		fclose(mf.f);
-		return;
-	}
-
-	printf("mp4: %d tracks(s)\n", mp4.track_count);
-
-	int video_track = -1;
-	for (int i = 0; i < mp4.track_count; i++) {
-		MP4D_track_t* t = &mp4.track[i];
-		printf(" track %d: type=%d samples=%u\r\n", i, t->object_type_indication, t->sample_count);
-
-		if (t->object_type_indication == MP4_OBJECT_TYPE_AVC) {
-			video_track = i;
-			printf("    video %ux%u\n",
-				   t->SampleDescription.video.width,
-				   t->SampleDescription.video.height);
+/* NV12 (interleaved chroma), width a multiple of 16, height of 2 */
+static void nv12_to_bgra(const uint8_t* y, const uint8_t* uv, int stride, uint32_t* dst, int w, int h) {
+	for (int row = 0; row < h; row += 2) {
+		const uint8_t* y0 = y + (size_t)row * stride;
+		const uint8_t* c = uv + (size_t)(row / 2) * stride;
+		uint8_t* d0 = (uint8_t*)(dst + (size_t)row * w);
+		for (int col = 0; col < w; col += 16) {
+			uint8x8x2_t ch = vld2_u8(c + col);
+			yuv_16x2(y0 + col, y0 + stride + col, ch.val[0], ch.val[1], d0 + col * 4,
+					 d0 + (size_t)w * 4 + col * 4);
 		}
-	}
-
-	if (video_track < 0) {
-		printf("mp4: no H.264 track found \n");
-		MP4D_close(&mp4);
-		fclose(mf.f);
-		return;
-	}
-
-	MP4D_track_t* vt = &mp4.track[video_track];
-	unsigned max_samples = vt->sample_count < 5 ? vt->sample_count : 5;
-
-	uint8_t buf[65536];
-	for (unsigned s = 0; s < max_samples; s++) {
-		unsigned frame_bytes = 0, timestamp = 0, duration = 0;
-		MP4D_file_offset_t off =
-			MP4D_frame_offset(&mp4, video_track, s, &frame_bytes, &timestamp, &duration);
-
-		if (frame_bytes > sizeof(buf)) {
-			printf(" sample %u: too big (%u bytes), skipping\n", s, frame_bytes);
-			continue;
-		}
-
-		if (mp4_read_cb((int64_t)off, buf, frame_bytes, &mf) != 0) {
-			printf(" sample %u: read failed\n");
-			continue;
-		}
-
-		printf("  sample %u: %u bytes, pts=%u\n", s, frame_bytes, timestamp);
-
-		size_t p = 0;
-		while (p + 4 <= frame_bytes) {
-			uint32_t nal_len = (buf[p] << 24) | (buf[p + 1] << 16) | (buf[p + 2] << 8) | buf[p + 3];
-			p += 4;
-			if (p + nal_len > frame_bytes)
-				break;
-			uint8_t nal_type = buf[p] & 0x1F;
-			printf("    NAL type=%u len=%u\n", nal_type, nal_len);
-			p += nal_len;
-		}
-	}
-
-	MP4D_close(&mp4);
-	fclose(mf.f);
-}
-
-static void feed_nal(storage_t* h264, const uint8_t* nal, uint32_t len, bool present) {
-	static uint8_t tmp[1024 * 1024];
-	static const uint8_t start_code[4] = {0, 0, 0, 1};
-	if (len + 4 > sizeof(tmp))
-		return;
-
-	uint8_t nal_type = nal[0] & 0x1F;
-
-	memcpy(tmp, (void*)start_code, 4);
-	memcpy(tmp + 4, (void*)nal, len);
-	u32 read_bytes = 0;
-	u32 status = h264bsdDecode(h264, tmp, len + 4, pic_id, &read_bytes);
-
-	while (status == H264BSD_HDRS_RDY) {
-		status = h264bsdDecode(h264, tmp, len + 4, pic_id, &read_bytes);
-	}
-
-	if (status == H264BSD_PIC_RDY) {
-		u32 pic_id_out, is_idr, num_err_mbs;
-		u8* pic = h264bsdNextOutputPicture(h264, &pic_id_out, &is_idr, &num_err_mbs);
-		if (pic && present) {
-			u32 w = h264bsdPicWidth(h264) * 16;
-			u32 h = h264bsdPicHeight(h264) * 16;
-			//printf("frame ready> %ux%u\n", w, h);
-
-			uint8_t* y_plane = pic;
-			uint8_t* u_plane = pic + (w * h);
-			uint8_t* v_plane = u_plane + ((w / 2) * (h / 2));
-
-			blit_yuv420_to_fb(y_plane,
-							  w,
-							  u_plane,
-							  w / 2,
-							  v_plane,
-							  w / 2,
-							  w,
-							  h,
-							  mainWin->canv->buffer,
-							  FRAMEBUFFER_WIDTH,
-							  FRAMEBUFFER_HEIGHT);
-
-			ChWindowUpdate(mainWin, 0, 0, FRAMEBUFFER_WIDTH, FRAMEBUFFER_HEIGHT, 0, 1);
-		}
-
-	} else if (status == H264BSD_ERROR || status == H264BSD_PARAM_SET_ERROR) {
-		_KePrint("decode error : status = %d\r\n", status);
 	}
 }
 
-static void feed_avcc_params(storage_t* h264, MP4D_track_t* vt) {
-	const uint8_t* dsi = vt->dsi;
-	uint32_t n = vt->dsi_bytes;
-
-	printf("dsi=%p, dsi_bytes =%u\n", (void*)dsi, n);
-	if (!dsi || n < 6) {
-		printf("no avCC / dsi found \n");
-		return;
-	}
-
-	for (uint32_t i = 0; i < n; i++) {
-		printf("%02X ", dsi[i]);
-		if ((i + 1) % 16 == 0)
-			printf("\n");
-	}
-	printf("n");
-
-	uint32_t p = 0;
-	uint8_t num_sps = dsi[p++] & 0x1F;
-	printf("num_sps=%u\n", num_sps);
-	for (uint8_t i = 0; i < num_sps && p + 2 <= n; i++) {
-		uint16_t sps_len = (dsi[p] << 8) | dsi[p + 1];
-		p += 2;
-		if (p + sps_len > n)
-			break;
-		printf(
-			"SPS[%u] len=%u nal_type=%u profile_idc=%u\n", i, sps_len, dsi[p] & 0x1F, dsi[p + 1]);
-		feed_nal(h264, dsi + p, sps_len, 0);
-		p += sps_len;
-	}
-
-	if (p >= n) {
-		printf("ran out of dsi bytes before PPS \n");
-		return;
-	}
-	uint8_t num_pps = dsi[p++];
-	printf("num pps=%u\n", num_pps);
-	for (uint8_t i = 0; i < num_pps && p + 2 <= n; i++) {
-		uint16_t pps_len = (dsi[p] << 8) | dsi[p + 1];
-		p += 2;
-		if (p + pps_len > n)
-			break;
-		printf("PPS[%u] len=%u nal_type=%u\n", i, pps_len, dsi[p] & 0x1F);
-		feed_nal(h264, dsi + p, pps_len, 0);
-		p += pps_len;
+/* I420 (planar chroma), as h264bsd gives it */
+static void i420_to_bgra(const uint8_t* y, const uint8_t* u, const uint8_t* v, int w, int h,
+						 uint32_t* dst) {
+	for (int row = 0; row < h; row += 2) {
+		const uint8_t* y0 = y + (size_t)row * w;
+		uint8_t* d0 = (uint8_t*)(dst + (size_t)row * w);
+		for (int col = 0; col < w; col += 16)
+			yuv_16x2(y0 + col, y0 + w + col, vld1_u8(u + (size_t)(row / 2) * (w / 2) + col / 2),
+					 vld1_u8(v + (size_t)(row / 2) * (w / 2) + col / 2), d0 + col * 4,
+					 d0 + (size_t)w * 4 + col * 4);
 	}
 }
 
-void play_video(const char* path) {
-	Mp4File mf;
-	mf.f = fopen(path, "rb");
-	if (!mf.f) {
-		printf("failed to open %s \r\n", path);
-		return;
+static uint32_t* rgb;		/* the picture as BGRA, coded size */
+static int rgb_w, rgb_h;
+static bool gpu_scale = true;
+static int shown, dropped;
+
+static bool rgb_size(int w, int h) {
+	if (rgb && rgb_w == w && rgb_h == h)
+		return true;
+	free(rgb);
+	rgb = (uint32_t*)malloc((size_t)w * h * 4);
+	rgb_w = w;
+	rgb_h = h;
+	return rgb != NULL;
+}
+
+/* the visible part of the BGRA picture, fitted into the view */
+static void present(int cx, int cy, int cw, int ch) {
+	ChCanvas* canv = mainWin->canv;
+	int pitch = (int)canv->canvasWidth;
+	uint32_t* view = canv->buffer + (size_t)PAD_Y * pitch + VIEW_X;
+	/* letterbox: the largest rectangle of the picture's shape */
+	int dw = view_w, dh = (int)((int64_t)view_w * ch / cw);
+	if (dh > view_h) {
+		dh = view_h;
+		dw = (int)((int64_t)view_h * cw / ch);
 	}
-
-	fseek(mf.f, 0, SEEK_END);
-	int64_t file_size = ftell(mf.f);
-	fseek(mf.f, 0, SEEK_SET);
-
-	MP4D_demux_t mp4;
-	if (!MP4D_open(&mp4, mp4_read_cb, &mf, file_size)) {
-		printf("MP4D_open failed \n");
-		fclose(mf.f);
-		return;
+	int dx = (view_w - dw) / 2, dy = (view_h - dh) / 2;
+	const uint32_t* src = rgb + (size_t)cy * rgb_w + cx;
+	bool done = false;
+	if (gpu_scale) {
+		ChGpuSurface d = {view, view_w, view_h, pitch};
+		ChGpuSurface s = {(uint32_t*)src, cw, ch, rgb_w};
+		done = ChGpuStretchOver(&d, dx, dy, dw, dh, &s);
+		if (!done)
+			gpu_scale = false;
 	}
-
-	int video_track = -1;
-	for (int i = 0; i < mp4.track_count; i++) {
-		if (mp4.track[i].object_type_indication == MP4_OBJECT_TYPE_AVC) {
-			video_track = i;
-			break;
+	if (!done) {
+		static int xmap[4096];
+		for (int x = 0; x < dw && x < 4096; x++)
+			xmap[x] = (int)((int64_t)x * cw / dw);
+		for (int y = 0; y < dh; y++) {
+			const uint32_t* srow = src + (size_t)((int64_t)y * ch / dh) * rgb_w;
+			uint32_t* drow = view + (size_t)(dy + y) * pitch + dx;
+			for (int x = 0; x < dw && x < 4096; x++)
+				drow[x] = srow[xmap[x]];
 		}
 	}
-
-	int audio_track = -1;
-	for (int i = 0; i < mp4.track_count; i++) {
-		if (mp4.track[i].object_type_indication == MP4_OBJECT_TYPE_AUDIO_ISO_IEC_14496_3) {
-			audio_track = i;
-			break;
-		}
+	if (font && status_text[0]) {
+		ChFontSetSize(font, 12);
+		ChFontDrawText(canv, font, status_text, VIEW_X + 8, PAD_Y + 16, 12, 0xFFFFFFFF);
 	}
+	ChWindowUpdate(mainWin, VIEW_X, PAD_Y, view_w, view_h, false, true);
+}
 
-	if (video_track < 0) {
-		printf("no H.264 track \n");
-		MP4D_close(&mp4);
-		fclose(mf.f);
-		return;
+/* ---- window events ---- */
+
+static void window_close(ChWindow* win, ChWinGlobalControl* ctl) {
+	(void)ctl;
+	quit = true;
+	ChWindowCloseWindow(win);
+}
+
+static void toggle_pause() {
+	if (!paused) {
+		paused_at = now_us();
+		paused = true;
+	} else {
+		if (start_us)
+			start_us += now_us() - paused_at;
+		paused = false;
 	}
+}
 
-	storage_t h264;
-	if (h264bsdInit(&h264, 0) != 0) {
-		printf("h264bsdInit failed \n");
-		MP4D_close(&mp4);
-		fclose(mf.f);
-		return;
-	}
-
-	MP4D_track_t* vt = &mp4.track[video_track];
-	feed_avcc_params(&h264, vt);
-
-	MP4D_track_t* at = nullptr;
-	if (audio_track >= 0) {
-		at = &mp4.track[audio_track];
-		init_audio_decoder(at);
-	}
-	//uint8_t buf[65536];
-	unsigned v_sample = 0, a_sample = 0;
-
-	uint8_t* video_sample_buf = (uint8_t*)malloc(2 * 1024 * 1024);
-	memset(video_sample_buf, 0, 2 * 1024 * 1024);
-
-	while (v_sample < vt->sample_count || (at && a_sample < at->sample_count)) {
-		bool have_v = v_sample < vt->sample_count;
-		bool have_a = at && a_sample < at->sample_count;
-
-		unsigned v_frame_bytes = 0, v_ts = 0, v_dur = 0;
-		unsigned a_frame_bytes = 0, a_ts = 0, a_dur = 0;
-		MP4D_file_offset_t v_off = 0, a_off = 0;
-
-		if (have_v)
-			v_off = MP4D_frame_offset(&mp4, video_track, v_sample, &v_frame_bytes, &v_ts, &v_dur);
-
-		//if (have_a)
-		//	a_off = MP4D_frame_offset(&mp4, audio_track, a_sample, &a_frame_bytes, &a_ts, &a_dur);
-
-		//bool take_audio = have_a && (!have_v || a_ts <= v_ts + 300);
-
-		//if (take_audio) {
-		/**uint8_t* buf = (uint8_t*)malloc(a_frame_bytes);**/
-		//	if (mp4_read_cb((int64_t)a_off, audio_sample_buffer, a_frame_bytes, &mf) == 0) {
-		//		decode_audio_sample(audio_sample_buffer, a_frame_bytes);
-		//	} else {
-		//		_KePrint("audio sample %d read failed \r\n", a_sample);
-		//	}
-		//free(buf);
-		//	a_sample++;
-		//} else if (have_v) {
-		//uint8_t* buf = (uint8_t*)malloc(v_frame_bytes);
-		if (mp4_read_cb((int64_t)v_off, video_sample_buf, v_frame_bytes, &mf) == 0) {
-			size_t p = 0;
-			while (p + 4 <= v_frame_bytes) {
-				uint32_t nal_len = (video_sample_buf[p] << 24) | (video_sample_buf[p + 1] << 16) |
-								   (video_sample_buf[p + 2] << 8) | video_sample_buf[p + 3];
-				p += 4;
-				if (p + nal_len > v_frame_bytes) {
-					printf("p + nal_len > frame_bytes \n");
-					break;
-				}
-				feed_nal(&h264, video_sample_buf + p, nal_len, 0);
-				p += nal_len;
+static void poll_events() {
+	PostEvent e;
+	memset(&e, 0, sizeof(e));
+	while (_KeFileIoControl(app->postboxfd, POSTBOX_GET_EVENT, &e) != POSTBOX_NO_EVENT) {
+		switch (e.type) {
+		case DEODHAI_REPLY_MOUSE_EVENT:
+			if (e.dword5 == WINDOW_HANDLE_TYPE_NORMAL) {
+				ChWindow* mw = ChGetWindowByHandle(mainWin, e.dword4);
+				ChWindowHandleMouse(mw, e.dword, e.dword2, e.dword3);
 			}
-		} else {
-			_KePrint("sample read failed \r\n");
+			break;
+		case DEODHAI_REPLY_KEY_EVENT:
+			if (e.dword == KEY_SPACE)
+				toggle_pause();
+			break;
+		case DEODHAI_REPLY_FOCUS_CHANGED: {
+			ChWindow* fw = ChGetWindowByHandle(mainWin, e.dword2);
+			ChWindowHandleFocus(fw, e.dword, e.dword2);
+			break;
 		}
-		//free(buf);
-		v_sample++;
+		default:
+			break;
+		}
+		memset(&e, 0, sizeof(e));
 	}
-
-	printf("h264bsd shutdowning \r\n");
-	free(video_sample_buf);
-	//free(audio_sample_buffer);
-	h264bsdShutdown(&h264);
-	MP4D_close(&mp4);
-	fclose(mf.f);
 }
 
-typedef struct _sound_card_list {
-	char name[32];
-	int cardID;
-	struct _sound_card_list* next;
-} aurora_snd_card_list;
+/* sleep until the playback clock reaches t (false: quit meanwhile) */
+static bool wait_until(uint64_t t) {
+	while (!quit) {
+		poll_events();
+		if (paused) {
+			_KeProcessSleep(20);
+			continue;
+		}
+		uint64_t now = clock_us();
+		if (now >= t)
+			return true;
+		uint64_t left = (t - now) / 1000;
+		_KeProcessSleep(left > 10 ? 10 : (left ? (int)left : 1));
+	}
+	return false;
+}
 
-void open_sound() {
-	sound = _KeOpenFile("/dev/sound", FILE_OPEN_READ_ONLY);
+/* ---- video ---- */
 
-	XEFileIOControl ioctl;
-	memset(&ioctl, 0, sizeof(XEFileIOControl));
+/* made with new in main: the C runtime runs no global constructors */
+static VpuDecoder* vpu;
+static uint64_t* sample_us; /* each video sample's time, decode order */
+static unsigned video_samples;
 
-	/* uint_1 holds the millisecond to sleep after
-	* one frame playback */
-	ioctl.uint_1 = 0;
-	ioctl.syscall_magic = AURORA_SYSCALL_MAGIC;
-	/** uint_2 must hold the sound card number to use **/
-	ioctl.uint_2 = -1;
-	int num_card_count = _KeFileIoControl(sound, SOUND_GET_CARD_TOTALNUM, &ioctl);
-	if (num_card_count == 0)
+/* the k-th picture in display order and when it is due */
+static void show_when_due(unsigned k, void (*convert)(void*), void* arg, int cx, int cy, int cw,
+						  int ch) {
+	if (k >= video_samples)
 		return;
-
-	ioctl.uint_1 = num_card_count;
-	aurora_snd_card_list* list =
-		(aurora_snd_card_list*)malloc(sizeof(aurora_snd_card_list) * num_card_count);
-	ioctl.ulong_1 = (uint64_t)list;
-	if (_KeFileIoControl(sound, SOUND_GET_CARD_LIST, &ioctl)) {
-		_KePrint("[init]: failed to get sound card list \r\n");
-		_KePauseThread();
+	uint64_t due = sample_us[k] - sample_us[0];
+	/* the sound sets the clock: wait for it to start (not forever) */
+	if (audio_expected && !audio_live) {
+		uint64_t t0 = now_us();
+		while (!audio_live && audio_expected && !quit && now_us() - t0 < 2000000) {
+			poll_events();
+			_KeProcessSleep(5);
+		}
 	}
-
-	/** just print all card name once **/
-	for (int i = 0; i < num_card_count; i++) {
-		_KePrint("[init]: %s sound is installed, id : %d \r\n", list[i].name, list[i].cardID);
+	clock_start();
+	uint64_t now = clock_us();
+	if (now > due + 50000) { /* late: keep up with the sound */
+		dropped++;
+		return;
 	}
-
-	/** let's use default first sound card here **/
-	ioctl.uint_2 = list->cardID;
-
-	_KeFileIoControl(sound, SOUND_REGISTER_SNDPLR, &ioctl);
+	if (!wait_until(due))
+		return;
+	convert(arg);
+	present(cx, cy, cw, ch);
+	shown++;
+	/* every 10 s of video: how far the picture is from the sound */
+	static uint64_t next_report;
+	if (due >= next_report) {
+		next_report = due + 10000000ULL;
+		int64_t off_ms = ((int64_t)clock_us() - (int64_t)due) / 1000;
+		_KePrint("[vidplr]: %d s: picture %d shown %d ms after its time (%s clock), %d late so far \r\n",
+				 (int)(due / 1000000ULL), (int)k, (int)off_ms, audio_live ? "audio" : "wall", dropped);
+	}
 }
 
-void* audio_thread(void* arg) {
-	open_sound();
+static void vpu_convert(void* arg) {
+	VpuPicture* p = (VpuPicture*)arg;
+	nv12_to_bgra(p->y, p->uv, p->stride, rgb, rgb_w, rgb_h);
+}
 
-	Mp4File mf;
-	mf.f = fopen("/test.mp4", "rb");
-	if (!mf.f) {
-		printf("audio thread: failed to open file \r\n");
-		_KePrint("failed to open file \r\n");
-		_KePauseThread();
-	}
-
-	fseek(mf.f, 0, SEEK_END);
-	int64_t file_size = ftell(mf.f);
-	fseek(mf.f, 0, SEEK_SET);
-
-	MP4D_demux_t mp4;
-	if (!MP4D_open(&mp4, mp4_read_cb, &mf, file_size)) {
-		_KePrint("MP4 failed \r\n");
-		fclose(mf.f);
-		_KePauseThread();
-	}
-
-	int audio_track = -1;
-	for (int i = 0; i < mp4.track_count; i++) {
-		if (mp4.track[i].object_type_indication == MP4_OBJECT_TYPE_AUDIO_ISO_IEC_14496_3) {
-			audio_track = i;
+static int play_vpu(Movie* m, VpuDecoder* dec) {
+	MP4D_track_t* t = &m->mp4.track[m->video];
+	uint8_t* sample = (uint8_t*)malloc(4u << 20);
+	if (!sample)
+		return 0;
+	unsigned out = 0;
+	VpuPicture pic;
+	for (unsigned s = 0; s < t->sample_count && !quit; s++) {
+		unsigned bytes = 0, ts = 0, dur = 0;
+		MP4D_file_offset_t off = MP4D_frame_offset(&m->mp4, m->video, s, &bytes, &ts, &dur);
+		if (bytes > (4u << 20) || mp4_read((int64_t)off, sample, bytes, m->f) != 0)
+			continue;
+		if (!dec->decode(sample, bytes, s))
+			break;
+		while (dec->next(&pic)) {
+			if (rgb_size(pic.stride, (pic.crop_y + pic.height + 1) & ~1))
+				show_when_due(out, vpu_convert, &pic, pic.crop_x, pic.crop_y, pic.width & ~1,
+							  pic.height & ~1);
+			out++;
+		}
+		if (dec->failures() > 30) {
+			_KePrint("[vidplr]: the G1 keeps failing, stopping \r\n");
 			break;
 		}
 	}
-
-	if (audio_track < 0) {
-		printf("no audio track \r\n");
-		MP4D_close(&mp4);
-		fclose(mf.f);
-		_KePauseThread();
+	dec->flush();
+	while (!quit && dec->next(&pic)) {
+		if (rgb_size(pic.stride, (pic.crop_y + pic.height + 1) & ~1))
+			show_when_due(out, vpu_convert, &pic, pic.crop_x, pic.crop_y, pic.width & ~1,
+						  pic.height & ~1);
+		out++;
 	}
+	free(sample);
+	return (int)out;
+}
 
-	MP4D_track_t* at = &mp4.track[audio_track];
-	init_audio_decoder(at);
-	_KePrint("Audio decoder initialized \r\n");
-	printf("decoding audio samples in audio thread \r\n");
+typedef struct {
+	u8* pic;
+	u32 w, h;
+} BsdPicture;
 
-	uint8_t* audio_sample_buffer = (uint8_t*)malloc(64 * 1024);
-	memset(audio_sample_buffer, 0, 64 * 1024);
+static void bsd_convert(void* arg) {
+	BsdPicture* p = (BsdPicture*)arg;
+	i420_to_bgra(p->pic, p->pic + p->w * p->h, p->pic + p->w * p->h + (p->w / 2) * (p->h / 2), (int)p->w,
+				 (int)p->h, rgb);
+}
 
-	const uint64_t rate = at->SampleDescription.audio.samplerate_hz;
-	const uint64_t LEAD_US = 100000;
-	uint64_t frames_out = 0;
-
-	for (unsigned s = 0; s < at->sample_count; s++) {
-		unsigned frame_bytes = 0, ts = 0, dur = 0;
-		MP4D_file_offset_t off = MP4D_frame_offset(&mp4, audio_track, s, &frame_bytes, &ts, &dur);
-
-		if (frame_bytes > 64 * 1024) {
-			printf("audio sample too big: skipping \r\n");
-			continue;
+/* h264bsd: Baseline profile on the CPU */
+static int play_cpu(Movie* m) {
+	MP4D_track_t* t = &m->mp4.track[m->video];
+	storage_t* h264 = (storage_t*)malloc(sizeof(storage_t));
+	if (!h264 || h264bsdInit(h264, 0) != 0)
+		return 0;
+	uint8_t* nalbuf = (uint8_t*)malloc((4u << 20) + 4);
+	uint8_t* sample = (uint8_t*)malloc(4u << 20);
+	unsigned out = 0;
+	u32 pic_id = 0;
+	/* the parameter sets of the avcC first */
+	const void* ps[2][16];
+	int psl[2][16], nps[2] = {0, 0};
+	for (int i = 0; i < 16; i++) {
+		ps[0][i] = MP4D_read_sps(&m->mp4, m->video, i, &psl[0][i]);
+		if (!ps[0][i])
+			break;
+		nps[0]++;
+	}
+	for (int i = 0; i < 16; i++) {
+		ps[1][i] = MP4D_read_pps(&m->mp4, m->video, i, &psl[1][i]);
+		if (!ps[1][i])
+			break;
+		nps[1]++;
+	}
+	for (unsigned s = 0; s <= t->sample_count && !quit; s++) {
+		unsigned bytes = 0, ts = 0, dur = 0;
+		const uint8_t* data;
+		if (s == 0) {
+			/* the avcC's sets as one pseudo sample with 4 byte lengths */
+			unsigned n = 0;
+			for (int k = 0; k < 2; k++)
+				for (int i = 0; i < nps[k]; i++) {
+					uint32_t l = (uint32_t)psl[k][i];
+					sample[n++] = (uint8_t)(l >> 24);
+					sample[n++] = (uint8_t)(l >> 16);
+					sample[n++] = (uint8_t)(l >> 8);
+					sample[n++] = (uint8_t)l;
+					memcpy(sample + n, (void*)ps[k][i], l);
+					n += l;
+				}
+			bytes = n;
+		} else {
+			MP4D_file_offset_t off = MP4D_frame_offset(&m->mp4, m->video, s - 1, &bytes, &ts, &dur);
+			if (bytes > (4u << 20) || mp4_read((int64_t)off, sample, bytes, m->f) != 0)
+				continue;
 		}
-
-		if (mp4_read_cb((int64_t)off, audio_sample_buffer, frame_bytes, &mf) != 0)
-			continue;
-
-		frames_out += decode_audio_sample(audio_sample_buffer, frame_bytes);
-
-		if (!g_audio_start_us)
-			g_audio_start_us = now_us();
-
-		for (;;) {
-			uint64_t queued_us = frames_out * 1000000ULL / rate;
-			uint64_t played_us = now_us() - g_audio_start_us;
-			if (queues_us <= played_us + LEAD_US)
+		data = sample;
+		for (unsigned p = 0; p + 4 <= bytes;) {
+			uint32_t len = ((uint32_t)data[p] << 24) | ((uint32_t)data[p + 1] << 16) |
+						   ((uint32_t)data[p + 2] << 8) | data[p + 3];
+			p += 4;
+			if (!len || len > bytes - p)
 				break;
-			_KeProcessSleep(10);
+			nalbuf[0] = nalbuf[1] = nalbuf[2] = 0;
+			nalbuf[3] = 1;
+			memcpy(nalbuf + 4, (void*)(data + p), len);
+			u32 read = 0;
+			u32 st = h264bsdDecode(h264, nalbuf, len + 4, pic_id++, &read);
+			while (st == H264BSD_HDRS_RDY)
+				st = h264bsdDecode(h264, nalbuf, len + 4, pic_id++, &read);
+			if (st == H264BSD_PIC_RDY) {
+				u32 id, idr, errs;
+				u8* pic;
+				while ((pic = h264bsdNextOutputPicture(h264, &id, &idr, &errs)) != NULL && !quit) {
+					BsdPicture bp = {pic, h264bsdPicWidth(h264) * 16, h264bsdPicHeight(h264) * 16};
+					if (rgb_size((int)bp.w, (int)bp.h))
+						show_when_due(out, bsd_convert, &bp, 0, 0, (int)bp.w, (int)bp.h);
+					out++;
+				}
+			} else if (st == H264BSD_ERROR || st == H264BSD_PARAM_SET_ERROR) {
+				static int errors;
+				if (errors++ < 3)
+					_KePrint("[vidplr]: h264bsd: decode error %d (it decodes Baseline only) \r\n",
+							 (int)st);
+			}
+			p += len;
 		}
-		//_KeProcessSleep(1);
 	}
+	h264bsdShutdown(h264);
+	free(h264);
+	free(nalbuf);
+	free(sample);
+	return (int)out;
+}
 
-	free(audio_sample_buffer);
-	//_KePauseThread();
-	pthread_exit(NULL);
+/* ---- audio ---- */
+
+static int sound_open() {
+	int fd = _KeOpenFile((char*)"/dev/sound", FILE_OPEN_READ_ONLY);
+	if (fd == -1)
+		return -1;
+	XEFileIOControl io;
+	memset(&io, 0, sizeof(io));
+	io.syscall_magic = AURORA_SYSCALL_MAGIC;
+	io.uint_2 = (uint32_t)-1;
+	int cards = _KeFileIoControl(fd, SOUND_GET_CARD_TOTALNUM, &io);
+	if (cards <= 0)
+		return fd;
+	typedef struct _card_ {
+		char name[32];
+		int cardID;
+		struct _card_* next;
+	} Card;
+	Card* list = (Card*)malloc(sizeof(Card) * (size_t)cards);
+	memset(&io, 0, sizeof(io));
+	io.syscall_magic = AURORA_SYSCALL_MAGIC;
+	io.uint_1 = (uint32_t)cards;
+	io.ulong_1 = (uint64_t)list;
+	if (list && _KeFileIoControl(fd, SOUND_GET_CARD_LIST, &io) == 0)
+		io.uint_2 = (uint32_t)list[0].cardID;
+	else
+		io.uint_2 = (uint32_t)-1;
+	io.uint_1 = 0;
+	_KeFileIoControl(fd, SOUND_REGISTER_SNDPLR, &io);
+	free(list);
+	return fd;
+}
+
+/* PCM to 48 kHz stereo 16 bit in 1024 frame blocks */
+typedef struct {
+	int fd;
+	int rate, chans;
+	uint32_t pos;	 /* source position, 16.16, of the next output frame */
+	int16_t last[2]; /* the source frame before this block */
+	int16_t block[2048];
+	int fill;
+	uint64_t frames;
+} Resampler;
+
+static void resample_out(Resampler* r) {
+	uint64_t t0 = now_us();
+	_KeWriteFile(r->fd, r->block, sizeof(r->block));
+	uint64_t t1 = now_us();
+	r->frames += 1024;
+	r->fill = 0;
+	uint64_t written = r->frames * 1000000ULL / AUDIO_RATE;
+	if (!audio_live) {
+		/* the first block: the card starts on it right away */
+		audio_anchor_us = 0;
+		audio_anchor_at = t0;
+		audio_written_us = written;
+		audio_live = true;
+		return;
+	}
+	audio_written_us = written;
+	if (t1 - t0 > 3000) {
+		/* the write waited for room: the queue is full, so the card has
+		 * played everything but the queued blocks */
+		uint64_t queued = AUDIO_QUEUE_PERIODS * 1024ULL * 1000000ULL / AUDIO_RATE;
+		audio_anchor_us = written > queued ? written - queued : 0;
+		audio_anchor_at = t1;
+	}
+}
+
+static void resample(Resampler* r, const int16_t* in, int frames) {
+	if (r->rate == 48000) {
+		for (int i = 0; i < frames && !quit; i++) {
+			int16_t l = in[i * r->chans], rr = r->chans > 1 ? in[i * r->chans + 1] : l;
+			r->block[r->fill * 2] = l;
+			r->block[r->fill * 2 + 1] = rr;
+			if (++r->fill == 1024)
+				resample_out(r);
+		}
+		return;
+	}
+	/* linear interpolation between neighbouring frames */
+	uint32_t step = (uint32_t)(((uint64_t)r->rate << 16) / 48000);
+	while (!quit) {
+		uint32_t i = r->pos >> 16, frac = r->pos & 0xFFFF;
+		if ((int)i >= frames)
+			break;
+		int16_t a[2], b[2];
+		for (int c = 0; c < 2; c++) {
+			int sc = c < r->chans ? c : 0;
+			a[c] = i == 0 ? r->last[c] : in[(i - 1) * r->chans + sc];
+			b[c] = in[i * r->chans + sc];
+		}
+		for (int c = 0; c < 2; c++)
+			r->block[r->fill * 2 + c] = (int16_t)(a[c] + (((int32_t)(b[c] - a[c]) * (int32_t)frac) >> 16));
+		if (++r->fill == 1024)
+			resample_out(r);
+		r->pos += step;
+	}
+	r->pos -= (uint32_t)frames << 16;
+	for (int c = 0; c < 2; c++)
+		r->last[c] = in[(frames - 1) * r->chans + (c < r->chans ? c : 0)];
+}
+
+static void* audio_thread(void* arg) {
+	(void)arg;
+	Movie m;
+	if (!movie_open(&m, path) || m.audio < 0) {
+		movie_close(&m);
+		audio_expected = false;
+		return NULL;
+	}
+	MP4D_track_t* at = &m.mp4.track[m.audio];
+	HAACDecoder aac = AACInitDecoder();
+	AACFrameInfo fi;
+	memset(&fi, 0, sizeof(fi));
+	fi.nChans = (int)at->SampleDescription.audio.channelcount;
+	fi.sampRateCore = (int)at->SampleDescription.audio.samplerate_hz;
+	fi.profile = AAC_PROFILE_LC;
+	AACSetRawBlockParams(aac, 0, &fi);
+	static Resampler r;
+	memset(&r, 0, sizeof(r));
+	r.fd = sound_open();
+	if (r.fd == -1) {
+		_KePrint("[vidplr]: no /dev/sound, playing without sound \r\n");
+		audio_expected = false;
+		return NULL;
+	}
+	r.rate = fi.sampRateCore ? fi.sampRateCore : 48000;
+	_KePrint("[vidplr]: audio: AAC %d Hz, %d channels \r\n", r.rate, fi.nChans);
+	uint8_t* buf = (uint8_t*)malloc(64 * 1024);
+	static int16_t pcm[2048 * 2];
+	for (unsigned s = 0; s < at->sample_count && !quit; s++) {
+		while (paused && !quit)
+			_KeProcessSleep(20);
+		unsigned bytes = 0, ts = 0, dur = 0;
+		MP4D_file_offset_t off = MP4D_frame_offset(&m.mp4, m.audio, s, &bytes, &ts, &dur);
+		if (bytes > 64 * 1024 || mp4_read((int64_t)off, buf, bytes, m.f) != 0)
+			continue;
+		unsigned char* in = buf;
+		int left = (int)bytes;
+		while (left > 0 && !quit) {
+			if (AACDecode(aac, &in, &left, pcm) != ERR_AAC_NONE)
+				break;
+			AACFrameInfo info;
+			AACGetLastFrameInfo(aac, &info);
+			if (info.nChans < 1)
+				break;
+			r.chans = info.nChans;
+			if (info.sampRateOut)
+				r.rate = info.sampRateOut;
+			clock_start();
+			resample(&r, pcm, info.outputSamps / info.nChans);
+		}
+	}
+	if (r.fill)
+		resample_out(&r);
+	/* the sound is over: the pictures left run on the wall clock */
+	if (audio_live) {
+		start_us = now_us() - audio_clock();
+		audio_live = false;
+	}
+	audio_expected = false;
+	free(buf);
+	AACFreeDecoder(aac);
+	movie_close(&m);
+	return NULL;
+}
+
+/* ---- the window ---- */
+
+static void window_size(int vw, int vh) {
+	int sw = 0, sh = 0;
+	int fd = _KeOpenFile((char*)"/dev/graph", FILE_OPEN_READ_ONLY);
+	if (fd >= 0) {
+		XEFileIOControl io;
+		memset(&io, 0, sizeof(io));
+		io.syscall_magic = AURORA_SYSCALL_MAGIC;
+		_KeFileIoControl(fd, SCREEN_GETWIDTH, &io);
+		sw = (int)io.uint_1;
+		memset(&io, 0, sizeof(io));
+		io.syscall_magic = AURORA_SYSCALL_MAGIC;
+		_KeFileIoControl(fd, SCREEN_GETHEIGHT, &io);
+		sh = (int)io.uint_1;
+		_KeCloseFile(fd);
+	}
+	int max_w = sw > 0 ? sw - 80 : 960, max_h = sh > 0 ? sh - 120 : 540;
+	if (max_w > 1280)
+		max_w = 1280;
+	if (max_h > 720)
+		max_h = 720;
+	if (vw <= 0 || vh <= 0) {
+		vw = 640;
+		vh = 360;
+	}
+	view_w = vw;
+	view_h = vh;
+	if (view_w > max_w) {
+		view_h = (int)((int64_t)view_h * max_w / view_w);
+		view_w = max_w;
+	}
+	if (view_h > max_h) {
+		view_w = (int)((int64_t)view_w * max_h / view_h);
+		view_h = max_h;
+	}
+	if (view_w < 160)
+		view_w = 160;
+	if (view_h < 90)
+		view_h = 90;
 }
 
 int main(int argc, char* argv[]) {
-	printf("videoplayer started :%d\r\n", argc);
-
+	if (argc > 1 && argv[1] && argv[1][0])
+		path = argv[1];
 	app = ChitralekhaStartApp(argc, argv);
-	mainWin =
-		ChCreateWindow(app, WINDOW_FLAG_MOVABLE, "Video Player", 400, 480 / 2 - 400 / 2, 700, 500);
 
+	Movie m;
+	bool opened = movie_open(&m, path);
+	int vw = 0, vh = 0;
+	if (opened && m.video >= 0) {
+		vw = (int)m.mp4.track[m.video].SampleDescription.video.width;
+		vh = (int)m.mp4.track[m.video].SampleDescription.video.height;
+	}
+	window_size(vw, vh);
+	mainWin = ChCreateWindow(app, WINDOW_FLAG_MOVABLE, (char*)"Video Player", 120, 60,
+							 view_w + 2 * VIEW_X, view_h + PAD_Y + 1);
+	mainWin->color = 0xFF000000;
+	for (int i = 0; i < mainWin->GlobalControls->pointer; i++) {
+		ChWinGlobalControl* ctl = (ChWinGlobalControl*)list_get_at(mainWin->GlobalControls, i);
+		if (ctl->type == WINDOW_GLOBAL_CONTROL_CLOSE) {
+			ctl->ChGlobalActionEvent = window_close;
+			break;
+		}
+	}
+	font = ChInitialiseFont((char*)CALIBRI);
 	ChWindowPaint(mainWin);
 
-	pthread_t thr;
-	pthread_create(&thr, NULL, audio_thread, NULL);
-
-	play_video("/test.mp4");
-	while (1) {
-		_KePauseThread();
+	if (!opened || m.video < 0) {
+		_KePrint("[vidplr]: %s: %s \r\n", path, opened ? "no H.264 track" : "cannot open");
+		snprintf(status_text, sizeof(status_text), "%s: %s", path,
+				 opened ? "no H.264 video" : "cannot open");
+		if (font)
+			ChFontDrawText(mainWin->canv, font, status_text, VIEW_X + 8, PAD_Y + 20, 12, 0xFFFFFFFF);
+		ChWindowUpdate(mainWin, 0, 0, view_w + 2 * VIEW_X, view_h + PAD_Y + 1, true, true);
+		while (!quit) {
+			poll_events();
+			_KeProcessSleep(50);
+		}
+		return 0;
 	}
 
+	/* every video sample's time (decode order: ascending) */
+	MP4D_track_t* vt = &m.mp4.track[m.video];
+	video_samples = vt->sample_count;
+	sample_us = (uint64_t*)malloc(sizeof(uint64_t) * (video_samples ? video_samples : 1));
+	uint32_t scale = vt->timescale ? vt->timescale : 90000;
+	for (unsigned s = 0; s < video_samples; s++) {
+		unsigned bytes, ts = 0, dur;
+		MP4D_frame_offset(&m.mp4, m.video, s, &bytes, &ts, &dur);
+		sample_us[s] = (uint64_t)ts * 1000000ULL / scale;
+	}
+
+	/* the decoder: the G1 when it decodes, h264bsd otherwise */
+	const uint8_t* sps[16];
+	const uint8_t* pps[16];
+	int sps_len[16], pps_len[16], nsps = 0, npps = 0;
+	while (nsps < 16 && (sps[nsps] = (const uint8_t*)MP4D_read_sps(&m.mp4, m.video, nsps, &sps_len[nsps])))
+		nsps++;
+	while (npps < 16 && (pps[npps] = (const uint8_t*)MP4D_read_pps(&m.mp4, m.video, npps, &pps_len[npps])))
+		npps++;
+	const char* why = "";
+	vpu = new VpuDecoder();
+	bool hw = vpu && vpu->open(sps, sps_len, nsps, pps, pps_len, npps, &why);
+	_KePrint("[vidplr]: %s: %dx%d, %d samples, decoding on %s \r\n", path, vw, vh, (int)video_samples,
+			 hw ? "the VPU (G1)" : "the CPU (h264bsd)");
+	if (!hw)
+		_KePrint("[vidplr]: no VPU: %s \r\n", why);
+	snprintf(status_text, sizeof(status_text), "%dx%d  %s", vw, vh, hw ? "VPU" : "CPU");
+
+	pthread_t audio;
+	bool has_audio = m.audio >= 0;
+	if (has_audio) {
+		audio_expected = true;
+		pthread_create(&audio, NULL, audio_thread, NULL);
+	}
+
+	uint64_t t0 = now_us();
+	int pictures = hw ? play_vpu(&m, vpu) : play_cpu(&m);
+	uint64_t secs = (now_us() - t0) / 1000000ULL;
+	_KePrint("[vidplr]: %d pictures, %d shown, %d late, %d s \r\n", pictures, shown, dropped, (int)secs);
+	if (vpu)
+		vpu->close();
+	movie_close(&m);
+	while (!quit) {
+		poll_events();
+		_KeProcessSleep(50);
+	}
 	return 0;
 }

@@ -211,4 +211,89 @@
 [Color]muga|
 [Name]fontdemo|
 [Kicker]READ|
-[Deck]one line, eight scripts>
+[Deck]one line, eight scripts}
+
+{[Title]3D Scene|
+[Icon]/icons/gearl.bmp|
+[Param]Null|
+[App]/glscene.exe|
+[Size]M|
+[Color]deep|
+[Name]glscene|
+[Kicker]PLAY|
+[Deck]OpenGL ES 1.1, moving}
+
+{[Title]Video Player|
+[Icon]/icons/medial.bmp|
+[Param]Null|
+[App]/vidplr.exe|
+[Size]M|
+[Color]deep|
+[Name]vidplr|
+[Kicker]WATCH|
+[Deck]H.264 on the VPU, AAC}
+
+{[Title]Android NDK|
+[Icon]/icons/terml.bmp|
+[Param]Null|
+[App]/ndkdemo.elf|
+[Size]M|
+[Color]muga|
+[Name]ndkdemo|
+[Kicker]TRY|
+[Deck]bionic + linker64 in a window}
+
+{[Title]Java on ART|
+[Icon]/icons/gearl.bmp|
+[Param]xeneva.demo.JavaDemo|
+[App]/artrun.elf|
+[Size]M|
+[Color]deep|
+[Name]javademo|
+[Kicker]JAVA|
+[Deck]Android's runtime, XenevaOS window}
+{[Title]Android Paint|
+[Icon]/icons/gearl.bmp|
+[Param]xeneva.apphost.AppHost /apps/EasterEgg.apk paint.PaintActivity|
+[App]/apprun.elf|
+[Size]M|
+[Color]deep|
+[Name]apkpaint|
+[Kicker]APK|
+[Deck]A real Android app, drawn by Android}
+{[Title]Clock|
+[Icon]/icons/clockl.bmp|
+[Param]xeneva.apphost.AppHost /apps/DeskClock.apk DeskClock|
+[App]/apprun.elf|
+[Size]M|
+[Color]deep|
+[Name]apkclock|
+[Kicker]APK|
+[Deck]AOSP Clock, unmodified APK}
+{[Title]Android Music|
+[Icon]/icons/medial.bmp|
+[Param]xeneva.apphost.AppHost /apps/Music.apk AudioPreview --view /music|
+[App]/apprun.elf|
+[Size]M|
+[Color]deep|
+[Name]apkmusic|
+[Kicker]APK|
+[Deck]AOSP Music, plays /music on XenevaOS sound}
+{[Title]Gallery|
+[Icon]/icons/galleryl.bmp|
+[Param]xeneva.apphost.AppHost /apps/Gallery.apk SplashActivity|
+[App]/apprun.elf|
+[Size]M|
+[Color]deep|
+[Name]gallery|
+[Kicker]APK|
+[Deck]Fossify Gallery: photos from all of XenevaOS storage}
+{[Title]Screenshot|
+[Icon]/icons/shotl.bmp|
+[Param]Null|
+[App]/scrnshot.exe|
+[Size]M|
+[Color]ink|
+[Name]screenshot|
+[Kicker]CAPTURE|
+[Deck]freeze, crop, save a PNG>

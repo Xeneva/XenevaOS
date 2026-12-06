@@ -52,7 +52,8 @@ enum blk_map_id {
 	IMX8MP_HDMIBLK_PD_TRNG,
 	IMX8MP_HDMIBLK_PD_HDMI_TX,
 	IMX8MP_HDMIBLK_PD_HDMI_TX_PHY,
-	IMX8MP_HDMIBLK_PD_HRV
+	IMX8MP_HDMIBLK_PD_HRV,
+	IMX8MP_HSIOBLK_PD_USB
 };
 
 
@@ -67,4 +68,13 @@ extern int imx8mp_blkctl_powerup(uint32_t id);
 extern int imx8mp_blkctrl_release_reset(uint32_t id);
 
 extern int hdmi_parent_bus_callback(BordoisilaPower* power);
+extern int media_parent_bus_callback(BordoisilaPower* power);
+extern int hsio_parent_bus_callback(BordoisilaPower* power);
+extern int vpu_parent_bus_callback(BordoisilaPower* power);
+
+/* VPU blk-ctrl core bits (BLK_SFT_RSTN / BLK_CLK_EN) */
+#define IMX8MP_VPUBLK_G2 (1u << 0)
+#define IMX8MP_VPUBLK_G1 (1u << 1)
+#define IMX8MP_VPUBLK_VC8000E (1u << 2)
+extern int imx8mp_vpublk_reset(uint32_t core_mask, bool assert);
 #endif

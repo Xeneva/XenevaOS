@@ -133,16 +133,31 @@ XEFile* XEOpenAndReadFile(EFI_HANDLE ImageHandle, CHAR16* Filename) {
 		return 0;
 	}
 
-	void* readBuff = (void*)Buffer;
-	UINTN bytesRead = FileSize;
-	Status = File->Read(File, &bytesRead, readBuff);
-	if (EFI_ERROR(Status) || bytesRead != FileSize) {
-		XEGuiPrint("Failed to read file \n");
-		gBS->FreePages(Buffer, PageCount);
-		File->Close(File);
-		Root->Close(Root);
-		return 0;
+	/* In pieces: one Read of a large file (the root file system, hundreds
+	 * of MiB from an SD card) runs longer than U-Boot's hardware watchdog
+	 * allows (60 s on the Verdin), and U-Boot services it only between
+	 * operations -- Stall (udelay) does. A dot per piece shows progress. */
+	const UINTN chunk = 16u * 1024u * 1024u;
+	UINTN done = 0;
+	bool dots = FileSize > 4 * chunk;
+	while (done < FileSize) {
+		UINTN want = FileSize - done < chunk ? FileSize - done : chunk;
+		UINTN got = want;
+		Status = File->Read(File, &got, (void*)((uint8_t*)Buffer + done));
+		if (EFI_ERROR(Status) || got != want) {
+			XEGuiPrint("Failed to read file \n");
+			gBS->FreePages(Buffer, PageCount);
+			File->Close(File);
+			Root->Close(Root);
+			return 0;
+		}
+		done += got;
+		gBS->Stall(10); /* lets U-Boot service the watchdog */
+		if (dots)
+			XEPrintf(const_cast<wchar_t*>(L"."));
 	}
+	if (dots)
+		XEPrintf(const_cast<wchar_t*>(L"\r\n"));
 
 	xefile = (XEFile*)XEAllocatePool(sizeof(XEFile));
 	if (!xefile) {

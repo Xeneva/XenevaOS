@@ -45,7 +45,7 @@ if [ "${BUILD_USER_APPS:-0}" -eq 1 ]; then
     APPS=(
         Init DeodhaiXR Terminal Namdapha XELnch
         Calender Calculator Files Control XEShell XENotes XEPaints XESheets
-        Clipd dcltest glimpse Phulbari Camera
+        Clipd dcltest glimpse Phulbari Camera Screenshot
     )
     if [ "${NO_AUDIO:-0}" -eq 0 ]; then
         APPS+=(DeodhaiAudio AudioPlayer Piano)
@@ -88,6 +88,7 @@ if [ "${BUILD_USER_APPS:-0}" -eq 1 ]; then
     cp -f ../../Process/XEPaints/xepaints.exe     ../../Resources/resources/
     cp -f ../../Process/XESheets/xesheets.exe     ../../Resources/resources/
     cp -f ../../Process/Clipd/clipd.exe           ../../Resources/resources/
+    cp -f ../../Process/Screenshot/scrnshot.exe   ../../Resources/resources/
     cp -f ../../Process/dcltest/dcltest.exe       ../../Resources/resources/
     cp -f ../../Process/XEShell/xesh.exe          ../../Resources/resources/
     cp -f ../../Process/NETMngr/netmngr.exe       ../../Resources/resources/

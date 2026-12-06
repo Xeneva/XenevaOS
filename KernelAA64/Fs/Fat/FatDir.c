@@ -224,8 +224,9 @@ create_dir_slot:
 			}
 		}
 
-		parent_clust = FatReadFAT(fsys, parent_clust);
-		if (FAT_IS_EOC(parent_clust) || parent_clust < 2)
+		/* the next cluster, or a new one when every entry is taken */
+		parent_clust = FatDirNextCluster(fsys, parent_clust);
+		if (!parent_clust)
 			break;
 	}
 
@@ -362,6 +363,10 @@ int FatDirectoryRead(AuVFSNode* fs, AuVFSNode* dir, AuDirectoryEntry* dirent) {
 		return -1;
 	memset(dirent->filename, 0, 32);
 	FatFS* fatfs = (FatFS*)fs->device;
+	/* a long name's 0x0F entries come just before its short entry, so they
+	 * are passed within this call */
+	FatLfnName lfn;
+	FatLfnReset(&lfn);
 
 	uint32_t spc = fatfs->__SectorPerCluster ? fatfs->__SectorPerCluster : 1;
 	uint32_t per_sector = fatfs->__BytesPerSector / sizeof(FatDir);
@@ -415,6 +420,12 @@ int FatDirectoryRead(AuVFSNode* fs, AuVFSNode* dir, AuDirectoryEntry* dirent) {
 
 		if (dir_->filename[0] == 0xE5 || dir_->filename[0] == 0x05 ||
 			dir_->filename[0] == 0xFF) {
+			FatLfnReset(&lfn);
+			dirent->index = index + 1;
+			continue;
+		}
+		if (dir_->attrib == FAT_ATTRIBUTE_LONG_NAME) {
+			FatLfnFeed(&lfn, (const uint8_t*)dir_);
 			dirent->index = index + 1;
 			continue;
 		}
@@ -427,7 +438,23 @@ int FatDirectoryRead(AuVFSNode* fs, AuVFSNode* dir, AuDirectoryEntry* dirent) {
 			continue;
 		}
 
-		FatFromDosToFilename(dirent->filename, (char*)dir_->filename);
+		const char* long_name = FatLfnTake(&lfn, dir_->filename);
+		if (long_name && strlen(long_name) < 32)
+			strcpy(dirent->filename, long_name);
+		else {
+			FatFromDosToFilename(dirent->filename, (char*)dir_->filename);
+			/* Windows NT's case bits (mtools writes them): a lower case
+			 * name or extension stored in the short entry */
+			bool lower_base = (dir_->reserved & 0x08) != 0, lower_ext = (dir_->reserved & 0x10) != 0;
+			bool in_ext = false;
+			for (char* c = dirent->filename; *c; c++) {
+				if (*c == '.')
+					in_ext = true;
+				else if (*c >= 'A' && *c <= 'Z' && (in_ext ? lower_ext : lower_base))
+					*c += 32;
+			}
+		}
+		FatLfnReset(&lfn);
 		dirent->size = dir_->file_size;
 		dirent->time = dir_->time_created;
 		dirent->date = dir_->date_created;

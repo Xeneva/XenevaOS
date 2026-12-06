@@ -30,6 +30,9 @@
 **/
 
 #include <process.h>
+#ifdef ARCH_ARM64
+#include <Hal/linux_proc.h>
+#endif
 #include <aucon.h>
 #include <Mm/vmmngr.h>
 #include <Mm/kmalloc.h>
@@ -448,6 +451,11 @@ void AuProcessExit(AuProcess* proc, bool schedulable) {
 		UARTDebugOut("[aurora]: process : %s cannot exit \r\n", proc->name);
 		return;
 	}
+
+#ifdef ARCH_ARM64
+	/* a Linux guest's parent may collect its status (wait4) */
+	AuLinuxProcessGone(proc);
+#endif
 
 	/* Stop other threads before releasing their process-wide resources. */
 	AuThread* current = AuGetCurrentThread();

@@ -59,6 +59,13 @@ static xhci_device_t xhci_devices[XHCI_MAX_DEVICES];
 
 /* bus address of CPU physical 0 (xhci.h) */
 uint64_t xhci_dma_offset;
+/* highest CPU physical address the controller reaches, 0: anywhere */
+uint64_t xhci_dma_limit;
+
+/* pages the controller can reach: below xhci_dma_limit when there is one */
+static uint64_t xhci_pages(uint32_t pages, uint32_t align) {
+	return AuPmmngrAllocPages(pages, align, xhci_dma_limit, AURORA_PAGE_KERNEL);
+}
 
 /* ------------------------------------------------------------------
  * Time helpers (usb.h names, shared with the class drivers)
@@ -151,7 +158,7 @@ static void xhci_cmd_release() {
  * @return its virtual address, NULL when out of memory
  */
 volatile uint8_t* xhci_alloc_page(uint64_t* phys) {
-	uint64_t p = AuPmmngrAllocPage(AURORA_PAGE_KERNEL);
+	uint64_t p = xhci_pages(1, 1);
 	if (p == PMM_INVALID_PHYS)
 		return NULL;
 	volatile uint8_t* v = (volatile uint8_t*)AuMapMMIO(p, 1);
@@ -197,11 +204,23 @@ static int ring_init(xhci_ring_t* r) {
 
 /* link back to the start of the ring from the current enqueue slot */
 static void ring_wrap(xhci_ring_t* r) {
+	uint32_t old_cycle = r->cycle ? TRB_CYCLE : 0;
+	/* a link placed early (ring_reserve: the next TD did not fit) leaves
+	 * the slots after it holding TRBs from two laps ago, whose cycle bit is
+	 * the one the next lap uses: the controller would take the first of
+	 * them for a new TD and run it (it swallowed a mass storage CSW). Give
+	 * them this lap's cycle bit, which the next lap reads as "not yet
+	 * queued" */
+	for (uint32_t i = r->enqueue + 1; i < XHCI_RING_TRBS; i++) {
+		r->trbs[i].param = 0;
+		r->trbs[i].status = 0;
+		r->trbs[i].control = TRB_TYPE(TRB_NOOP_XFER) | old_cycle;
+	}
 	volatile xhci_trb_t* link = &r->trbs[r->enqueue];
 	link->param = r->phys;
 	link->status = 0;
 	dsb();
-	link->control = TRB_TYPE(TRB_LINK) | TRB_TC | (r->cycle ? TRB_CYCLE : 0);
+	link->control = TRB_TYPE(TRB_LINK) | TRB_TC | old_cycle;
 	r->enqueue = 0;
 	r->cycle ^= 1;
 }
@@ -389,6 +408,56 @@ static void xhci_recover_endpoint(xhci_device_t* d, uint32_t dci) {
 	ep->done = 0;
 }
 
+/* endpoint context word 0, bits 2..0 */
+#define EP_STATE_MASK	 7u
+#define EP_STATE_RUNNING 1u
+#define EP_STATE_HALTED	 2u
+
+static inline uint32_t xhci_ep_state(xhci_device_t* d, uint32_t dci) {
+	return out_ctx(d, dci)[0] & EP_STATE_MASK;
+}
+
+/**
+ * @brief xhci_reset_toggle -- the host side of a cleared endpoint halt:
+ * after CLEAR_FEATURE(ENDPOINT_HALT) the device starts again at DATA0 /
+ * sequence 0, and the controller has to as well, or the next transfer is
+ * taken for a retransmission and dropped, and every later one with it.
+ * A halted endpoint gets Reset Endpoint (4.6.8). One that did not halt
+ * (stopped after a timeout) refuses that, so it is stopped and dropped and
+ * added back by Configure Endpoint, which also starts it at sequence 0
+ * (4.6.6); its ring and dequeue pointer stay.
+ */
+static void xhci_reset_toggle(xhci_device_t* d, uint32_t dci) {
+	xhci_ep_t* ep = &d->ep[dci];
+	if (xhci_ep_state(d, dci) == EP_STATE_HALTED) {
+		xhci_recover_endpoint(d, dci);
+		return;
+	}
+	if (xhci_ep_state(d, dci) == EP_STATE_RUNNING)
+		xhci_command(d->hc, 0, TRB_TYPE(TRB_STOP_EP) | TRB_SLOT(d->slot) | TRB_EP(dci), NULL);
+
+	in_ctx_clear(d);
+	in_ctx(d, 0)[0] = (1u << dci);			  /* drop */
+	in_ctx(d, 0)[1] = (1u << 0) | (1u << dci); /* add, and the slot */
+	volatile uint32_t* slot_in = in_ctx(d, 1);
+	volatile uint32_t* slot_out = out_ctx(d, 0);
+	slot_in[0] = slot_out[0];
+	slot_in[1] = slot_out[1];
+	slot_in[2] = slot_out[2];
+	volatile uint32_t* c = in_ctx(d, dci + 1);
+	volatile uint32_t* o = out_ctx(d, dci);
+	uint64_t deq = ep->ring.phys + ep->ring.enqueue * sizeof(xhci_trb_t);
+	c[0] = o[0] & ~EP_STATE_MASK;
+	c[1] = o[1];
+	c[2] = (uint32_t)deq | ep->ring.cycle;
+	c[3] = (uint32_t)(deq >> 32);
+	c[4] = o[4];
+	dsb();
+	xhci_command(d->hc, d->in_ctx_phys, TRB_TYPE(TRB_CONFIGURE_EP) | TRB_SLOT(d->slot), NULL);
+	ep->pending = 0;
+	ep->done = 0;
+}
+
 /* ------------------------------------------------------------------
  * Controller Abstractio goes here :)
  * ------------------------------------------------------------------ */
@@ -480,7 +549,7 @@ int xhci_hc_init(xhci_hc_t* hc, volatile uint8_t* base, int index) {
 		if (!array || scratch > 512)
 			return USB_EIO;
 		for (uint32_t i = 0; i < scratch; i++) {
-			uint64_t page = AuPmmngrAllocPage(AURORA_PAGE_KERNEL);
+			uint64_t page = xhci_pages(1, 1);
 			if (page == PMM_INVALID_PHYS)
 				return USB_EIO;
 			array[i] = page + xhci_dma_offset;
@@ -562,11 +631,14 @@ int xhci_port_reset(xhci_hc_t* hc, uint32_t port, uint8_t* xspeed) {
 }
 
 /**
- * @brief xhci_address_device -- enable a slot for the device on a root
- * port and let the controller address it
+ * @brief xhci_address_device -- enable a slot for a device and let the
+ * controller address it
+ * @param rt -- where it is: root port, route string through hubs, and for
+ * a low/full speed device behind a high speed hub that hub's TT
  * @return the new device, NULL on failure
  */
-xhci_device_t* xhci_address_device(xhci_hc_t* hc, uint32_t port, uint8_t xspeed) {
+xhci_device_t* xhci_address_device(xhci_hc_t* hc, const xhci_route_t* rt, uint8_t xspeed) {
+	uint32_t port = rt->root_port;
 	xhci_device_t* d = NULL;
 	for (int i = 0; i < XHCI_MAX_DEVICES; i++) {
 		if (!xhci_devices[i].udev.used) {
@@ -586,6 +658,8 @@ xhci_device_t* xhci_address_device(xhci_hc_t* hc, uint32_t port, uint8_t xspeed)
 	d->slot = slot;
 	d->root_port = (uint8_t)port;
 	d->xspeed = xspeed;
+	d->route = *rt;
+	d->hub_ports = 0;
 	/* pages of an earlier device in this entry are reused (hotplug) */
 	for (int i = 0; i < XHCI_EP_COUNT; i++) {
 		xhci_ep_t* ep = &d->ep[i];
@@ -621,8 +695,10 @@ xhci_device_t* xhci_address_device(xhci_hc_t* hc, uint32_t port, uint8_t xspeed)
 
 	in_ctx_clear(d);
 	in_ctx(d, 0)[1] = (1u << 0) | (1u << 1); /* add slot and EP0 */
-	in_ctx(d, 1)[0] = SLOT_SPEED(xspeed) | SLOT_ENTRIES(1);
+	in_ctx(d, 1)[0] = SLOT_ROUTE(rt->route) | SLOT_SPEED(xspeed) | SLOT_ENTRIES(1);
 	in_ctx(d, 1)[1] = SLOT_ROOT_PORT(port);
+	if (rt->tt_slot)
+		in_ctx(d, 1)[2] = SLOT_TT_SLOT(rt->tt_slot) | SLOT_TT_PORT(rt->tt_port);
 	volatile uint32_t* ep0 = in_ctx(d, 2);
 	ep0[1] = EP_CERR(3) | EP_TYPE(EP_TYPE_CONTROL) | EP_MPS(mps0);
 	ep0[2] = (uint32_t)d->ep[1].ring.phys | 1; /* dequeue cycle state */
@@ -643,11 +719,35 @@ xhci_device_t* xhci_address_device(xhci_hc_t* hc, uint32_t port, uint8_t xspeed)
 	d->udev.used = 1;
 	d->udev.address = (uint8_t)(out_ctx(d, 0)[3] & 0xFF);
 	d->udev.speed = xhci_usb_speed(xspeed);
-	d->udev.depth = 0;
+	d->udev.depth = rt->depth;
 	d->udev.mps0 = mps0;
-	d->udev.parent = NULL;
-	d->udev.port = (uint8_t)port;
+	d->udev.parent = rt->parent;
+	d->udev.port = rt->parent ? rt->parent_port : (uint8_t)port;
+	d->udev.split = rt->tt_slot ? 1 : 0;
 	return d;
+}
+
+/**
+ * @brief xhci_hub_update -- tell the controller a device is a hub: number
+ * of ports, and for a high speed hub its TT think time and whether it has
+ * a TT per port (Configure Endpoint with only the slot context, xHCI 4.5.2)
+ */
+int xhci_hub_update(xhci_device_t* d, uint8_t nports, uint8_t tt_think, bool mtt) {
+	in_ctx_clear(d);
+	in_ctx(d, 0)[1] = (1u << 0);
+	volatile uint32_t* slot_in = in_ctx(d, 1);
+	volatile uint32_t* slot_out = out_ctx(d, 0);
+	slot_in[0] = slot_out[0] | SLOT_HUB | (mtt ? SLOT_MTT : 0);
+	slot_in[1] = (slot_out[1] & 0x00FFFFFFu) | SLOT_NUM_PORTS(nports);
+	slot_in[2] = slot_out[2];
+	if (d->xspeed == XHCI_SPEED_HIGH)
+		slot_in[2] = (slot_in[2] & ~(3u << 16)) | SLOT_TT_TIME(tt_think & 3);
+	dsb();
+	int ret =
+		xhci_command(d->hc, d->in_ctx_phys, TRB_TYPE(TRB_CONFIGURE_EP) | TRB_SLOT(d->slot), NULL);
+	if (ret == USB_OK)
+		d->hub_ports = nports;
+	return ret;
 }
 
 /**
@@ -832,6 +932,13 @@ int usb_control_msg(usb_device_t* dev,
 	if (ep->cc != CC_SUCCESS && ep->cc != CC_SHORT_PACKET) {
 		xhci_recover_endpoint(d, 1);
 		return USB_EIO;
+	}
+	/* the device's toggle went back to DATA0: the controller's goes too */
+	if (request_type == (USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_ENDPOINT) &&
+		request == USB_REQ_CLEAR_FEATURE && value == 0 /* ENDPOINT_HALT */) {
+		uint32_t edci = (index & 0xFu) * 2u + ((index & USB_DIR_IN) ? 1u : 0u);
+		if (edci >= 2 && edci < XHCI_EP_COUNT && d->ep[edci].configured && !d->ep[edci].stream)
+			xhci_reset_toggle(d, edci);
 	}
 	uint32_t moved = length;
 	if (ep->short_seen)
@@ -1037,9 +1144,7 @@ static bool xhci_stream_buffers(usb_stream* s) {
 		while (align < block_pages)
 			align <<= 1;
 		for (uint32_t i = 0; i < nblocks; i++) {
-			uint64_t p = block_pages == 1
-							 ? AuPmmngrAllocPage(AURORA_PAGE_KERNEL)
-							 : AuPmmngrAllocPages(block_pages, align, 0, AURORA_PAGE_KERNEL);
+			uint64_t p = xhci_pages(block_pages, block_pages == 1 ? 1 : align);
 			if (!p || p == PMM_INVALID_PHYS) {
 				s->nblocks = i;
 				s->block_pages = block_pages;
@@ -1756,9 +1861,11 @@ int usb_bulk_configure(usb_device_t* dev, const usb_endpoint_desc_t* ep) {
 /* a running endpoint whose TD did not finish: stop it, skip the TD */
 static void xhci_abort_endpoint(xhci_device_t* d, uint32_t dci) {
 	xhci_ep_t* ep = &d->ep[dci];
-	xhci_command(d->hc, 0, TRB_TYPE(TRB_STOP_EP) | TRB_SLOT(d->slot) | TRB_EP(dci), NULL);
-	/* it may have halted meanwhile: a reset is refused when it did not */
-	xhci_command(d->hc, 0, TRB_TYPE(TRB_RESET_EP) | TRB_SLOT(d->slot) | TRB_EP(dci), NULL);
+	if (xhci_ep_state(d, dci) == EP_STATE_RUNNING)
+		xhci_command(d->hc, 0, TRB_TYPE(TRB_STOP_EP) | TRB_SLOT(d->slot) | TRB_EP(dci), NULL);
+	/* it may have halted meanwhile; a reset is refused when it did not */
+	if (xhci_ep_state(d, dci) == EP_STATE_HALTED)
+		xhci_command(d->hc, 0, TRB_TYPE(TRB_RESET_EP) | TRB_SLOT(d->slot) | TRB_EP(dci), NULL);
 	uint64_t deq = ep->ring.phys + ep->ring.enqueue * sizeof(xhci_trb_t);
 	xhci_command(d->hc,
 				 deq | ep->ring.cycle,
@@ -1782,7 +1889,7 @@ int usb_bulk_xfer(
 		dwc2_delay_ms(1);
 	if (!xhci_bulk_va) {
 		uint32_t pages = USB_BULK_MAX / 4096;
-		uint64_t p = AuPmmngrAllocPages(pages, 16, 0, AURORA_PAGE_KERNEL); /* 64 KiB aligned */
+		uint64_t p = xhci_pages(pages, 16); /* 64 KiB aligned */
 		if (!p || p == PMM_INVALID_PHYS) {
 			__atomic_store_n(&xhci_bulk_lock, 0, __ATOMIC_RELEASE);
 			UARTDebugOut("[xhci]: no memory for the bulk transfer buffer \r\n");
@@ -1816,6 +1923,15 @@ int usb_bulk_xfer(
 
 	int ret;
 	if (!xhci_wait_flag(d->hc, &ep->done, (uint64_t)timeout_ms * 1000ULL)) {
+		/* what the controller sees: endpoint state and dequeue pointer
+		 * against what was queued */
+		volatile uint32_t* oc = out_ctx(d, dci);
+		uint32_t fi = (uint32_t)((first - ep->ring.phys) / sizeof(xhci_trb_t));
+		UARTDebugOut("[xhci]: bulk ep %x timed out: state %d deq %x, queued at %d..%d of %x "
+					 "(cycle %d), trb %x/%x/%x, usbsts %x \r\n",
+					 ep_addr, oc[0] & 7, oc[2], fi, ep->ring.enqueue, (uint32_t)ep->ring.phys,
+					 ep->ring.cycle, (uint32_t)ep->ring.trbs[fi].param, ep->ring.trbs[fi].status,
+					 ep->ring.trbs[fi].control, rd32(d->hc->op, XHCI_USBSTS));
 		xhci_abort_endpoint(d, dci);
 		ret = USB_ETIME;
 	} else if (ep->cc == CC_STALL) {

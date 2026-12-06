@@ -1365,7 +1365,14 @@ fi
 # --- Assemble fat.img (ESP) ---
 
 echo "[+] Creating 512MB FAT32 image..."
-dd if=/dev/zero of=fat.img bs=1M count=512
+# the ESP carries initrd2.img: large enough for it (Android's files make it
+# grow past the old fixed 512 MiB)
+esp_mb=512
+if [ -f initrd2.img ]; then
+    esp_mb=$(( $(stat -c %s initrd2.img) / 1048576 + 128 ))
+    [ "$esp_mb" -ge 512 ] || esp_mb=512
+fi
+dd if=/dev/zero of=fat.img bs=1M count="$esp_mb"
 mkfs.vfat fat.img
 
 echo "[+] Copying EFI Bootloader and Kernel via mtools..."
@@ -1471,7 +1478,11 @@ echo "[+] Guest cpus: $qemu_smp (XENEVA_QEMU_SMP=1 for uniprocessor)"
 # virtio-sound-pci device itself is still added, so the guest sees the same
 # audio hardware either way. --axiss
 QEMU_AUDIO_BACKEND="pa"
-if ! qemu-system-aarch64 -audiodev help 2>&1 | grep -qw 'pa'; then
+if [ -n "${XENEVA_QEMU_AUDIO:-}" ]; then
+    # XENEVA_QEMU_AUDIO=wav,path=/tmp/out.wav records what the guest plays
+    QEMU_AUDIO_BACKEND="$XENEVA_QEMU_AUDIO"
+    echo "[+] Audio: backend $QEMU_AUDIO_BACKEND (XENEVA_QEMU_AUDIO)"
+elif ! qemu-system-aarch64 -audiodev help 2>&1 | grep -qw 'pa'; then
     QEMU_AUDIO_BACKEND="none"
     echo "[+] Audio: this QEMU has no 'pa' backend, using 'none' (silent guest sound)."
 fi
@@ -1610,15 +1621,17 @@ else
 fi
 
 # Second virtio-blk drive: the persistent guest data disk (mounted at /data by
-# virtblk.dll). writethrough so host-side data.img is authoritative even
-# though the guest has no block-cache flush path yet. Never recreated
-# implicitly -- only by --force-data-disk. --axiss
+# virtblk.dll). Never recreated implicitly -- only by --force-data-disk. --axiss
+# cache=writeback: every guest write still reaches data.img at once (QEMU
+# pwrites it; host tools see it even if QEMU is killed), only the per-write
+# fsync goes -- writethrough made each 512-byte FAT cluster of a file cost
+# several host fsyncs (a 1 MB screenshot took minutes on a slow host disk).
 if [ "$NO_DATA_DISK" -eq 0 ]; then
     if [ ! -f data.img ]; then
         printf "${STY_RED}[$0]: data.img missing and --no-data-disk not given; this should not happen.${STY_RST}\n"
         exit 1
     fi
-    QEMU_ARGS+=(-drive file=data.img,format=raw,if=none,id=blk1,cache=writethrough)
+    QEMU_ARGS+=(-drive file=data.img,format=raw,if=none,id=blk1,cache=writeback)
     QEMU_ARGS+=(-device virtio-blk-pci,drive=blk1,disable-legacy=on)
     echo "[+] Persistent data disk attached (data.img -> guest /data)."
 fi

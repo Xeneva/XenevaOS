@@ -59,7 +59,10 @@
 #define MSC_CBW_SIG		0x43425355u /* "USBC" */
 #define MSC_CSW_SIG		0x53425355u /* "USBS" */
 #define MSC_CMD_MS		5000
-#define MSC_DATA_MS		20000
+/* a flash stick answers in milliseconds; a stage that takes longer than
+ * this is lost, and every second waited is a second the program reading
+ * the disk (the desktop, at boot) stands still */
+#define MSC_DATA_MS		8000
 #define MSC_READY_MS	15000 /* a disk spinning up, a reader finding its card */
 #define MSC_RETRIES		3
 
@@ -114,6 +117,7 @@ typedef struct msc_dev {
 	uint64_t blocks;
 	volatile int lock;
 	volatile uint8_t gone;
+	uint8_t failed_runs; /* block transfers in a row that failed every retry */
 	int index;
 	char name[28]; /* vendor and product */
 	msc_part_t parts[MSC_MAX_PARTS];
@@ -196,11 +200,29 @@ static int msc_command(msc_dev_t* m, const uint8_t* cb, uint8_t cb_len, bool in,
 			/* BOT 6.7: the device ends the data stage early, the CSW follows */
 			msc_clear_halt(m, in ? m->ep_in : m->ep_out);
 		} else if (r < 0) {
-			UARTDebugOut("[usb-msc]: usb%d: command %x data stage failed (%d) \r\n", m->index, cb[0], r);
+			UARTDebugOut("[usb-msc]: usb%d: command %x (%d bytes) data stage failed (%d) \r\n",
+						 m->index, cb[0], len, r);
 			msc_reset_recovery(m);
 			return r;
-		} else if (moved) {
-			*moved = (uint32_t)r;
+		} else {
+			/* a device that will not do a read may send its CSW where the
+			 * data belongs, short, instead of stalling: that was the CSW,
+			 * there is no other one to wait for */
+			msc_csw_t* early = (msc_csw_t*)data;
+			if (in && (uint32_t)r == sizeof(msc_csw_t) && len != sizeof(msc_csw_t) &&
+				early->sig == MSC_CSW_SIG && early->tag == cbw.tag) {
+				UARTDebugOut("[usb-msc]: usb%d: command %x (%d bytes) skipped the data stage, status %d, "
+							 "residue %d \r\n",
+							 m->index, cb[0], len, early->status, early->residue);
+				if (early->status == 1)
+					return 1; /* refused: REQUEST SENSE says why */
+				/* a phase error, or "passed" although the data never
+				 * arrived (lost on the way, endpoints out of step) */
+				msc_reset_recovery(m);
+				return USB_EIO;
+			}
+			if (moved)
+				*moved = (uint32_t)r;
 		}
 	}
 
@@ -213,8 +235,11 @@ static int msc_command(msc_dev_t* m, const uint8_t* cb, uint8_t cb_len, bool in,
 		msc_clear_halt(m, m->ep_in); /* BOT 6.7.2: one more try for the CSW */
 	}
 	if (r != (int)sizeof(csw) || csw.sig != MSC_CSW_SIG || csw.tag != cbw.tag || csw.status > 1) {
-		UARTDebugOut("[usb-msc]: usb%d: command %x: bad status (%d, status %d) \r\n", m->index, cb[0], r,
-					 csw.status);
+		UARTDebugOut("[usb-msc]: usb%d: command %x (%d bytes, %d moved): bad status (%d, status %d) \r\n",
+					 m->index, cb[0], len, moved ? *moved : 0, r, csw.status);
+		if (r == (int)sizeof(csw))
+			UARTDebugOut("[usb-msc]: usb%d:   CSW sig %x tag %x (sent %x) residue %d \r\n", m->index,
+						 csw.sig, csw.tag, cbw.tag, csw.residue);
 		msc_reset_recovery(m);
 		return r < 0 ? r : USB_EIO;
 	}
@@ -237,7 +262,36 @@ static void msc_sense(msc_dev_t* m, uint8_t* key, uint8_t* asc, uint8_t* ascq) {
 
 /* ---- block transfers ---- */
 
+/* its disks go offline, as on an unplug: whatever reads them gets an error
+ * at once instead of waiting out every retry */
+static void msc_offline(msc_dev_t* m) {
+	m->gone = 1;
+	for (int p = 0; p < m->nparts; p++)
+		if (m->parts[p].vd)
+			AuVDiskSetOnline(m->parts[p].vd, 0);
+}
+
+static int msc_rw_once(msc_dev_t* m, uint64_t lba, uint32_t count, uint8_t* buf, bool write);
+
 static int msc_rw(msc_dev_t* m, uint64_t lba, uint32_t count, uint8_t* buf, bool write) {
+	int r = msc_rw_once(m, lba, count, buf, write);
+	if (r == 0) {
+		m->failed_runs = 0;
+		return 0;
+	}
+	/* one transfer that failed every retry is enough: a stick in that
+	 * state does not come back by itself, and every further access would
+	 * stall its caller (the desktop, Files) for the full timeouts */
+	if (!m->gone && ++m->failed_runs >= 1) {
+		msc_offline(m);
+		UARTDebugOut("[usb-msc]: usb%d stopped answering: its disks are offline, unplug and plug it "
+					 "back in \r\n",
+					 m->index);
+	}
+	return r;
+}
+
+static int msc_rw_once(msc_dev_t* m, uint64_t lba, uint32_t count, uint8_t* buf, bool write) {
 	uint32_t per = USB_BULK_MAX / m->block;
 	while (count) {
 		uint32_t n = count > per ? per : count;
@@ -264,7 +318,13 @@ static int msc_rw(msc_dev_t* m, uint64_t lba, uint32_t count, uint8_t* buf, bool
 			r = msc_command(m, cb, cb_len, !write, buf, len, &moved);
 			if (r == 0 && moved == len)
 				break;
+			UARTDebugOut("[usb-msc]: usb%d: %s of %d blocks at %d: attempt %d failed (%d, %d bytes) \r\n",
+						 m->index, write ? "write" : "read", n, (uint64_t)lba, t + 1, r, moved);
 			if (r == USB_ENODEV)
+				return -1;
+			/* a stage that timed out: the stick has stopped answering,
+			 * retrying only adds the same wait again */
+			if (r == USB_ETIME)
 				return -1;
 			if (r == 1) {
 				uint8_t key, asc, ascq;

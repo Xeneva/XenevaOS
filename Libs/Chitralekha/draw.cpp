@@ -28,6 +28,7 @@
 **/
 
 #include "draw.h"
+#include "chgpu.h"
 #include <stdlib.h>
 #include <math.h>
 #include "_fastcpy.h"
@@ -53,6 +54,11 @@ void ChDrawRect(ChCanvas* canvas, unsigned x, unsigned y, unsigned w, unsigned h
 #ifdef COLOR_BGRA
 	col = ChColorRGBAtoBGRA(col);
 #endif
+	/* large areas on the GPU when this system has one (chgpu.h) */
+	ChGpuSurface s = {canvas->buffer, (int)canvas->canvasWidth, (int)canvas->canvasHeight,
+					  (int)canvas->canvasWidth};
+	if (ChGpuFill(&s, (int)x, (int)y, (int)w, (int)h, col))
+		return;
 	for (unsigned row = 0; row < h; ++row) {
 		uint32_t* dst = canvas->buffer + (uint64_t)(y + row) * canvas->canvasWidth + x;
 		for (unsigned column = 0; column < w; ++column)

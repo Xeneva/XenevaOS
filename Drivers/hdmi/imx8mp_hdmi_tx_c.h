@@ -35,6 +35,18 @@
 #define IMX8MP_HDMI_TX_CONTROLLER_BASE 0x32FD8000
 
 #define DESIGN_ID  0x00
+/* byte registers (reg-io-width 1), 0x7eff bytes: 8 pages */
+#define IMX8MP_HDMI_TX_CONTROLLER_PAGES 8
+#define HDMI_REVISION_ID 0x0001
+#define HDMI_PRODUCT_ID0 0x0002
+#define HDMI_PRODUCT_ID1 0x0003
+#define HDMI_PHY_STAT0   0x3004
+#define HDMI_MC_CLKDIS   0x4001
+/* main controller PHY reset, bit 0 PHYRSTZ, active low: on the 8M Plus
+ * this is the reset of the Samsung PHY core, so its PLL cannot lock
+ * until it reads 1 */
+#define HDMI_MC_PHYRSTZ  0x4005
+#define HDMI_MC_PHYRSTZ_PHYRSTZ 0x01
 #define INTERRUPT  0x100
 
 

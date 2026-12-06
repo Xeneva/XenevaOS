@@ -36,6 +36,8 @@
 #include <Drivers/uart.h>
 #include <process.h>
 #include <dtb.h>
+#include <string.h>
+#include <_null.h>
 #include <Hal/AA64/sched.h>
 #include <Hal/AA64/aa64percpu.h>
 #include <Board/RPI3bp/rpi3bp.h>
@@ -247,8 +249,27 @@ void GICv2MInitialize() {
  * @brief GICVerifyVersion -- getting the version detail
  * inorder to control initialization sequence
  */
+/**
+ * @brief gicdWaitRWP -- GICv3: wait until a GICD_CTLR write took effect
+ */
+static void gicdWaitRWP() {
+	for (int i = 0; i < 1000000; i++) {
+		if (!(gic_inl_((uint64_t*)GICD(__gic), GICD_CTLR) & (1u << 31)))
+			return;
+	}
+	UARTDebugOut("[aurora]: GICD_CTLR.RWP never cleared \r\n");
+}
+
 uint32_t GICVerifyVersion() {
 #ifdef __TARGET_BOARD_QEMU_VIRT__
+	/* mach-virt's default is a GICv2 (GICD_PIDR2 is not readable through
+	 * its 4 KiB frame); -M virt,gic-version=3 says so in the DT */
+	uint32_t* intc = AuDeviceTreeGetNode("intc@");
+	const char* compat = intc ? AuDeviceTreeGetStringProperty(intc, "compatible") : NULL;
+	if (compat && strcmp(compat, "arm,gic-v3") == 0) {
+		UARTDebugOut("[aurora]: using GICv3 (QEMU virt, gic-version=3) \r\n");
+		return GIC_VERSION_3;
+	}
 	return GIC_VERSION_2;
 #elif defined(__TARGET_BUILD_RPI5__)
 	/* BCM2712: GIC-400, a GICv2 with a 4 KiB distributor frame. GICD_PIDR2
@@ -405,6 +426,15 @@ void GICInitialize() {
 	 * path below drives it as is (IGROUPR is RAZ/WI from this side) */
 	__gic.gicDPhys = GIC_DIST;
 	__gic.gicCPhys = GIC_CPU;
+#elif defined(__TARGET_BOARD_IMX8MP_VERDIN_DAHLIA__) || defined(__TARGET_BOARD_IMX8MP_SOC__)
+	/* i.MX8M Plus: GIC-500 (GICv3), distributor + one redistributor
+	 * frame per Cortex-A53, no memory mapped CPU interface. Hard coded:
+	 * the device tree's first "interrupt-controller@" node is the HDMI
+	 * irqsteer, not the GIC. TF-A configures it Secure, every SPI Group 1
+	 * Non-secure, so this kernel sees the Non-secure GICD_CTLR view. */
+	__gic.gicDPhys = GIC_DIST;
+	__gic.gicRPhys = GIC_REDIST;
+	__gic.gicCPhys = 0;
 #endif
 
 	/* if not found, go for device tree , because the kernel might get booted
@@ -516,7 +546,13 @@ skip_:
 
 	/* enable the distributor interface */
 	if (__gic.version >= GIC_VERSION_3) {
-		gic_outl_((uint64_t*)__gic.gicDMMIO, GICD_CTLR, (1u << 5) | (1u << 1));
+		/* bit 4 ARE_NS, bit 1 EnableGrp1A, bit 0 EnableGrp1 in the
+		 * Non-secure view (TF-A boards); in the single security state view
+		 * (QEMU) the same bits are ARE, EnableGrp1, EnableGrp0. Writing
+		 * ARE as 0 while enabling a group, as (1 << 5) | (1 << 1) did in
+		 * the Non-secure view, is UNPREDICTABLE. */
+		gic_outl_((uint64_t*)__gic.gicDMMIO, GICD_CTLR, (1u << 4) | (1u << 1) | (1u << 0));
+		gicdWaitRWP();
 	} else {
 		gic_outl_((uint64_t*)__gic.gicDMMIO, GICD_CTLR, 0x3);
 		isb_flush();
@@ -708,6 +744,8 @@ void GICEnableSPIIRQ(uint32_t irq) {
 		gic_outl_((uint64_t*)GICD(__gic), GICD_CTLR, saved_ctlr & ~0x3u);
 		dsb_sy_barrier();
 		isb_flush();
+		if (__gic.version >= GIC_VERSION_3)
+			gicdWaitRWP();
 		/* Leave the SPI in Group0: this kernel runs Secure and Secure
 		 * IAR reads of Group1 without AckCtl return 1022 (spurious
 		 * storm, no delivery). Do NOT move SPIs to Group1. */
@@ -730,6 +768,8 @@ void GICEnableSPIIRQ(uint32_t irq) {
 		gic_outl_((uint64_t*)GICD(__gic), GICD_CTLR, saved_ctlr);
 		dsb_sy_barrier();
 		isb_flush();
+		if (__gic.version >= GIC_VERSION_3)
+			gicdWaitRWP();
 		GICD_ISENABLER(reg) = (1u << bit);
 		dsb_sy_barrier();
 		isb_flush();

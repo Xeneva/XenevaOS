@@ -35,6 +35,7 @@
 #include <sys/_kefile.h>
 #include <sys/iocodes.h>
 #include <gpusrv.h>
+#include "render.h"
 
 static uint32_t _dirty_count = 0;
 Rect dirtyRect[100];
@@ -216,11 +217,14 @@ void DirtyScreenUpdate(ChCanvas* canvas) {
 	}
 
 	if (!gpu_enabled) {
-		/* Plain RAM copies are cheap; keep per-rect updates and the single
-		 * commit barrier at the presentation boundary. */
+		/* Per-rect updates (a GPU copy for large ones, through the
+		 * renderer) and the single commit barrier at the presentation
+		 * boundary. */
+		DeoRenderBatchBegin();
 		for (uint32_t i = 0; i < valid; i++)
-			ChCanvasScreenUpdate(
+			DeoPresentRect(
 				canvas, dirtyRect[i].x, dirtyRect[i].y, dirtyRect[i].w, dirtyRect[i].h);
+		DeoRenderBatchEnd();
 		ChCanvasScreenCommit();
 		/* No /dev/virtiogpu to flush through here, but the console may
 		 * still be mirrored onto a scanout by the kernel (the vendored

@@ -40,7 +40,9 @@
 #define UART2_STOP_BITS	  1
 #define UART2_PARITY_NONE 0
 
-static uint64_t __imx8mp_uart_base;
+/* Until UARTInitialize maps it, the console is reached through the boot
+ * loader's identity map (0 - 1 GiB Device): the physical UART3 address */
+static uint64_t __imx8mp_uart_base = IMX8MP_UART3_BASE_ADDRESS;
 static inline uint32_t imx8mp_uart_read(uint64_t base) {
 	return *((volatile uint32_t*)base);
 }
@@ -100,7 +102,7 @@ void au_imx8mp_uart_clear_errors() {
  */
 int au_imx8mp_uart_getc() {
 	uint32_t data;
-	while (!(imx8mp_uart_read(IMX8MP_UART_USR2(__imx8mp_uart_base) & USR2_RDR)))
+	while (!(imx8mp_uart_read(IMX8MP_UART_USR2(__imx8mp_uart_base)) & USR2_RDR))
 		;
 
 	data = imx8mp_uart_read(IMX8MP_UART_URXD(__imx8mp_uart_base));
@@ -110,6 +112,22 @@ int au_imx8mp_uart_getc() {
 		return -1;
 	}
 
+	return (int)(data & URXD_RX_DATA);
+}
+
+/**
+ * @brief au_imx8mp_uart_getc_nb -- receive a character if one is
+ * waiting, without blocking
+ * @return the character, or -1 if the RX FIFO is empty or held an error
+ */
+int au_imx8mp_uart_getc_nb() {
+	if (!(imx8mp_uart_read(IMX8MP_UART_USR2(__imx8mp_uart_base)) & USR2_RDR))
+		return -1;
+	uint32_t data = imx8mp_uart_read(IMX8MP_UART_URXD(__imx8mp_uart_base));
+	if (data & URXD_ERR) {
+		au_imx8mp_uart_clear_errors();
+		return -1;
+	}
 	return (int)(data & URXD_RX_DATA);
 }
 

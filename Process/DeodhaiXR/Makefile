@@ -29,11 +29,12 @@ endif
 TARGET = deodxr.elf
 CROSS_COMPILE ?= aarch64-linux-gnu-
 
-INCLUDES = -I../../Libs/XEClib/includes -I../../Libs/XEClib/includes/c++ -I../../BaseHdr -I../../Libs/Chitralekha -I../../Ports/freetype2/include -I../../Libs/OpenXR
+INCLUDES = -I../../Libs/XEClib/includes -I../../Libs/XEClib/includes/c++ -I../../BaseHdr -I../../Libs/Chitralekha -I../../Ports/freetype2/include -I../../Libs/OpenXR -I../../Libs/GLES
 
 CPP_SRCS = alpha.cpp animation.cpp backdirty.cpp clip.cpp compose.cpp cursor.cpp \
            dirty.cpp main.cpp rect.cpp resize.cpp surface.cpp window.cpp keybind.cpp compose3d.cpp paperfly.cpp \
-           paperash.cpp maibradrag.cpp wallpaper.cpp maximize.cpp
+           paperash.cpp maibradrag.cpp wallpaper.cpp maximize.cpp render.cpp shadow.cpp compose3d_gpu.cpp \
+           screenshot.cpp
 ifeq ($(OPENXR),1)
 CPP_SRCS += xr_qemu.cpp xr_present.cpp
 endif
@@ -65,6 +66,7 @@ ifeq ($(TOOLCHAIN), llvm)
     CXXFLAGS = -Wall -Wextra -ffreestanding -fno-stack-protector -fno-stack-check -fno-strict-aliasing \
                -O2 -fno-exceptions -fno-rtti $(LLVM_TARGET) \
 	               $(XE_ARCH_DEFINES) -D__TARGET_BOARD_QEMU_VIRT__ -D_USE_DLMALLOC -D__STDC_LIMIT_MACROS -DTHEME_DEFAULT -DCOLOR_RGBA $(BLEED_FLAGS) $(DIRECT_SCANOUT_FLAGS) $(UNIKERNEL_FLAGS) $(OPENXR_FLAGS) \
+               -DDEO_GLES \
                -Wno-error=incompatible-pointer-types -Wno-error=int-conversion \
                -Wno-implicit-function-declaration -Wno-c++11-narrowing \
                $(INCLUDES)
@@ -93,7 +95,7 @@ all: $(XE_BINDIR)deodxr.exe
 ifeq ($(TOOLCHAIN), llvm)
 $(XE_BINDIR)deodxr.exe: $(OBJS)
 	@echo "Linking deodxr.exe (LLVM)..."
-	$(LD) $(LDFLAGS) $(OBJS) ../../Libs/Chitralekha/$(XE_LIBDIR)libChitralekha.a ../../Libs/XEClib/$(XE_LIBDIR)libXEClib.a -o $@
+	$(LD) $(LDFLAGS) $(OBJS) ../../Libs/GLES/$(XE_LIBDIR)libGLES.a ../../Libs/Chitralekha/$(XE_LIBDIR)libChitralekha.a ../../Libs/XEClib/$(XE_LIBDIR)libXEClib.a -o $@
 else
 $(XE_BINDIR)deodxr.exe: $(TARGET)
 	@echo "Converting ELF to PE32+ (deodxr.exe)..."
@@ -104,9 +106,14 @@ $(TARGET): $(OBJS)
 	$(LD) -nostdlib -T linker.ld $(OBJS) ../../Libs/Chitralekha/$(XE_LIBDIR)libChitralekha.a ../../Libs/XEClib/$(XE_LIBDIR)libXEClib.a -o $@
 endif
 
+# -MMD: every object also records the headers it read (obj/*.d), so a
+# change to a header (the Window struct in window.h, say) rebuilds every
+# file that uses it instead of leaving them on the old layout
 $(OBJDIR)/%.o: %.cpp
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
+	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
+
+-include $(CPP_OBJS:.o=.d)
 
 $(OBJDIR)/%.o: %.s
 	@mkdir -p $(dir $@)

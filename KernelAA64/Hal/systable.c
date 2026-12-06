@@ -29,6 +29,7 @@
 *
 **/
 
+#include <Hal/linux_signal.h>
 #include <Hal/percpu.h>
 #include <Hal/smp.h>
 #include <stdint.h>
@@ -491,6 +492,30 @@ static char* syscall_name[AURORA_MAX_SYSCALL] = {
 extern void set_syscall_retval(uint64_t val);
 extern bool isSyscall();
 extern void modifyx17();
+/*
+ * The XenevaOS calls a Linux guest may make (Hal/linux_abi.c, Linux syscall
+ * numbers LNX_XENEVA_GATE + SYS_*): what it needs to be a client of the
+ * XenevaOS desktop -- its thread id (the postbox address), shared memory
+ * (window buffers) and device control (/dev/postbox). Others are refused.
+ */
+int64_t AuXenevaGateCall(uint32_t n, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4,
+						 int64_t a5) {
+	switch (n) {
+	case SYS_GET_THREAD_ID:
+	case SYS_CREATE_SHARED_MEM:
+	case SYS_OBTAIN_SHARED_MEM:
+	case SYS_UNMAP_SHARED_MEM:
+	case SYS_FILE_IO_CONTROL:
+		break;
+	default:
+		return -38; /* ENOSYS */
+	}
+	syscall_func func = (syscall_func)syscalls[n];
+	if (!func)
+		return -38;
+	return func(a0, a1, a2, a3, a4, a5);
+}
+
 /**
  * @brief AuSyscallHandler -- common system call handler, called by the
  * architecture's syscall entry (AArch64 SVC, x86_64 SYSCALL)
@@ -529,6 +554,11 @@ void AuSyscallHandler(AuRegisters* regs) {
 											   (uint64_t)AU_REGS_LINUX_ARG4(regs),
 											   (uint64_t)AU_REGS_LINUX_ARG5(regs));
 			AU_REGS_LINUX_SET_RETURN(regs, retcode);
+			/* a signal pending for this thread is taken on the way out */
+			/* not when the syscall switched threads (exit, execve, a wait that
+			 * sleeps): regs is then the frame of a thread not running here */
+			if (AuGetCurrentThread() == linux_thr && !(linux_proc->state & PROCESS_STATE_DIED))
+				AuLinuxSignalDeliver(linux_proc, regs);
 			linux_thr->returnFromSyscall = 0;
 			return;
 		}

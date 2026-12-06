@@ -134,7 +134,21 @@ typedef AA64FpFrame AuFpFrame;
 #define AU_REGS_LINUX_ARG3(r)		   ((r)->x3)
 #define AU_REGS_LINUX_ARG4(r)		   ((r)->x4)
 #define AU_REGS_LINUX_ARG5(r)		   ((r)->x5)
-#define AU_REGS_LINUX_SET_RETURN(r, v) AU_REGS_SET_RETURN(r, v)
+/* x0 only: a Linux syscall leaves every other register as it was (x6
+ * included -- rt_sigreturn restores all of them, and compiled code keeps
+ * live values in x6 across a signal) */
+#define AU_REGS_LINUX_SET_RETURN(r, v)                                                             \
+	do {                                                                                           \
+		(r)->x0 = (int64_t)(v);                                                                    \
+	} while (0)
+/* a saved frame's syscall result, by the ABI of the thread it belongs to */
+#define AU_REGS_SET_RETURN_ABI(r, v, linux_abi)                                                    \
+	do {                                                                                           \
+		if (linux_abi)                                                                             \
+			AU_REGS_LINUX_SET_RETURN(r, v);                                                        \
+		else                                                                                       \
+			AU_REGS_SET_RETURN(r, v);                                                              \
+	} while (0)
 
 /* the shared syscall dispatcher (Hal/systable.c) under its AArch64 names */
 #define AuAA64SyscallHandler AuSyscallHandler

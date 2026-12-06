@@ -160,4 +160,11 @@ AU_EXTERN AU_EXPORT uint32_t AuConsoleGetScreenHeight();
 
 AU_EXTERN AU_EXPORT void AuConsoleSetConInfo(uint64_t phys, uint64_t virt, size_t xres, size_t yres);
 
+/*
+* AuConsoleAttachFramebuffer -- late framebuffer for a console that came
+* up on the serial port (display driver loaded from board.cnf). Kernel
+* text goes to both; /dev/graph is published. 0 on success.
+*/
+AU_EXTERN AU_EXPORT int AuConsoleAttachFramebuffer(uint64_t phys, uint64_t virt, uint32_t width, uint32_t height);
+
 #endif

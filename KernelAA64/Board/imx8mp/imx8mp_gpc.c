@@ -177,16 +177,8 @@ int imx8mp_pwr_on(BordoisilaPower* pwr) {
 	}
 
 	if (pwr->res.is_running) {
-		BPrintK(BORDOISILA_WARN, "power domain : %s is already running \r\n");
+		BPrintK(BORDOISILA_WARN, "power domain : %s is already running \r\n", pwr->res.name);
 		return 1;
-	}
-
-	if (pwr->parent_bus_enable) {
-		if (pwr->parent_bus_enable(pwr)) {
-			BPrintK(BORDOISILA_WARN,
-					"parent bus for %s failed to enable itself, proceeding..\r\n",
-					pwr->res.name);
-		}
 	}
 
 	_imx8mp_gpc_pdomain_t* domain = pwr->res.data;
@@ -198,6 +190,18 @@ int imx8mp_pwr_on(BordoisilaPower* pwr) {
 		BPrintK(BORDOISILA_ERROR, "kernel power domain powerup failed in imx8mp_gpc \r\n");
 		return 1;
 	}
+
+	/* the mix is powered: its blk-ctrl can be touched now. Bring up the
+	 * bus clocks and ADB reset there (HDMIMIX: imx8mp_hdmi_bus_init), then
+	 * the bridge handshake can complete. Doing this before the power
+	 * request wrote into an unpowered mix. */
+	if (pwr->parent_bus_enable) {
+		if (pwr->parent_bus_enable(pwr)) {
+			BPrintK(BORDOISILA_WARN, "bus of %s failed to come up, proceeding..\r\n",
+					pwr->res.name);
+		}
+	}
+	imx8mp_gpc_check_hsk(domain->pdomain_id);
 	pwr->res.is_running = true;
 	return 0;
 }
@@ -213,6 +217,10 @@ int imx8mp_pwr_down(BordoisilaPower* pwr) {
  */
 BordoisilaDriverResource* imx8mp_gpc_kernel_resource(char* name, void* data) {
 	BordoisilaPower* pwr = (BordoisilaPower*)kmalloc(sizeof(BordoisilaPower));
+	if (!pwr)
+		return NULL;
+	/* every field not set below (parent_bus_enable!) must read as 0 */
+	memset(pwr, 0, sizeof(BordoisilaPower));
 	strcpy(pwr->res.name, name);
 	pwr->res.res_type = BORDOISILA_DRIVER_RES_POWER;
 	pwr->res.ref_count = 0;
@@ -323,7 +331,11 @@ void imx8mp_gpc_init() {
 							GPC_PGC_CTRL(IMX8MP_PGC_VPUMIX),
 							IMX8MP_VPUMIX_PWRDNREQN,
 							IMX8MP_VPUMIX_PWRDNACKN);
-	imx8mp_gpc_kernel_resource("power_domain_vpumix", &_pdomains[n]);
+	BordoisilaPower* vpu_pwr =
+		(BordoisilaPower*)imx8mp_gpc_kernel_resource("power_domain_vpumix", &_pdomains[n]);
+	/* the VPU blk-ctrl ungates the decoders' clocks for the ADB handshake */
+	if (vpu_pwr)
+		vpu_pwr->parent_bus_enable = vpu_parent_bus_callback;
 	n++;
 
 	IMX8MP_PDOMAIN_REGISTER(n,
@@ -343,7 +355,11 @@ void imx8mp_gpc_init() {
 							GPC_PGC_CTRL(IMX8MP_PGC_MEDIAMIX),
 							IMX8MP_MEDIAMIX_PWRDNREQN,
 							IMX8MP_MEDIAMIX_PWRDNACKN);
-	imx8mp_gpc_kernel_resource("power_domain_mediamix", &_pdomains[n]);
+	BordoisilaPower* media_pwr =
+		(BordoisilaPower*)imx8mp_gpc_kernel_resource("power_domain_mediamix", &_pdomains[n]);
+	/* media blk-ctrl bus clock and reset, once MEDIAMIX has power */
+	if (media_pwr)
+		media_pwr->parent_bus_enable = media_parent_bus_callback;
 	n++;
 
 	IMX8MP_PDOMAIN_REGISTER(n,
@@ -419,7 +435,11 @@ void imx8mp_gpc_init() {
 							GPC_PGC_CTRL(IMX8MP_PGC_HSIOMIX),
 							IMX8MP_HSIOMIX_PWRDNREQN,
 							IMX8MP_HSIOMIX_PWRDNACKN);
-	imx8mp_gpc_kernel_resource("power_domain_hsiomix", &_pdomains[n]);
+	BordoisilaPower* hsio_pwr =
+		(BordoisilaPower*)imx8mp_gpc_kernel_resource("power_domain_hsiomix", &_pdomains[n]);
+	/* ADB handshake needs the USB clock module pulsed (blk-ctrl) */
+	if (hsio_pwr)
+		hsio_pwr->parent_bus_enable = hsio_parent_bus_callback;
 	n++;
 
 	IMX8MP_PDOMAIN_REGISTER(n,
@@ -447,68 +467,65 @@ int imx8mp_gpc_powerup(uint8_t id) {
 	if (!domain)
 		return -1;
 
-	/**TODO:  we need to enable parent clock in CCM **/
-	UARTDebugOut("GPC Powering up : %d \r\n", domain->pdomain_id);
+	UARTDebugOut("[imx8mp-gpc]: powering up domain %d \r\n", domain->pdomain_id);
 
-	//set the cpu mapping
-	_bordoisila_update_bits(
-		_gpc_base + IMX8MP_GPC_PGC_CPU_MAPPING, domain->map_mask, domain->map_mask);
-	_bordoisila_update_bits(
-		(uint64_t)_gpc_base + domain->pgc_offset, GPC_PGC_CTRL_PCR, GPC_PGC_CTRL_PCR);
-	_bordoisila_update_bits(
-		(uint64_t)_gpc_base + IMX8MP_GPC_PU_PGC_SW_PUP_REQ, domain->pxx_req, domain->pxx_req);
+	/* the A53 cluster owns the domain (mapping bit), then request power up.
+	 * The domain's clocks are already running (the caller enabled them):
+	 * the PGC needs them for the reset to propagate. */
+	_bordoisila_update_bits(_gpc_base + IMX8MP_GPC_PGC_CPU_MAPPING, domain->map_mask,
+							domain->map_mask);
+	bordoisila_delay_us(5);
+	_bordoisila_update_bits(_gpc_base + IMX8MP_GPC_PU_PGC_SW_PUP_REQ, domain->pxx_req,
+							domain->pxx_req);
 
-	if (domain->pdomain_id == IMX8MP_POWER_DOMAIN_HDMIMIX) {
-		BPrintK(BORDOISILA_DEBUG, "GPC HDMIMIX Polling for BIT(9) \r\n");
-		while (!(_bordoisila_readl(0x30390000 + 0x94) & BORDOISILA_BIT(8)))
-			;
+	/* the request bit self clears once the PGC finished the sequence
+	 * (i.MX7 RM 5.5.9.4 example code 4, same block on the 8M Plus) */
+	if (bordoisila_poll32((volatile void*)_gpc_base, IMX8MP_GPC_PU_PGC_SW_PUP_REQ, domain->pxx_req,
+						  0, 1000)) {
+		UARTDebugOut("[imx8mp-gpc]: domain %d: PUP_REQ never cleared (%x) \r\n",
+					 domain->pdomain_id,
+					 _bordoisila_readl(_gpc_base + IMX8MP_GPC_PU_PGC_SW_PUP_REQ));
+		return -1;
 	}
 
-	uint32_t val = _bordoisila_readl((uint64_t)_gpc_base + domain->pgc_offset);
-	BPrintK(BORDOISILA_INFO, "imx8mp power domain id, power up requested \r\n", domain->pdomain_id);
-	BPrintK(BORDOISILA_INFO,
-			"imx8mp pgc offset : %x, value : %d  \r\n",
-			(_gpc_base + domain->pgc_offset),
-			val);
+	/* power control off once the domain is up: PCR = 1 only arms a power
+	 * down on the next PDN request. It used to be set before the request
+	 * and left set. */
+	_bordoisila_update_bits(_gpc_base + domain->pgc_offset, GPC_PGC_CTRL_PCR, 0);
+	bordoisila_delay_us(5);
 
-	int timeout = 100000;
-	uint32_t req_val;
-	do {
-		req_val = _bordoisila_readl((uint64_t)_gpc_base + IMX8MP_GPC_PU_PGC_SW_PUP_REQ);
-		if (!(req_val & domain->pxx_req))
-			break;
-	} while (--timeout);
-
-	if (timeout == 0) {
-		BPrintK(BORDOISILA_ERROR,
-				"imx8mp domain : %d pxx_req never self -cleared \r\n",
-				domain->pdomain_id);
-	} else {
-		BPrintK(BORDOISILA_INFO,
-				"imx8mp domain %d PGC pup cleared after %d iteration \r\n",
-				domain->pdomain_id,
-				timeout);
-	}
-	//ADB-400 handshake : yayyyyy
+	/* ADB-400 bridge: request the handshake. Its acknowledge needs the
+	 * mix's blk-ctrl bus clock, which can only be switched on now that the
+	 * mix has power: the caller's bus callback runs next and checks the
+	 * acknowledge (imx8mp_gpc_check_hsk). Read back so the write reached
+	 * the GPC before the delay starts. */
 	if (domain->hskreq) {
-		uint32_t val = _bordoisila_readl(_gpc_base + IMX8MP_GPC_PU_PWRHSK);
-		val |= domain->hskreq;
-		_bordoisila_writel(val, _gpc_base + IMX8MP_GPC_PU_PWRHSK);
-
-		timeout = 1000000000;
-		while (timeout--) {
-			uint32_t curr_hsk = _bordoisila_readl((uint64_t)_gpc_base + IMX8MP_GPC_PU_PWRHSK);
-			if (curr_hsk & domain->hskack) {
-				BPrintK(BORDOISILA_INFO, "imx8mp power domain - adb ack received \r\n");
-				break;
-			}
-		}
-
-		BPrintK(BORDOISILA_INFO,
-				"imx8mp power domain - adb handshake completed at iteration : %d \r\n",
-				timeout);
+		_bordoisila_update_bits(_gpc_base + IMX8MP_GPC_PU_PWRHSK, domain->hskreq, domain->hskreq);
+		(void)_bordoisila_readl(_gpc_base + IMX8MP_GPC_PU_PWRHSK);
+		bordoisila_delay_us(10);
 	}
 
+	UARTDebugOut("[imx8mp-gpc]: domain %d up, PGC_SR %x \r\n", domain->pdomain_id,
+				 _bordoisila_readl(_gpc_base + domain->pgc_offset + 0xC));
 	return 0;
 }
+
+/**
+ * @brief imx8mp_gpc_check_hsk -- report whether a mix's ADB-400 handshake
+ * acknowledged, after its blk-ctrl bus clock came on
+ * @return 0 acknowledged (or no handshake), -1 not acknowledged
+ */
+int imx8mp_gpc_check_hsk(uint8_t id) {
+	_imx8mp_gpc_pdomain_t* domain = imx8mp_pdomain_find(id);
+	if (!domain || !domain->hskack)
+		return 0;
+	if (bordoisila_poll32((volatile void*)_gpc_base, IMX8MP_GPC_PU_PWRHSK, domain->hskack,
+						  domain->hskack, 1000)) {
+		UARTDebugOut("[imx8mp-gpc]: domain %d: ADB-400 handshake not acknowledged (%x) \r\n",
+					 domain->pdomain_id, _bordoisila_readl(_gpc_base + IMX8MP_GPC_PU_PWRHSK));
+		return -1;
+	}
+	return 0;
+}
+
 #endif
