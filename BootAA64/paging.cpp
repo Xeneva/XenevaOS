@@ -36,6 +36,16 @@
 
 uint64_t* l0_table_base;
 
+#ifdef XE_EL2_OWN_TABLES
+static uint64_t _xe_ram_gib_end = 2;	/* first 1 GiB slot past DDR */
+
+#define XE_BLOCK_DEVICE (PAGE_TABLE_ENTRY_PRESENT | PAGE_TABLE_ENTRY_BLOCK | \
+	PAGE_TABLE_ENTRY_AF | PAGE_TABLE_ENTRY_AP_RW | PAGE_TABLE_ENTRY_DEVICE | \
+	PAGE_TABLE_ENTRY_PXN | PAGE_TABLE_ENTRY_UXN)
+#define XE_BLOCK_NORMAL (PAGE_TABLE_ENTRY_PRESENT | PAGE_TABLE_ENTRY_BLOCK | \
+	PAGE_TABLE_ENTRY_AF | PAGE_TABLE_ENTRY_SH | PAGE_TABLE_ENTRY_AP_RW | PAGE_TABLE_ENTRY_MEMATTR)
+#endif
+
 void PRINTTCR(uint64_t rtc) {
 	XEGuiPrint("T0SZ : %d \n", ((rtc >> 0) & 0x3F));
 	XEGuiPrint("EPD0 : %d \n", ((rtc >> 7) & 0x1));
@@ -165,12 +175,21 @@ void XEPagingInstallPhysicalDirectMap() {
 	if (!l1_table)
 		return;
 	memset(l1_table, 0, PAGESIZE);
+#ifdef XE_EL2_OWN_TABLES
+	/* same split as the identity map: the peripheral gigabyte stays
+	 * Device, DDR is Normal, nothing past the end of DDR */
+	l1_table[0] = 0 | XE_BLOCK_DEVICE;
+	for (uint64_t i = 1; i < _xe_ram_gib_end; ++i)
+		l1_table[i] = (i << 30) | XE_BLOCK_NORMAL | PAGE_TABLE_ENTRY_PXN |
+			PAGE_TABLE_ENTRY_UXN;
+#else
 	for (uint64_t i = 0; i < 512; ++i) {
 		uint64_t phys = i << 30;
 		l1_table[i] = phys | PAGE_TABLE_ENTRY_PRESENT | PAGE_TABLE_ENTRY_BLOCK |
 			PAGE_TABLE_ENTRY_AF | PAGE_TABLE_ENTRY_SH | PAGE_TABLE_ENTRY_AP_RW |
 			PAGE_TABLE_ENTRY_MEMATTR | PAGE_TABLE_ENTRY_PXN | PAGE_TABLE_ENTRY_UXN;
 	}
+#endif
 	l0_table_base[l0Index] = ((uint64_t)l1_table & ~0xFFFULL) |
 		PAGE_TABLE_ENTRY_PRESENT | PAGE_TABLE_ENTRY_PAGE;
 	/* the heap slot is owned by Aurora, make sure it doesnt inherit some
@@ -223,6 +242,66 @@ void XEPagingInit2() {
 	write_sctlr_el1(sctlr);
 	isb_flush();
 }
+
+#ifdef XE_EL2_OWN_TABLES
+/*
+ * i.MX8M Plus: U-Boot starts us at EL2 with its own EL2 tables, whose
+ * TCR/MAIR layout means nothing at EL1. Instead of borrowing them, build
+ * the EL1 identity map here while still at EL2 so the drop to EL1 happens
+ * with the MMU already on (no Device-nGnRnE window, no stale lines).
+ *
+ * Physical layout (iMX8MP RM, memory map): 0 - 1 GiB is boot ROM, OCRAM
+ * and every peripheral (AIPS1-5 at 0x30000000, GIC at 0x38800000, HDMI at
+ * 0x32Fxxxxx); DDR starts at 1 GiB. Only real RAM is Normal memory: a
+ * Normal alias of the peripheral space invites speculative reads of FIFO
+ * registers, and Normal mappings above the end of DDR can be prefetched
+ * into the bus decoder and come back as SErrors.
+ */
+/**
+ * @brief XEPagingSetRamTop -- end of DDR, from the firmware memory map
+ * @param ram_top -- highest physical address + 1 that holds RAM
+ */
+void XEPagingSetRamTop(uint64_t ram_top) {
+	uint64_t gib = (ram_top + (1ULL << 30) - 1) >> 30;
+	if (gib < 2)
+		gib = 2;
+	if (gib > 512)
+		gib = 512;
+	_xe_ram_gib_end = gib;
+}
+
+/**
+ * @brief XEPagingBuildEL1Tables -- fresh EL1 identity map plus MAIR/TCR,
+ * written while still at EL2 (the EL1 registers do not affect EL2), so
+ * the ERET to EL1 can land with SCTLR_EL1.M set
+ */
+void XEPagingBuildEL1Tables() {
+	uint64_t* l0_table = (uint64_t*)XEPmmngrAllocate();
+	uint64_t* l1_table = (uint64_t*)XEPmmngrAllocate();
+	memset(l0_table, 0, PAGESIZE);
+	memset(l1_table, 0, PAGESIZE);
+	l0_table[0] = (uint64_t)l1_table | PAGE_TABLE_ENTRY_PRESENT | PAGE_TABLE_ENTRY_PAGE;
+
+	/* 0 - 1 GiB: peripherals, never executable */
+	l1_table[0] = 0 | XE_BLOCK_DEVICE;
+	for (uint64_t i = 1; i < _xe_ram_gib_end; ++i)
+		l1_table[i] = (i << 30) | XE_BLOCK_NORMAL;
+
+	/* attr 0 Device-nGnRnE, attr 1 Normal WB RW-allocate, attr 2 Normal NC */
+	write_mair_el1(0x000000000044ff00ULL);
+	/* 48 bit VA both halves, 4 KiB granule, inner shareable WB walks,
+	 * IPS 40 bit (Cortex-A53 PARange) */
+	uint64_t tcr = (16UL << 0) | (0UL << 14) | (0b11UL << 12) | (0b01UL << 10) |
+				   (0b01UL << 8) | (16UL << 16) | (0b10UL << 30) | (0b11UL << 28) |
+				   (0b01UL << 26) | (0b01UL << 24) | (2ULL << 32);
+	write_tcr_el1(tcr);
+	write_ttbr0_el1(l0_table);
+	write_ttbr1_el1(l0_table);
+	dsb_ish();
+	isb_flush();
+	l0_table_base = l0_table;
+}
+#endif
 
 void XEPagingCopy() {
 	uint64_t previousBase = 0;

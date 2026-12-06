@@ -1,14 +1,29 @@
-# Synopsys DWC3 USB host driver for the Raspberry Pi 5 (dwc3.dll)
+# Synopsys DWC3 USB host driver (dwc3.dll)
 #
-# The two USB hosts in RP1, run as polled xHCI controllers. HID class
-# support is the DWC2 driver's (../dwc2-otg/usb_hid.cpp) and cameras the
-# UVC driver's (../usb-uvc/uvc.cpp), both built here against this host.
-# Built against the BOARD=rpi5 kernel's import library; the driver
-# manager loads it from /board.cnf on the Pi 5 image
-# (Scripts/Linux/build_rpi5.sh).
+# DWC3 cores run as polled xHCI hosts, hubs included. HID class support is
+# the DWC2 driver's (../dwc2-otg/usb_hid.cpp) and cameras the UVC
+# driver's (../usb-uvc/uvc.cpp), both built here against this host.
+#
+#   BOARD=rpi5    the two USB hosts in RP1 (main.cpp), against the
+#                 BOARD=rpi5 kernel (Scripts/Linux/build_rpi5.sh)
+#   BOARD=imx8mp  the i.MX8M Plus USB_2 host behind the Verdin Dahlia's
+#                 hub (imx8mp_main.cpp), against the BOARD=imx8mp kernel
+#                 (Scripts/Linux/build_imx8mp.sh)
+#
+# The driver manager loads it from /board.cnf. Switching BOARD needs a
+# make clean (the objects are shared).
+
+BOARD ?= rpi5
 
 TARGET = dwc3.dll
-SRCS = main.cpp dwc3_core.cpp xhci_hcd.cpp xhci_enum.cpp
+ifeq ($(BOARD),imx8mp)
+BOARD_SRCS = imx8mp_main.cpp
+BOARD_FLAG = -D__TARGET_BOARD_IMX8MP_VERDIN_DAHLIA__
+else
+BOARD_SRCS = main.cpp
+BOARD_FLAG = -D__TARGET_BUILD_RPI5__
+endif
+SRCS = $(BOARD_SRCS) dwc3_core.cpp xhci_hcd.cpp xhci_enum.cpp
 SHARED_SRCS = ../dwc2-otg/usb_hid.cpp ../dwc2-otg/usb_midi.cpp ../dwc2-otg/usb_string.cpp \
               ../usb-uvc/uvc.cpp ../usb-msc/msc.cpp ../usb-audio/uac.cpp
 OBJS = $(SRCS:.cpp=.o) usb_hid.o usb_midi.o usb_string.o uvc.o msc.o uac.o
@@ -22,7 +37,7 @@ KERNEL_LIB ?= ../../../KernelAA64/KernelAA64.lib
 
 CXXFLAGS = -Wall -Wextra -O2 -ffreestanding -fno-builtin -nostdinc \
            -fno-exceptions -fno-rtti -mgeneral-regs-only \
-           -DARCH_ARM64 -D__TARGET_BUILD_RPI5__ -DUSB_HOST_AUDIO -DUSB_HOST_XHCI $(INCLUDES) $(TARGET_TRIPLE)
+           -DARCH_ARM64 $(BOARD_FLAG) -DUSB_HOST_AUDIO -DUSB_HOST_XHCI $(INCLUDES) $(TARGET_TRIPLE)
 
 # USB disks are writable (logs on /b); USB_MSC_WRITE=0 makes them read only
 # (build_rpi5.sh --no-usb-write)
@@ -73,7 +88,7 @@ uac.o: ../usb-audio/uac.cpp $(HEADERS)
 # second (NEC) xHCI controller; see qemu_main.cpp. Links against the QEMU
 # kernel's import library.
 QEMU_OBJS = $(addprefix qemu/,qemu_main.o xhci_hcd.o xhci_enum.o usb_hid.o usb_midi.o usb_string.o uvc.o msc.o uac.o)
-QEMU_CXXFLAGS = $(filter-out -D__TARGET_BUILD_RPI5__,$(CXXFLAGS)) -D__TARGET_BOARD_QEMU_VIRT__
+QEMU_CXXFLAGS = $(filter-out $(BOARD_FLAG),$(CXXFLAGS)) -D__TARGET_BOARD_QEMU_VIRT__
 
 xhcitest: xhcitest.dll
 
@@ -109,5 +124,5 @@ qemu/uac.o: ../usb-audio/uac.cpp $(HEADERS)
 	$(CXX) $(QEMU_CXXFLAGS) -c $< -o $@
 
 clean:
-	rm -f $(TARGET) $(OBJS) dwc3.lib xhcitest.dll xhcitest.lib
+	rm -f $(TARGET) $(OBJS) main.o imx8mp_main.o dwc3.lib xhcitest.dll xhcitest.lib
 	rm -rf qemu

@@ -80,6 +80,8 @@ CPP_SRCS = audio/audio.cpp \
            chitralekha.cpp \
            color.cpp \
            draw.cpp \
+           chgpu.cpp \
+           chgpu_vivante.cpp \
            font.cpp \
            keycode.cpp \
            ttf.cpp \

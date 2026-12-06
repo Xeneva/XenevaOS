@@ -167,6 +167,48 @@ void init_run_term_command(int ggid_misc_world, int con) {
 	}
 }
 
+/**
+ * @brief init_run_autostart -- on the desktop, start the program
+ * /autorun.cnf names ("program args...", one line; a *.elf is a Linux
+ * guest) as an ordinary user. No file, nothing: tests write one.
+ */
+static void init_run_autostart(int ggid_misc_world, int ggid_misc_postbox) {
+	char cmd[128] = {0};
+	int cfg = _KeOpenFile("/autorun.cnf", FILE_OPEN_READ_ONLY);
+	if (cfg == -1)
+		return;
+	_KeReadFile(cfg, cmd, sizeof(cmd) - 1);
+	_KeCloseFile(cfg);
+	int len = strlen(cmd);
+	while (len > 0 && (cmd[len - 1] == '\n' || cmd[len - 1] == '\r'))
+		cmd[--len] = '\0';
+	char* argv[16];
+	int argc = 0;
+	char* tok = strtok(cmd, " ");
+	while (tok && argc < 16) {
+		argv[argc++] = tok;
+		tok = strtok(NULL, " ");
+	}
+	if (argc == 0)
+		return;
+	char path[64];
+	path[0] = '/';
+	strncpy(path + 1, argv[0], sizeof(path) - 6);
+	path[sizeof(path) - 6] = 0;
+	if (strlen(argv[0]) < 4 || strcmp(argv[0] + strlen(argv[0]) - 4, ".elf") != 0)
+		strcat(path, ".exe");
+	int proc = _KeCreateProcess(0, argv[0]);
+	_KeSetUID(proc, UAC_NORMAL_USER);
+	_KeSetGID(proc, UAC_NORMAL_USER);
+	_KeCredAddSGroup(proc, ggid_misc_world);
+	_KeCredAddSGroup(proc, GROUP_NETWORK);
+	_KeCredAddSGroup(proc, ggid_misc_postbox); /* a desktop client */
+	if (_KeProcessLoadExec(proc, path, argc - 1, argc > 1 ? argv + 1 : NULL) == -1)
+		_KePrint("[init]: autostart %s failed \r\n", path);
+	else
+		_KePrint("[init]: autostart %s \r\n", path);
+}
+
 typedef struct _sound_card_list {
 	char name[32];
 	int cardID;
@@ -996,6 +1038,9 @@ extern "C" void main(int argc, char* argv[]) {
 	} else {
 		_KePrint("[init]: deoaud.exe absent, skipping audio\r\n");
 	}
+
+	/* a test (or a user) may want one more program on the desktop */
+	init_run_autostart(ggid_misc_world, ggid_misc_postbox);
 
 	/* llmchat --serve, now that the desktop runs, and the "scan to chat"
 	 * window: QR code of its page, Wi-Fi and model state */

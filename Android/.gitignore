@@ -1,0 +1,3 @@
+# NDK build outputs (Android/tests/build.sh, Android/apps/build.sh)
+*.elf
+java/build/

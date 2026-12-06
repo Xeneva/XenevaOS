@@ -167,10 +167,36 @@ void FatFromDosToFilename(char* filename, char* dirfname) {
  * @param fs -- Pointer to fat file system
  * @param lba -- FAT sector to read
  */
+/* the cached FAT sector, written to every FAT copy */
+static void FatFatWriteOut(FatFS* fs) {
+	if (!fs->__FatCacheValid || !fs->__FatCacheDirty)
+		return;
+	fs->__FatCacheDirty = false;
+	aa64_data_cache_clean_range(fs->__FatCache, PAGE_SIZE);
+	uint8_t fats = fs->__NumFats ? fs->__NumFats : 1;
+	for (uint8_t f = 0; f < fats; f++)
+		AuVDiskWrite(fs->vdisk, fs->__FatCacheLBA + (uint64_t)f * fs->__SectorPerFAT32, 1,
+					 (uint64_t*)fs->__FatCache);
+}
+
+void FatFatDefer(AuVFSNode* fsys) {
+	if (fsys && fsys->device)
+		((FatFS*)fsys->device)->__FatDefer = true;
+}
+
+void FatFatFlush(AuVFSNode* fsys) {
+	if (!fsys || !fsys->device)
+		return;
+	FatFS* fs = (FatFS*)fsys->device;
+	FatFatWriteOut(fs);
+	fs->__FatDefer = false;
+}
+
 static uint8_t* FatFatSector(FatFS* fs, uint64_t lba) {
 	if (!fs->__FatCache)
 		return NULL;
 	if (!fs->__FatCacheValid || fs->__FatCacheLBA != lba) {
+		FatFatWriteOut(fs); /* held changes go before the sector does */
 		fs->__FatCacheValid = false;
 		if (AuVDiskRead(fs->vdisk, lba, 1, (uint64_t*)fs->__FatCache) == 0)
 			return NULL;
@@ -222,6 +248,7 @@ void FatInvalidateCaches(AuVFSNode* fsys) {
 	if (!fsys || !fsys->device)
 		return;
 	FatFS* fs = (FatFS*)fsys->device;
+	FatFatWriteOut(fs);
 	fs->__FatCacheValid = false;
 	fs->__DirCacheValid = false;
 	fs->__LastIndexInFat = 0;
@@ -355,6 +382,11 @@ void FatAllocCluster(AuVFSNode* fsys, int position, uint32_t n_value) {
 	if (n_value == 0 && pos < fs->__LastIndexInFat)
 		fs->__LastIndexInFat = pos;
 
+	/* a file being written: held until its write ends (FatFatFlush) */
+	if (fs->__FatDefer) {
+		fs->__FatCacheDirty = true;
+		return;
+	}
 	aa64_data_cache_clean_range(buf, PAGE_SIZE);
 	/* keep every FAT copy in step; only FAT #1 used to be written, so
 	 * FAT #2 drifted and fsck/chkdsk reported the volume as damaged */
@@ -389,10 +421,55 @@ void FatClearCluster(AuVFSNode* node, uint32_t cluster) {
 }
 
 /**
+ * FatDirNextCluster -- the cluster after a directory cluster. Past the
+ * last one the directory grows by a zeroed cluster: a directory whose
+ * clusters are all full took no new entry (with 512-byte clusters a root
+ * directory fills after 16 entries, long names counted)
+ * @param fsys -- Pointer to file system node
+ * @param cluster -- a cluster of the directory
+ * @return the next cluster, 0 when the volume has no free cluster
+ */
+uint32_t FatDirNextCluster(AuVFSNode* fsys, uint32_t cluster) {
+	uint32_t next = FatReadFAT(fsys, cluster);
+	if (!FAT_IS_EOC(next) && next >= 2)
+		return next;
+	uint32_t grow = FatFindFreeCluster(fsys);
+	if (!grow)
+		return 0;
+	FatAllocCluster(fsys, grow, FAT_EOC_MARK);
+	FatClearCluster(fsys, grow);
+	FatAllocCluster(fsys, cluster, grow);
+	return grow;
+}
+
+/**
 * FatRead -- read just 4kb portion of a file
 * @param file -- file structure pointer
 * @param buf -- pointer to buffer to store the content
 */
+/*
+ * A buffer for one whole cluster: FatRead reads all of a cluster, and a
+ * cluster can be larger than a page (large volumes, SD cards: up to 32
+ * KiB). Physically contiguous, as the disk's DMA needs it.
+ */
+static uint64_t* fat_cluster_buf(FatFS* fs) {
+	size_t bytes = (size_t)fs->__SectorPerCluster * fs->__BytesPerSector;
+	int pages = (int)((bytes + PAGE_SIZE - 1) / PAGE_SIZE);
+	if (pages <= 1)
+		return (uint64_t*)P2V((size_t)AuPmmngrAllocPage(AURORA_PAGE_NORMAL));
+	uint64_t phys = AuPmmngrAllocPages((uint32_t)pages, 1, 0, AURORA_PAGE_NORMAL);
+	return phys ? (uint64_t*)P2V((size_t)phys) : NULL;
+}
+
+static void fat_cluster_free(FatFS* fs, uint64_t* buf) {
+	size_t bytes = (size_t)fs->__SectorPerCluster * fs->__BytesPerSector;
+	int pages = (int)((bytes + PAGE_SIZE - 1) / PAGE_SIZE);
+	if (pages <= 1)
+		AuPmmngrReleasePage((uint64_t)V2P((size_t)buf));
+	else
+		AuPmmngrReleasePages((uint64_t)V2P((size_t)buf)); /* the whole run */
+}
+
 size_t FatRead(AuVFSNode* fsys, AuVFSNode* file, uint64_t* buf) {
 	FatFS* fs = (FatFS*)fsys->device;
 	AuVDisk* vdisk = (AuVDisk*)fs->vdisk;
@@ -456,7 +533,9 @@ size_t FatReadFile(AuVFSNode* fsys, AuVFSNode* file, uint64_t* buffer, uint32_t 
 	size_t avail = 0;
 	size_t to_copy = 0;
 
-	uint64_t* buff = (uint64_t*)P2V((size_t)AuPmmngrAllocPage(AURORA_PAGE_NORMAL));
+	uint64_t* buff = fat_cluster_buf(fs);
+	if (!buff)
+		return 0;
 	for (int i = 0; i < num_blocks; i++) {
 		if (file->eof)
 			break;
@@ -475,8 +554,98 @@ size_t FatReadFile(AuVFSNode* fsys, AuVFSNode* file, uint64_t* buffer, uint32_t 
 	// reset the position in bytes value
 	file->pos = 0;
 
-	AuPmmngrReleasePage((uint64_t)V2P((size_t)buff));
+	fat_cluster_free(fs, buff);
 	return copied_bytes;
+}
+
+/*
+ * Long file names (VFAT): a name that is not 8.3 is stored as a run of
+ * 0x0F entries in front of its short entry, last part first, each holding
+ * 13 UCS-2 characters and the short name's checksum. A lookup matches the
+ * short name, or the long one case-insensitively. Characters outside ASCII
+ * read as '?'.
+ */
+static const int fat_lfn_off[13] = {1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30};
+
+void FatLfnReset(FatLfnName* a) {
+	a->valid = false;
+	a->next = 0;
+	a->name[0] = 0;
+}
+
+void FatLfnFeed(FatLfnName* a, const uint8_t* e) {
+	uint8_t ord = e[0];
+	int seq = ord & 0x1F;
+	if (ord & 0x40) {
+		if (seq < 1 || seq > 20) {
+			FatLfnReset(a);
+			return;
+		}
+		memset(a->name, 0, sizeof(a->name));
+		a->valid = true;
+		a->next = seq;
+		a->sum = e[13];
+	}
+	if (!a->valid || seq != a->next || e[13] != a->sum) {
+		FatLfnReset(a);
+		return;
+	}
+	int base = (seq - 1) * 13;
+	for (int k = 0; k < 13; k++) {
+		uint16_t c = (uint16_t)(e[fat_lfn_off[k]] | (e[fat_lfn_off[k] + 1] << 8));
+		if (c == 0 || c == 0xFFFF || base + k >= 255)
+			continue;
+		a->name[base + k] = c < 128 ? (char)c : '?';
+	}
+	a->next = seq - 1;
+}
+
+/* the long name belonging to short entry d, NULL when it has none */
+const char* FatLfnTake(FatLfnName* a, uint8_t* short_name) {
+	if (a->valid && a->next == 0 && a->sum == FatCalculateCheckSum(short_name))
+		return a->name;
+	return NULL;
+}
+
+static bool fat_lfn_eq(const char* a, const char* b) {
+	for (;; a++, b++) {
+		char x = *a, y = *b;
+		if (x >= 'A' && x <= 'Z')
+			x += 32;
+		if (y >= 'A' && y <= 'Z')
+			y += 32;
+		if (x != y)
+			return false;
+		if (!x)
+			return true;
+	}
+}
+
+/* a directory entry for name: its short entry, the long name in front of
+ * it (fed to acc) when there is one */
+static bool fat_entry_is(FatLfnName* acc, FatDir* d, const char* dos, const char* name) {
+	if (d->filename[0] == 0xE5) {
+		FatLfnReset(acc);
+		return false;
+	}
+	if (d->attrib == 0x0F) {
+		FatLfnFeed(acc, (const uint8_t*)d);
+		return false;
+	}
+	const char* lfn = FatLfnTake(acc, d->filename);
+	/* short names compare without case: tools write them in lower case too */
+	bool short_hit = true;
+	for (int k = 0; k < 11 && short_hit; k++) {
+		char x = (char)d->filename[k], y = dos[k];
+		if (x >= 'a' && x <= 'z')
+			x -= 32;
+		if (y >= 'a' && y <= 'z')
+			y -= 32;
+		short_hit = x == y;
+	}
+	bool hit = short_hit || (lfn && fat_lfn_eq(lfn, name));
+	FatLfnReset(acc);
+	return hit;
 }
 
 AuVFSNode* FatLocateSubDir(AuVFSNode* fsys, AuVFSNode* kfile, const char* filename) {
@@ -489,7 +658,9 @@ AuVFSNode* FatLocateSubDir(AuVFSNode* fsys, AuVFSNode* kfile, const char* filena
 	memset(dos_file_name, 0, 11);
 	FatToDOSFilename(filename, dos_file_name, 11);
 	dos_file_name[11] = 0;
-	uint64_t* buf = (uint64_t*)P2V((size_t)AuPmmngrAllocPage(AURORA_PAGE_NORMAL));
+	uint64_t* buf = fat_cluster_buf(_fs);
+	FatLfnName acc;
+	FatLfnReset(&acc);
 	if (kfile->flags != FS_FLAG_INVALID) {
 		while (1) {
 			if (kfile->eof) {
@@ -501,12 +672,8 @@ AuVFSNode* FatLocateSubDir(AuVFSNode* fsys, AuVFSNode* kfile, const char* filena
 
 			FatDir* pkDir = (FatDir*)buf;
 			for (unsigned int i = 0; i < (16 * _fs->__SectorPerCluster); ++i) {
-				char name[12];
-				memcpy(name, pkDir->filename, 11);
-				name[11] = '\0';
-
-				if (strcmp(name, dos_file_name) == 0) {
-					strcpy(file->filename, filename);
+				if (fat_entry_is(&acc, pkDir, dos_file_name, filename)) {
+					strncpy(file->filename, filename, sizeof(file->filename) - 1);
 					file->current = (pkDir->first_cluster_hi_bytes << 16) | pkDir->first_cluster;
 					file->size = pkDir->file_size;
 					file->eof = 0;
@@ -523,7 +690,7 @@ AuVFSNode* FatLocateSubDir(AuVFSNode* fsys, AuVFSNode* kfile, const char* filena
 						file->flags |= FS_FLAG_GENERAL;
 						file->mode = FatModeFromAttrib(pkDir->attrib, file->filename);
 					}
-					AuPmmngrReleasePage((uint64_t)V2P((size_t)buf));
+					fat_cluster_free(_fs, buf);
 					kfree(kfile);
 					return file;
 				}
@@ -533,7 +700,7 @@ AuVFSNode* FatLocateSubDir(AuVFSNode* fsys, AuVFSNode* kfile, const char* filena
 		}
 	}
 
-	AuPmmngrReleasePage((uint64_t)V2P((size_t)buf));
+	fat_cluster_free(_fs, buf);
 	kfree(file);
 	if (kfile)
 		kfree(kfile);
@@ -554,9 +721,11 @@ AuVFSNode* FatLocateDir(AuVFSNode* fsys, const char* dir) {
 
 	FatDir* dirent;
 
-	char dos_file_name[11];
+	char dos_file_name[12];
 
 	FatToDOSFilename(dir, dos_file_name, 11);
+	FatLfnName acc;
+	FatLfnReset(&acc);
 
 	/* sectors come from the directory cache: no page allocated here, so
 	 * nothing to leak when the name is not found (the old page leaked on
@@ -573,12 +742,12 @@ AuVFSNode* FatLocateDir(AuVFSNode* fsys, const char* dir) {
 				/* 0x00 marks the end of the directory */
 				if (dirent->filename[0] == 0x00)
 					return NULL;
-				if (strncmp(dos_file_name, (char*)dirent->filename, 11) == 0) {
+				if (fat_entry_is(&acc, dirent, dos_file_name, dir)) {
 					AuVFSNode* file = (AuVFSNode*)kmalloc(sizeof(AuVFSNode));
 					if (!file)
 						return NULL;
 					memset(file, 0, sizeof(AuVFSNode));
-					strcpy(file->filename, dir);
+					strncpy(file->filename, dir, sizeof(file->filename) - 1);
 					file->current = (dirent->first_cluster_hi_bytes << 16) | dirent->first_cluster;
 					file->size = dirent->file_size;
 					file->eof = 0;
@@ -644,10 +813,10 @@ AuVFSNode* FatOpen(AuVFSNode* fsys, char* filename) {
 	//! go to next character after first '\'
 	p++;
 	while (p) {
-		//! get pathname
-		char pathname[16];
+		//! get pathname (a long file name may be 255 characters)
+		char pathname[256];
 		int i = 0;
-		for (i = 0; i < 15; i++) {
+		for (i = 0; i < 255; i++) {
 			//! if another '\' or end of line is reached, we are done
 			if (p[i] == '/' || p[i] == '\0')
 				break;

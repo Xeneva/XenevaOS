@@ -149,6 +149,16 @@ void AA64PCIeInitialize() {
 	return;
 #endif
 
+#if defined(__TARGET_BOARD_IMX8MP_VERDIN_DAHLIA__) || defined(__TARGET_BOARD_IMX8MP_SOC__)
+	/* i.MX8M Plus PCIe is a DesignWare root complex behind its own PHY,
+	 * power domain and clocks, not ECAM, and the board has no ACPI: no
+	 * PCI bus until it gets a driver */
+	AuTextOut("[aurora]: imx8mp: PCIe not supported yet \r\n");
+	_pcieInitialized = 0;
+	_ecamBuses = 0;
+	return;
+#endif
+
 	if (_pcie_check_and_map_dtb()) {
 		AuTextOut("[aurora]: could not get pcie ecam from device tree blob \r\n");
 		_use_acpi = true;

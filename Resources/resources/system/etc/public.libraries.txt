@@ -1,0 +1,21 @@
+# The platform's public native libraries (nativeloader preloads them):
+# the ones XenevaOS has so far (bitmaps for apps' own image decoders:
+# libjnigraphics; the GL entry points apps link against, whose drivers
+# load only when EGL is initialised). Android's own list adds
+# libmediandk, ... as they arrive. libxecanvas is
+# XenevaOS's own: xeneva.graphics's native side (Android/java). (Android/config)
+libc.so
+libdl.so
+libm.so
+liblog.so
+libz.so
+libbinder_ndk.so
+libjnigraphics.so
+libandroid.so
+libnativewindow.so
+libsync.so
+libEGL.so
+libGLESv1_CM.so
+libGLESv2.so
+libGLESv3.so
+libxecanvas.so

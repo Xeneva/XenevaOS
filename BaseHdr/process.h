@@ -51,7 +51,9 @@
 #define PROCESS_USER_STACK_SZ 512 * 1024
 
 #define MAX_THREADS_PER_PROCESS 512
-#define FILE_DESC_PER_PROCESS	60
+/* Linux's usual limit: Android's linker opens a whole dependency graph
+ * (app_process: some 230 libraries) before mapping any of it */
+#define FILE_DESC_PER_PROCESS	1024
 
 #define PROCESS_STATE_NOT_READY (1 << 0)
 #define PROCESS_STATE_READY		(1 << 1)
@@ -170,6 +172,19 @@ typedef struct _au_proc_ {
 	/* data structure */
 	struct _au_proc_* next;
 	struct _au_proc_* prev;
+
+	/* Linux guests: their mapping areas (Hal/linux_mm.c) and signal state
+	 * (Hal/linux_signal.c), NULL otherwise */
+	void* linux_mm;
+	void* linux_sig;
+	char* linux_exe; /* the program's path (/proc/self/exe), kmalloc'd */
+	/* Hal/linux_proc.c: the parent's pid (0: none) and what wait4 reports
+	 * once the process is gone (valid when linux_status_set) */
+	int linux_ppid;
+	int linux_status;
+	bool linux_status_set;
+	/* where argv's strings lie in the guest (/proc/<pid>/cmdline) */
+	uint64_t linux_arg_start, linux_arg_end;
 } AuProcess;
 
 //#pragma pack(pop)
@@ -206,7 +221,7 @@ extern void KernelStackFree(AuProcess* proc, void* ptr, uint64_t* cr3);
 * AuProcessFindPID -- finds a process by its pid
 * @param pid -- process id to find
 */
-extern AuProcess* AuProcessFindPID(int pid);
+AU_EXTERN AU_EXPORT AuProcess* AuProcessFindPID(int pid);
 
 /*
 * AuProcessFindThread -- finds a process by its
@@ -343,6 +358,6 @@ extern int AuProcessFetch(AuProcessList* list, int num_proc_count);
  */
 extern void AuProcessReapWaitcount(AuProcess* proc, int num_count);
 
-extern AuProcess* AuProcessCurrent();
+AU_EXTERN AU_EXPORT AuProcess* AuProcessCurrent();
 
 #endif

@@ -46,6 +46,26 @@
 #define IMX8MP_HDMI_AXI_NAME     "hdmi_axi"
 #define IMX8MP_HDMI_24M_NAME     "hdmi_24m"
 #define IMX8MP_HDMI_266M_NAME    "hdmi_ref_266m"
+#define IMX8MP_HDMI_FDCC_TST_NAME "hdmi_fdcc_tst"
+/* I2C5: on Verdin the HDMI DDC (EDID) bus */
+#define IMX8MP_I2C5_NAME          "i2c5"
+/* USB (HSIOMIX): DWC3 reference clock, USB PHY reference clock, and the
+ * HSIO blk-ctrl USB domain */
+#define IMX8MP_USB_CORE_REF_NAME  "usb_core_ref"
+#define IMX8MP_USB_PHY_REF_NAME   "usb_phy_ref"
+#define IMX8MP_POWER_HSIO_USB_NAME "hsioblk_pd_usb"
+/* AUDIOMIX: its AHB bus clock, the SAI1 clock (the WM8904's MCLK on the
+ * Dahlia) and I2C4 (Verdin I2C_1, the codec's control bus) */
+#define IMX8MP_AUDIO_AHB_NAME     "audio_ahb"
+#define IMX8MP_SAI1_NAME          "sai1"
+#define IMX8MP_I2C4_NAME          "i2c4"
+/* GPUMIX: Vivante GC7000UL (3D) and GC520L (2D) */
+#define IMX8MP_GPU2D_NAME         "gpu2d_clk"
+#define IMX8MP_GPU_AXI_NAME       "gpu_axi"
+#define IMX8MP_GPU_AHB_NAME       "gpu_ahb"
+#define IMX8MP_VPU_BUS_NAME       "vpu_bus"
+#define IMX8MP_VPU_G1_NAME        "vpu_g1"
+#define IMX8MP_VPU_G2_NAME        "vpu_g2"
 
 
 

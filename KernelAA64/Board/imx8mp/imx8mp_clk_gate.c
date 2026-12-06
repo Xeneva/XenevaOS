@@ -233,7 +233,9 @@ void imx8mp_gate_init() {
 }
 
 _imx8mp_gate_t* imx8mp_find_gate(uint32_t id) {
-	for (int i = 0; i < UINT8_MAX; i++) {
+	/* the registry has 100 slots: walking to UINT8_MAX read past it and
+	 * could match whatever followed in .bss */
+	for (int i = 0; i < (int)(sizeof(_gate_registry) / sizeof(_gate_registry[0])); i++) {
 		if (_gate_registry[i].root_id == id) {
 			return &_gate_registry[i];
 		}

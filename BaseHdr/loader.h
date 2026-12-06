@@ -80,6 +80,14 @@ extern int AuLoadElfImage(AuProcess* proc, struct __mm_file_back__* fb, size_t i
 
 /* Build the musl initial stack (argc, argv, envp, auxv) and return the sp. */
 extern uint64_t AuLinuxBuildUserStack(AuUserEntry* uentry);
+/* execve: a Linux program into proc (Hal/linux_proc.c) */
+extern int AuLinuxLoadProgram(AuProcess* proc, const char* path, int argc, char** argv, int envc,
+							  char** envp);
+/* execve's check before the point of no return: 0, -1 no such file, -2 not an
+ * AArch64 ELF program */
+extern int AuLinuxCheckProgram(const char* path);
+/* AT_HWCAP of this CPU (/proc/cpuinfo's features) */
+extern uint64_t AuLinuxHwcap(void);
 
 
 extern bool AuIsLoaderBusy();

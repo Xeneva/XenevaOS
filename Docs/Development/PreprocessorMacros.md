@@ -9,6 +9,11 @@ The Kernel project is divided into three categories: __*Kernel, KernelAA64, and 
  - `__TARGET_BOARD_IMX8MP_VERDIN_DAHLIA__` : Builds the kernel targeting Verdin Dahlia board with nxp.imx8mp SoC
  - `__TARGET_BOARD_IMX8MP_SOC__` : Builds the kernel targeting nxp.imx8mp SoC <br><br>
 
+ `make BOARD=imx8mp` (KernelAA64 and BootAA64) selects `__TARGET_BOARD_IMX8MP_VERDIN_DAHLIA__` and builds into its own `obj-imx8mp` tree (kernel output `KernelAA64_imx8mp.exe/.lib`, loader output `BootAA64/Build-imx8mp`), so it never mixes with the QEMU objects. `Scripts/Linux/build_imx8mp.sh` builds and packages everything for the Toradex Verdin iMX8M Plus (U-Boot `bootefi`, console on UART3). Related switches:
+ - `IMX8MP_NO_HDMI_POWER=1` (kernel make variable, `__IMX8MP_NO_HDMI_POWER__`) : skip the HDMIMIX power and clock bring-up at boot.
+ - `EL2_OWN_TABLES=1` (BootAA64 make variable, `__XENEVA_EL2_OWN_TABLES__`) : when the firmware enters the loader at EL2, build the EL1 identity map first and leave EL2 with the MMU already on (always on for `BOARD=imx8mp`; on QEMU it exercises the same path under `-M virt,virtualization=on`).
+
+
  (_More board supports are work in progress_)
 
 ## `_USE_XALLOC` Definitions

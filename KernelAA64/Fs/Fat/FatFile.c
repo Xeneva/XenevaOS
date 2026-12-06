@@ -247,8 +247,9 @@ AuVFSNode* FatCreateFile(AuVFSNode* fsys, char* filename) {
 				dirent++;
 			}
 		}
-		parent_cluster = FatReadFAT(fsys, parent_cluster);
-		if (FAT_IS_EOC(parent_cluster) || parent_cluster < 2)
+		/* the next cluster, or a new one when every entry is taken */
+		parent_cluster = FatDirNextCluster(fsys, parent_cluster);
+		if (!parent_cluster)
 			break;
 		/* actually, here we need to allocate a new
 		 * cluster and write it to root cluster
@@ -493,6 +494,34 @@ static uint32_t FatClusterAt(AuVFSNode* fsys, AuVFSNode* file, uint64_t index, b
 	return cluster;
 }
 
+#define FAT_RUN_PAGES 16 /* 64 KiB per disk request at most */
+
+static uint8_t* FatRunBuffer(FatFS* fs) {
+	if (!fs->__WriteRun) {
+		uint64_t phys = AuPmmngrAllocPages(FAT_RUN_PAGES, 1, 0, AURORA_PAGE_NORMAL);
+		if (phys && phys != PMM_INVALID_PHYS)
+			fs->__WriteRun = (uint8_t*)P2V((size_t)phys);
+	}
+	return fs->__WriteRun;
+}
+
+/* the cluster after cluster in a file's chain; past the end a new one is
+ * linked on, not cleared (FatWrite fills all of it). 0 on failure */
+static uint32_t FatClusterNext(AuVFSNode* fsys, uint32_t cluster) {
+	FatFS* _fs = (FatFS*)fsys->device;
+	uint32_t next = FatReadFAT(fsys, cluster);
+	if (FAT_IS_EOC(next) || next < 2) {
+		next = FatFindFreeCluster(fsys);
+		if (!next)
+			return 0; /* volume full */
+		FatAllocCluster(fsys, next, FAT_EOC_MARK);
+		FatAllocCluster(fsys, cluster, next);
+	}
+	if (_fs->__TotalClusters && next >= _fs->__TotalClusters)
+		return 0;
+	return next;
+}
+
 /*
  * FatWrite -- write length bytes at the file's byte offset (file->pos, set
  * by FileSetOffset or left after the previous write), growing the cluster
@@ -513,13 +542,41 @@ size_t FatWrite(AuVFSNode* fsys, AuVFSNode* file, uint64_t* buffer, uint32_t len
 	uint64_t off = file->pos;
 	uint64_t old_size = file->size;
 	size_t written = 0;
+	/* the FAT sectors this write changes go out once, at the end */
+	FatFatDefer(fsys);
 	uint32_t cluster = FatClusterAt(fsys, file, off / cs, true);
+	uint8_t* run = length >= 2 * cs ? FatRunBuffer(_fs) : NULL;
 	while (cluster && written < length) {
 		size_t in = (size_t)(off % cs);
 		size_t n = cs - in;
 		if (n > length - written)
 			n = length - written;
 		uint64_t lba = FatClusterToSector32(_fs, cluster);
+		if (run && in == 0 && n == cs) {
+			/* whole clusters: those that follow this one on disk go out
+			 * in one request (a file grown here gets consecutive ones) */
+			size_t maxc = (length - written) / cs;
+			size_t capc = (FAT_RUN_PAGES * PAGE_SIZE) / cs;
+			if (maxc > capc)
+				maxc = capc;
+			uint32_t count = 1, last = cluster, next = 0;
+			while (count < maxc) {
+				next = FatClusterNext(fsys, last);
+				if (!next || next != last + 1)
+					break;
+				last = next;
+				count++;
+				next = 0;
+			}
+			memcpy(run, src + written, (size_t)count * cs);
+			aa64_data_cache_clean_range(run, (size_t)count * cs);
+			AuVDiskWrite(_fs->vdisk, lba, count * _fs->__SectorPerCluster, (uint64_t*)run);
+			written += (size_t)count * cs;
+			off += (uint64_t)count * cs;
+			if (written < length)
+				cluster = next ? next : FatClusterNext(fsys, last);
+			continue;
+		}
 		/* bytes of this cluster outside [in, in + n) that already hold file
 		 * data must survive: read the cluster first */
 		uint64_t cl_start = off - in;
@@ -532,9 +589,11 @@ size_t FatWrite(AuVFSNode* fsys, AuVFSNode* file, uint64_t* buffer, uint32_t len
 		AuVDiskWrite(_fs->vdisk, lba, _fs->__SectorPerCluster, (uint64_t*)scratch);
 		written += n;
 		off += n;
+		/* on from this cluster, not from the start of the chain */
 		if (written < length)
-			cluster = FatClusterAt(fsys, file, off / cs, true);
+			cluster = FatClusterNext(fsys, cluster);
 	}
+	FatFatFlush(fsys);
 	file->pos = off;
 	/* the read path's cluster cursor: start over from the first cluster */
 	file->current = file->first_block;

@@ -14,7 +14,8 @@ if ! command -v llvm-ar >/dev/null 2>&1 && command -v clang >/dev/null 2>&1; the
     fi
 fi
 
-# Target board for the bootloader + kernel (qemu_virt, rpi3 or rpi5). The
+# Target board for the bootloader + kernel (qemu_virt, rpi3, rpi5 or imx8mp;
+# clean passes BOARD too: imx8mp builds in its own obj-imx8mp trees). The
 # Raspberry Pi flows (build_rpi3.sh, build_rpi5.sh) set BOARD and
 # SKIP_BOOTAA64=1, since the Pi boots through LittleBoot (kernel8.img)
 # instead of the EFI loader.
@@ -22,11 +23,11 @@ BOARD="${BOARD:-qemu_virt}"
 
 # EFI bootloader
 if [ "${SKIP_BOOTAA64:-0}" -eq 0 ]; then
-    ( cd ../../BootAA64 && make clean && make BLEED="${BLEED:-0}" BOARD="$BOARD" llvm )
+    ( cd ../../BootAA64 && make BOARD="$BOARD" clean && make BLEED="${BLEED:-0}" BOARD="$BOARD" llvm )
 fi
 
 # AArch64 kernel
-( cd ../../KernelAA64 && make clean && make BLEED="${BLEED:-0}" GPUSRV="${GPUSRV:-0}" SOAK="${SOAK:-0}" DEBUG_ALLOC="${DEBUG_ALLOC:-0}" WEIGHT_CACHE_MB="${WEIGHT_CACHE_MB:-0}" WEIGHT_CACHE_FRAME_KB="${WEIGHT_CACHE_FRAME_KB:-256}" STATIC_COMPONENTS="${STATIC_COMPONENTS:-0}" BOARD="$BOARD" llvm )
+( cd ../../KernelAA64 && make BOARD="$BOARD" clean && make BLEED="${BLEED:-0}" GPUSRV="${GPUSRV:-0}" SOAK="${SOAK:-0}" DEBUG_ALLOC="${DEBUG_ALLOC:-0}" WEIGHT_CACHE_MB="${WEIGHT_CACHE_MB:-0}" WEIGHT_CACHE_FRAME_KB="${WEIGHT_CACHE_FRAME_KB:-256}" STATIC_COMPONENTS="${STATIC_COMPONENTS:-0}" BOARD="$BOARD" llvm )
 
 if [ "${BUILD_USER_APPS:-0}" -eq 1 ]; then
     # Userspace C++ runtime + graphics library
@@ -37,6 +38,8 @@ if [ "${BUILD_USER_APPS:-0}" -eq 1 ]; then
     if [ ! -f ../../Libs/Chitralekha/libChitralekha.a ] || [ "${FORCE_LIBS:-0}" -eq 1 ] || [ "${MAIBRA:-0}" -eq 1 ]; then
         ( cd ../../Libs/Chitralekha && make clean && make BLEED="${BLEED:-0}" UNIKERNEL="${UNIKERNEL:-0}" llvm )
     fi
+    # OpenGL ES 1.1 (Libs/GLES): small, always rebuilt with the apps that use it
+    ( cd ../../Libs/GLES && make clean && make llvm )
     # Maibra user-space library (Libs/Maibra): MAIBRA=1 or MAIBRATEST=1
     if [ "${MAIBRA:-0}" -eq 1 ] || [ "${MAIBRATEST:-0}" -eq 1 ]; then
         ( cd ../../Libs/Maibra && make clean && make llvm )
@@ -64,7 +67,7 @@ if [ "${BUILD_USER_APPS:-0}" -eq 1 ]; then
         APPS=(
             Init DeodhaiXR Terminal Namdapha XELnch
             Calender Calculator Files Control XEShell btctl XENotes XEPaints XESheets
-            Clipd dcltest Phulbari monitor Camera FontDemo
+            Clipd dcltest Phulbari monitor Camera FontDemo GLScene VideoPlayer Screenshot
         )
         # hwtest unloads the in-kernel sound driver and claims its PCI function from
         # user space, so it is only built and packed when explicitly requested:

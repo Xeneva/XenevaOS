@@ -55,6 +55,12 @@
  */
 
 static xhci_hc_t xhci_hosts[XHCI_MAX_CONTROLLERS];
+/* RP1's two hosts: the quirks the Raspberry Pi device tree sets on them */
+static const dwc3_config_t rp1_dwc3 = {
+	DWC3_QUIRK_DIS_RXDET_INP3 | DWC3_QUIRK_PARKMODE_SS | DWC3_QUIRK_PARKMODE_HS |
+		DWC3_QUIRK_PARKMODE_FSLS,
+	0,
+};
 static const uint64_t rp1_usb_offset[XHCI_MAX_CONTROLLERS] = {RP1_USBHOST0_OFFSET,
 															  RP1_USBHOST1_OFFSET};
 
@@ -78,7 +84,7 @@ AU_EXTERN AU_EXPORT int AuDriverMain(void* drv) {
 	for (int i = 0; i < XHCI_MAX_CONTROLLERS; i++) {
 		volatile uint8_t* base = (volatile uint8_t*)AuMapMMIO(RP1_PERIPH_BASE + rp1_usb_offset[i],
 															  RP1_USBHOST_SIZE / PAGE_SIZE);
-		if (dwc3_core_init(base, i) != USB_OK) {
+		if (dwc3_core_init(base, i, &rp1_dwc3) != USB_OK) {
 			AuTextOut("[dwc3]: host %d: no DWC3 core answering \r\n", i);
 			continue;
 		}

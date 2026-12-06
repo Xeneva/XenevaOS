@@ -389,15 +389,28 @@ size_t WriteFile(int fd, void* buffer, size_t length) {
 		 * correctly across the loop --axiss */
 		size_t remaining = length;
 		uint8_t* src = aligned_buffer;
-		/* one staging page for the whole write, not one per 4K chunk */
-		uint64_t* buff = (uint64_t*)P2V((size_t)AuPmmngrAllocPage(AURORA_PAGE_NORMAL));
+		/* one staging buffer for the whole write: up to 64 KiB of
+		 * contiguous pages, so the file system takes a long write in a
+		 * few large pieces (its FAT and directory updates once per piece,
+		 * whole clusters in one disk request); one page if those are not
+		 * to be had */
+		size_t stage = 16 * PAGE_SIZE;
+		uint64_t phys = length > PAGE_SIZE ? AuPmmngrAllocPages(16, 1, 0, AURORA_PAGE_NORMAL) : 0;
+		bool multi = phys && phys != PMM_INVALID_PHYS;
+		if (!multi) {
+			phys = (uint64_t)AuPmmngrAllocPage(AURORA_PAGE_NORMAL);
+			stage = PAGE_SIZE;
+		}
+		uint64_t* buff = (uint64_t*)P2V((size_t)phys);
 		while (remaining > 0) {
-			size_t chunk = remaining > PAGE_SIZE ? PAGE_SIZE : remaining;
-			memset(buff, 0, PAGE_SIZE);
+			size_t chunk = remaining > stage ? stage : remaining;
 			/* copy from src: this copied from aligned_buffer every time,
 			 * so each 4K chunk of a longer write repeated the first one */
 			if (__bordoisila_copy_from_user(buff, src, chunk) != 0) {
-				AuPmmngrReleasePage((uint64_t)V2P((size_t)buff));
+				if (multi)
+					AuPmmngrReleasePages(phys);
+				else
+					AuPmmngrReleasePage(phys);
 				/* bytes actually written, not the bytes left over */
 				return length - remaining;
 			}
@@ -405,7 +418,10 @@ size_t WriteFile(int fd, void* buffer, size_t length) {
 			src += chunk;
 			remaining -= chunk;
 		}
-		AuPmmngrReleasePage((uint64_t)V2P((size_t)buff));
+		if (multi)
+			AuPmmngrReleasePages(phys);
+		else
+			AuPmmngrReleasePage(phys);
 		return length;
 	}
 

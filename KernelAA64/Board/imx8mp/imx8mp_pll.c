@@ -34,6 +34,7 @@
 #include <bordoisila_io.h>
 #include <_null.h>
 #include <Log/klog.h>
+#include <Mm/vmmngr.h>
 
 #if defined(__TARGET_BOARD_IMX8MP_VERDIN_DAHLIA__) || defined(__TARGET_BOARD_IMX8MP_SOC__)
 
@@ -59,14 +60,16 @@ enum plltype { IMX_1416_PLL, IMX_1443_PLL, IMX_1443_DRAM_PLL };
 struct imx_pll14xx_rate_table _imx_pll1416x_tbl[14];
 struct imx_pll14xx_rate_table _imx_pll1443x_tbl[4];
 
-#define _IMX_PLL1416X_FILLUP(n, _rate, _pdiv, _mdiv, _sdiv, _kdiv)                                 \
+/* argument order as the PLL_14xxX_RATE tables everyone quotes:
+ * (rate, mdiv, pdiv, sdiv, kdiv) */
+#define _IMX_PLL1416X_FILLUP(n, _rate, _mdiv, _pdiv, _sdiv, _kdiv)                                 \
 	_imx_pll1416x_tbl[n].rate = _rate;                                                             \
 	_imx_pll1416x_tbl[n].pdiv = _pdiv;                                                             \
 	_imx_pll1416x_tbl[n].mdiv = _mdiv;                                                             \
 	_imx_pll1416x_tbl[n].sdiv = _sdiv;                                                             \
 	_imx_pll1416x_tbl[n].kdiv = _kdiv;
 
-#define _IMX_PLL1443X_FILLUP(n, _rate, _pdiv, _mdiv, _sdiv, _kdiv)                                 \
+#define _IMX_PLL1443X_FILLUP(n, _rate, _mdiv, _pdiv, _sdiv, _kdiv)                                 \
 	_imx_pll1443x_tbl[n].rate = _rate;                                                             \
 	_imx_pll1443x_tbl[n].pdiv = _pdiv;                                                             \
 	_imx_pll1443x_tbl[n].mdiv = _mdiv;                                                             \
@@ -96,10 +99,23 @@ void _imx_pll14xx_fill_table() {
 	_IMX_PLL1443X_FILLUP(0, 1039500000U, 173, 2, 1, 16384);
 	_IMX_PLL1443X_FILLUP(1, 650000000U, 325, 3, 2, 0);
 	_IMX_PLL1443X_FILLUP(2, 594000000U, 198, 2, 2, 0);
-	_IMX_PLL1443X_FILLUP(3, 519750000U, 13, 2, 2, 16384);
+	_IMX_PLL1443X_FILLUP(3, 519750000U, 173, 2, 2, 16384);
+}
+
+/* CCM_ANALOG (anatop) is reached through its own mapping: the physical
+ * __IMX8MP_*_GEN_CTRL values stay the PLL identifiers, pll_va() turns one
+ * into an address. Physical access only worked while the boot loader's
+ * identity map was still installed. */
+static uint64_t _anatop_va;
+
+static inline uint64_t pll_va(uint64_t phys) {
+	if (!_anatop_va)
+		return phys;
+	return _anatop_va + (phys - __IMX8MP_CCM_BASE__);
 }
 
 void imx8mp_pll_init() {
+	_anatop_va = (uint64_t)AuMapMMIO(__IMX8MP_CCM_BASE__, 1);
 	_imx_pll14xx_fill_table();
 	BPrintK(BORDOISILA_INFO,
 			"PLL registry initialized can be used for manual configuration of PLLs \r\n");
@@ -152,7 +168,7 @@ static struct imx_pll14xx_rate_table* imx_get_pll_settings(uint64_t base, unsign
 	return NULL;
 }
 
-static long imx8mp_pll14xx_calc_rate(int mdiv, int pdiv, int sdiv, int kdiv, unsigned long prate) {
+static int64_t imx8mp_pll14xx_calc_rate(int mdiv, int pdiv, int sdiv, int kdiv, unsigned long prate) {
 	uint64_t fout = prate;
 
 	fout *= (mdiv * 65536 + kdiv);
@@ -165,8 +181,10 @@ static long imx8mp_pll14xx_calc_rate(int mdiv, int pdiv, int sdiv, int kdiv, uns
 
 static long
 imx8mp_pll1443x_calc_kdiv(int mdiv, int pdiv, int sdiv, unsigned long rate, unsigned long prate) {
-	long kdiv;
-	kdiv = ((rate * ((pdiv * 65536) << sdiv) + prate / 2) / prate) - (mdiv * 65536);
+	int64_t kdiv;
+	/* 64 bit: rate * (pdiv << 16 << sdiv) overflows a 32 bit long */
+	kdiv = (int64_t)(((uint64_t)rate * ((uint64_t)(pdiv * 65536) << sdiv) + prate / 2) / prate) -
+		   (int64_t)mdiv * 65536;
 	return clamp_t(short, kdiv, KDIV_MIN, KDIV_MAX);
 }
 
@@ -180,14 +198,23 @@ imx8mp_pll1443x_calc_kdiv(int mdiv, int pdiv, int sdiv, unsigned long rate, unsi
 unsigned long imx8mp_pll_recalc_rate(uint64_t pllbase, unsigned long parent_rate) {
 	uint32_t mdiv, pdiv, sdiv, plldiv, plldiv_ctl1, kdiv;
 
-	plldiv = _bordoisila_readl(pllbase + DIV_CTL0);
+	/* a PLL held in reset is not running, whatever its dividers say, and
+	 * a bypassed one passes its reference through; the clock search must
+	 * not pick a parent that has no clock on it */
+	uint32_t gnrl = _bordoisila_readl(pll_va(pllbase) + GNRL_CTL);
+	if (!(gnrl & RST_MASK))
+		return 0;
+	if (gnrl & BYPASS_MASK)
+		return parent_rate;
+
+	plldiv = _bordoisila_readl(pll_va(pllbase) + DIV_CTL0);
 	mdiv = BORDOISILA_GET_FIELD(IMX8MP_PLL14XX_MDIV_MASK, plldiv);
 	pdiv = BORDOISILA_GET_FIELD(IMX8MP_PLL14XX_PDIV_MASK, plldiv);
 	sdiv = BORDOISILA_GET_FIELD(IMX8MP_PLL14XX_SDIV_MASK, plldiv);
 
 	uint8_t type = imx8mp_get_pll_type(pllbase);
 	if (type == IMX_1443_PLL) {
-		plldiv_ctl1 = _bordoisila_readl(pllbase + DIV_CTL1);
+		plldiv_ctl1 = _bordoisila_readl(pll_va(pllbase) + DIV_CTL1);
 		kdiv = (int16_t)BORDOISILA_GET_FIELD(IMX8MP_PLL14XX_KDIV_MASK, plldiv_ctl1);
 	} else
 		kdiv = 0;
@@ -212,7 +239,9 @@ static void imx_pll14xx_calc_settings(uint64_t base,
 	uint32_t pll_div_ctl0, pll_div_ctl1;
 	int mdiv, pdiv, sdiv, kdiv;
 
-	long fout, rate_min, rate_max, dist, best = LONG_MAX;
+	/* int64_t, not long: this target is LLP64 (long is 32 bits), where
+	 * LONG_MAX truncated to -1 and no setting ever won */
+	int64_t fout, rate_min, rate_max, dist, best = INT64_MAX;
 
 	const struct imx_pll14xx_rate_table* tt;
 	tt = imx_get_pll_settings(base, rate);
@@ -229,16 +258,16 @@ static void imx_pll14xx_calc_settings(uint64_t base,
 		return;
 	}
 
-	pll_div_ctl0 = _bordoisila_readl(base + DIV_CTL0);
+	pll_div_ctl0 = _bordoisila_readl(pll_va(base) + DIV_CTL0);
 	mdiv = BORDOISILA_GET_FIELD(IMX8MP_PLL14XX_MDIV_MASK, pll_div_ctl0);
 	pdiv = BORDOISILA_GET_FIELD(IMX8MP_PLL14XX_PDIV_MASK, pll_div_ctl0);
 	sdiv = BORDOISILA_GET_FIELD(IMX8MP_PLL14XX_SDIV_MASK, pll_div_ctl0);
-	pll_div_ctl1 = _bordoisila_readl(base + DIV_CTL1);
+	pll_div_ctl1 = _bordoisila_readl(pll_va(base) + DIV_CTL1);
 
 	rate_min = imx8mp_pll14xx_calc_rate(mdiv, pdiv, sdiv, KDIV_MIN, prate);
 	rate_max = imx8mp_pll14xx_calc_rate(mdiv, pdiv, sdiv, KDIV_MAX, prate);
 
-	if (rate >= rate_min && rate <= rate_max) {
+	if ((int64_t)rate >= rate_min && (int64_t)rate <= rate_max) {
 		kdiv = imx8mp_pll1443x_calc_kdiv(mdiv, pdiv, sdiv, rate, prate);
 		fout = imx8mp_pll14xx_calc_rate(mdiv, pdiv, sdiv, kdiv, prate);
 		t->rate = (unsigned int)fout;
@@ -258,7 +287,7 @@ static void imx_pll14xx_calc_settings(uint64_t base,
 			kdiv = imx8mp_pll1443x_calc_kdiv(mdiv, pdiv, sdiv, rate, prate);
 			fout = imx8mp_pll14xx_calc_rate(mdiv, pdiv, sdiv, kdiv, prate);
 
-			dist = ABS((long)rate - (long)fout);
+			dist = ABS((int64_t)rate - fout);
 			if (dist < best) {
 				best = dist;
 				t->rate = (unsigned int)fout;
@@ -295,7 +324,7 @@ int imx8mp_pll1416x_determine_rate(uint64_t base, unsigned long rate) {
 			}
 		}
 
-		rate = _imx_pll1443x_tbl[14 - 1].rate;
+		rate = _imx_pll1443x_tbl[4 - 1].rate;
 		return rate;
 	}
 	return 0;
@@ -310,45 +339,45 @@ int imx8mp_pll1416x_set_rate(uint64_t base, unsigned long drate, unsigned long p
 		return 0;
 	}
 
-	tmp = _bordoisila_readl(base + DIV_CTL0);
+	tmp = _bordoisila_readl(pll_va(base) + DIV_CTL0);
 
 	if (!imx8mp_pll14xx_mp_change(rate, tmp)) {
 		tmp &= ~IMX8MP_PLL14XX_SDIV_MASK;
 		tmp |= BORDOISILA_PREP_FIELD(IMX8MP_PLL14XX_SDIV_MASK, rate->sdiv);
-		_bordoisila_writel(tmp, base + DIV_CTL0);
+		_bordoisila_writel(tmp, pll_va(base) + DIV_CTL0);
 		return 0;
 	}
 
 	/* bypass clock and set lock to pll output lock*/
-	tmp = _bordoisila_readl(base + GNRL_CTL);
+	tmp = _bordoisila_readl(pll_va(base) + GNRL_CTL);
 	tmp |= LOCK_SEL_MASK;
-	_bordoisila_writel(tmp, base + GNRL_CTL);
+	_bordoisila_writel(tmp, pll_va(base) + GNRL_CTL);
 
 	/* enable RST */
 	tmp &= ~RST_MASK;
-	_bordoisila_writel(tmp, base + GNRL_CTL);
+	_bordoisila_writel(tmp, pll_va(base) + GNRL_CTL);
 
 	/* enable bypass*/
 	tmp |= BYPASS_MASK;
-	_bordoisila_writel(tmp, base + GNRL_CTL);
+	_bordoisila_writel(tmp, pll_va(base) + GNRL_CTL);
 
 	div_val = BORDOISILA_PREP_FIELD(IMX8MP_PLL14XX_MDIV_MASK, rate->mdiv) |
 			  BORDOISILA_PREP_FIELD(IMX8MP_PLL14XX_PDIV_MASK, rate->pdiv) |
 			  BORDOISILA_PREP_FIELD(IMX8MP_PLL14XX_SDIV_MASK, rate->sdiv);
-	_bordoisila_writel(div_val, base + DIV_CTL0);
+	_bordoisila_writel(div_val, pll_va(base) + DIV_CTL0);
 
 	AuAA64BoardSleepUS(3);
 
 	/* disable RST */
 	tmp |= RST_MASK;
-	_bordoisila_writel(tmp, base + GNRL_CTL);
+	_bordoisila_writel(tmp, pll_va(base) + GNRL_CTL);
 
 	int ret = imx8mp_wait_lock(base);
 	if (ret)
 		return ret;
 
 	tmp &= ~BYPASS_MASK;
-	_bordoisila_writel(tmp, base + GNRL_CTL);
+	_bordoisila_writel(tmp, pll_va(base) + GNRL_CTL);
 
 	return 0;
 }
@@ -358,38 +387,38 @@ int imx8mp_pll1443x_set_rate(uint64_t base, unsigned long drate, unsigned long p
 	uint32_t gnrl_ctl, div_ctl0;
 	imx_pll14xx_calc_settings(base, drate, prate, &rate);
 
-	div_ctl0 = _bordoisila_readl(base + DIV_CTL0);
+	div_ctl0 = _bordoisila_readl(pll_va(base) + DIV_CTL0);
 
 	if (!imx8mp_pll14xx_mp_change(&rate, div_ctl0)) {
 		div_ctl0 &= ~IMX8MP_PLL14XX_SDIV_MASK;
 		div_ctl0 |= BORDOISILA_PREP_FIELD(IMX8MP_PLL14XX_SDIV_MASK, rate.sdiv);
-		_bordoisila_writel(div_ctl0, base + DIV_CTL0);
+		_bordoisila_writel(div_ctl0, pll_va(base) + DIV_CTL0);
 		_bordoisila_writel(BORDOISILA_PREP_FIELD(IMX8MP_PLL14XX_KDIV_MASK, rate.kdiv),
-						   base + DIV_CTL1);
+						   pll_va(base) + DIV_CTL1);
 		return 0;
 	}
 
 	/* enable rst */
-	gnrl_ctl = _bordoisila_readl(base + GNRL_CTL);
+	gnrl_ctl = _bordoisila_readl(pll_va(base) + GNRL_CTL);
 	gnrl_ctl &= ~RST_MASK;
-	_bordoisila_writel(gnrl_ctl, base + GNRL_CTL);
+	_bordoisila_writel(gnrl_ctl, pll_va(base) + GNRL_CTL);
 
 	/* enable bypass */
 	gnrl_ctl |= BYPASS_MASK;
-	_bordoisila_writel(gnrl_ctl, base + GNRL_CTL);
+	_bordoisila_writel(gnrl_ctl, pll_va(base) + GNRL_CTL);
 
 	div_ctl0 = BORDOISILA_PREP_FIELD(IMX8MP_PLL14XX_MDIV_MASK, rate.mdiv) |
 			   BORDOISILA_PREP_FIELD(IMX8MP_PLL14XX_PDIV_MASK, rate.pdiv) |
 			   BORDOISILA_PREP_FIELD(IMX8MP_PLL14XX_SDIV_MASK, rate.sdiv);
-	_bordoisila_writel(div_ctl0, base + DIV_CTL0);
+	_bordoisila_writel(div_ctl0, pll_va(base) + DIV_CTL0);
 
-	_bordoisila_writel(BORDOISILA_PREP_FIELD(IMX8MP_PLL14XX_KDIV_MASK, rate.kdiv), base + DIV_CTL0);
+	_bordoisila_writel(BORDOISILA_PREP_FIELD(IMX8MP_PLL14XX_KDIV_MASK, rate.kdiv), pll_va(base) + DIV_CTL1);
 
 	AuAA64BoardSleepUS(3);
 
 	/* disable rst*/
 	gnrl_ctl |= RST_MASK;
-	_bordoisila_writel(gnrl_ctl, base + GNRL_CTL);
+	_bordoisila_writel(gnrl_ctl, pll_va(base) + GNRL_CTL);
 
 	int ret = imx8mp_wait_lock(base);
 	if (ret)
@@ -397,7 +426,7 @@ int imx8mp_pll1443x_set_rate(uint64_t base, unsigned long drate, unsigned long p
 
 	/* bypass */
 	gnrl_ctl &= ~BYPASS_MASK;
-	_bordoisila_writel(gnrl_ctl, base + GNRL_CTL);
+	_bordoisila_writel(gnrl_ctl, pll_va(base) + GNRL_CTL);
 
 	return 0;
 }
@@ -406,7 +435,7 @@ int imx8mp_pll1443x_set_rate(uint64_t base, unsigned long drate, unsigned long p
 #define PLL_REF_SEL_SHIFT 0
 
 uint32_t imx8mp_pll_get_parent_rate(uint64_t pll_base) {
-	uint32_t gnrl_ctl = _bordoisila_readl(pll_base + GNRL_CTL);
+	uint32_t gnrl_ctl = _bordoisila_readl(pll_va(pll_base) + GNRL_CTL);
 	uint32_t ref_sel = BORDOISILA_GET_FIELD(PLL_REF_SEL_MASK, gnrl_ctl);
 
 	switch (ref_sel) {
@@ -422,29 +451,84 @@ uint32_t imx8mp_pll_get_parent_rate(uint64_t pll_base) {
 }
 
 int imx8mp_wait_lock(uint64_t base) {
-	uint32_t val;
-	return _bordoisila_readl_poll_timeout(base + GNRL_CTL, val & LOCK_STATUS, 0, LOCK_TIMEOUT_US);
+	return bordoisila_poll32((volatile void*)pll_va(base), GNRL_CTL, LOCK_STATUS, LOCK_STATUS,
+							LOCK_TIMEOUT_US);
 }
 
 void imx8mp_pll_prepare(uint64_t base) {
 	uint32_t val;
 
-	val = _bordoisila_readl(base + GNRL_CTL);
+	val = _bordoisila_readl(pll_va(base) + GNRL_CTL);
 	if (val & RST_MASK) {
 		AuTextOut("[aurora]: imx8mp_pll_prepare: reset mask is already set for base : %x \r\n",
 				  base);
 		return;
 	}
 	val |= BYPASS_MASK;
-	_bordoisila_writel(val, base + GNRL_CTL);
+	_bordoisila_writel(val, pll_va(base) + GNRL_CTL);
 	val |= RST_MASK;
-	_bordoisila_writel(val, base + GNRL_CTL);
+	_bordoisila_writel(val, pll_va(base) + GNRL_CTL);
 
 	// wait lock
 	imx8mp_wait_lock(base);
 
 	val &= ~BYPASS_MASK;
-	_bordoisila_writel(val, base + GNRL_CTL);
+	_bordoisila_writel(val, pll_va(base) + GNRL_CTL);
+}
+
+/* GNRL_CTL bit 13 on the audio / video PLLs: the output gate the clock
+ * slices see as audio_pll1_out */
+#define AUDIO_PLL_CLKE BORDOISILA_BIT(13)
+
+/**
+ * @brief imx8mp_audio_pll1_enable -- AUDIO_PLL1 at 393.216 MHz, the rate the
+ * SoC device tree assigns: 24 MHz * (262 + 9437 / 65536) / (2 * 2^3), a
+ * multiple of 48 kHz (SAI1 takes 24.576 MHz = /16 from it). Called before
+ * the clock tree is built, so the rate it reads back is the real one; a
+ * PLL U-Boot already left at this rate is only ungated.
+ */
+int imx8mp_audio_pll1_enable() {
+	const uint64_t base = __IMX8MP_AUDIO_PLL1_GEN_CTRL;
+	const uint32_t div0 = BORDOISILA_PREP_FIELD(IMX8MP_PLL14XX_MDIV_MASK, 262) |
+						  BORDOISILA_PREP_FIELD(IMX8MP_PLL14XX_PDIV_MASK, 2) |
+						  BORDOISILA_PREP_FIELD(IMX8MP_PLL14XX_SDIV_MASK, 3);
+	const uint32_t div1 = BORDOISILA_PREP_FIELD(IMX8MP_PLL14XX_KDIV_MASK, 9437);
+	const uint32_t div0_mask =
+		IMX8MP_PLL14XX_MDIV_MASK | IMX8MP_PLL14XX_PDIV_MASK | IMX8MP_PLL14XX_SDIV_MASK;
+
+	uint32_t gnrl = _bordoisila_readl(pll_va(base) + GNRL_CTL);
+	uint32_t cur0 = _bordoisila_readl(pll_va(base) + DIV_CTL0) & div0_mask;
+	uint32_t cur1 = _bordoisila_readl(pll_va(base) + DIV_CTL1) & IMX8MP_PLL14XX_KDIV_MASK;
+	if ((gnrl & RST_MASK) && !(gnrl & BYPASS_MASK) && (gnrl & LOCK_STATUS) && cur0 == div0 &&
+		cur1 == div1) {
+		_bordoisila_writel(gnrl | AUDIO_PLL_CLKE, pll_va(base) + GNRL_CTL);
+		return 0;
+	}
+
+	/* output gated and bypassed while the PLL is held in reset and
+	 * reprogrammed; nothing is clocked from it yet */
+	gnrl &= ~AUDIO_PLL_CLKE;
+	_bordoisila_writel(gnrl, pll_va(base) + GNRL_CTL);
+	gnrl |= BYPASS_MASK;
+	_bordoisila_writel(gnrl, pll_va(base) + GNRL_CTL);
+	gnrl &= ~RST_MASK;
+	_bordoisila_writel(gnrl, pll_va(base) + GNRL_CTL);
+
+	_bordoisila_writel(div0, pll_va(base) + DIV_CTL0);
+	_bordoisila_writel(div1, pll_va(base) + DIV_CTL1);
+	AuAA64BoardSleepUS(3);
+
+	gnrl |= RST_MASK;
+	_bordoisila_writel(gnrl, pll_va(base) + GNRL_CTL);
+	if (imx8mp_wait_lock(base)) {
+		BPrintK(BORDOISILA_ERROR, "imx8mp: audio pll1 did not lock \r\n");
+		return -1;
+	}
+	gnrl &= ~BYPASS_MASK;
+	_bordoisila_writel(gnrl, pll_va(base) + GNRL_CTL);
+	gnrl |= AUDIO_PLL_CLKE;
+	_bordoisila_writel(gnrl, pll_va(base) + GNRL_CTL);
+	return 0;
 }
 
 #endif

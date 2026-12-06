@@ -34,6 +34,8 @@
 #include <color.h>
 #include "surface.h"
 #include "alpha.h"
+#include "render.h"
+#include "shadow.h"
 
 uint32_t* backSurface;
 static uint32_t* screenBlur;
@@ -68,11 +70,17 @@ void DeodhaiBackSurfaceUpdate(ChCanvas* canv, int x, int y, int w, int h) {
 	if (w <= 0 || h <= 0)
 		return;
 
-	for (int j = 0; j < h; j++) {
-		_fastcpy(canv->buffer + (y + j) * canv->canvasWidth + x,
-				 wallp + (y + j) * canv->canvasWidth + x,
-				 (size_t)w * 4);
-	}
+	/* while the wallpaper is drawn the canvas is the back surface itself */
+	if (lfb == wallp)
+		return;
+
+	/* through the renderer: a GPU copy for large areas */
+	DeoSurface dst = DeoCanvasSurface(canv);
+	DeoSurface src = {wallp, (int)canv->canvasWidth, (int)canv->canvasHeight,
+					  (int)canv->canvasWidth};
+	DeoRender()->copy(&dst, x, y, &src, x, y, w, h);
+	/* window drop shadows lie on the wallpaper: back with it */
+	DeoShadowPaint(canv, x, y, w, h);
 }
 
 /*

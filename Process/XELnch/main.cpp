@@ -215,11 +215,23 @@ static void XlLaunch(uint8_t ai) {
 		_KePrint("[XELnch]: failed to create process for %s \r\n", a->title);
 		return;
 	}
-	char* argv[1];
+	/* the parameter, split at spaces: up to XL_ARGS_MAX arguments */
+	enum { XL_ARGS_MAX = 8 };
+	char args[XL_PARAM_MAX];
+	char* argv[XL_ARGS_MAX];
 	int argc = 0;
 	if (a->param[0] && strcmp(a->param, "Null") != 0) {
-		argv[0] = a->param;
-		argc = 1;
+		strcpy(args, a->param);
+		char* p = args;
+		while (*p && argc < XL_ARGS_MAX) {
+			while (*p == ' ')
+				*p++ = 0;
+			if (!*p)
+				break;
+			argv[argc++] = p;
+			while (*p && *p != ' ')
+				p++;
+		}
 	}
 	_KeProcessLoadExec(id, a->path, argc, argc ? argv : NULL);
 }

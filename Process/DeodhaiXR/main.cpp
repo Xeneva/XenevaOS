@@ -49,6 +49,7 @@
 #include "resize.h"
 #include "clip.h"
 #include "_fastcpy.h"
+#include "screenshot.h"
 #include "animation.h"
 #include "alpha.h"
 #include "paperash.h"
@@ -56,6 +57,8 @@
 #include <xe_neon.h>
 #include <keycode.h>
 #include "compose.h"
+#include "render.h"
+#include "shadow.h"
 #include "unikernel.h"
 #include "xr_present.h"
 #include "paperfly.h"
@@ -118,6 +121,9 @@ static int gpu_fd;
 static bool _gpu_enabled;
 static bool _gpu_userspace;
 static int gpu_display_id;
+/* the screen overlay (DEODHAI_MESSAGE_SET_OVERLAY): above every window,
+ * every input event goes to it */
+static Window* overlayWin;
 
 #define DEODHAI_TARGET_FPS 60
 #define FRAME_TIME_MS	   (1000 / DEODHAI_TARGET_FPS)
@@ -127,6 +133,37 @@ static void DeodhaiComposeMaximize(ChCanvas* canv, Window* win, const Rect* cur,
 static void DeodhaiComposePaperFly(ChCanvas* CANV);
 void DeodhaiWindowShowNow(Window* win);
 static void DeodhaiComposePaperAsh(ChCanvas* canv);
+
+static bool DeodhaiOverlayActive() {
+	return overlayWin && !((WinSharedInfo*)overlayWin->sharedInfo)->hide;
+}
+
+/*
+ * DeodhaiOverlayCovers -- an always-on-top window the overlay hides (the
+ * overlay covers its whole rectangle, or the whole screen): it is not
+ * composed while the overlay is up
+ */
+bool DeodhaiOverlayCovers(Window* w) {
+	if (!DeodhaiOverlayActive() || w == overlayWin)
+		return false;
+	WinSharedInfo* o = (WinSharedInfo*)overlayWin->sharedInfo;
+	WinSharedInfo* i = (WinSharedInfo*)w->sharedInfo;
+	if (o->x <= 0 && o->y <= 0 && o->x + o->width >= (int)screen_w && o->y + o->height >= (int)screen_h)
+		return true;
+	return i->x >= o->x && i->y >= o->y && i->x + i->width <= o->x + o->width &&
+		   i->y + i->height <= o->y + o->height;
+}
+
+/*
+ * DeodhaiOverlayDefer -- take a hidden window's damage without drawing it
+ * (the overlay's close redraws every always-on-top window whole)
+ */
+void DeodhaiOverlayDefer(WinSharedInfo* info) {
+	info->rect_count = 0;
+	WinSharedFlagStore(&info->dirty, false);
+	if (!info->windowReady)
+		info->windowReady = 1;
+}
 
 /**
  * @brief DeodhaiAllocateNewHandle -- get a new window handle
@@ -483,6 +520,19 @@ void XRComposeFrame(ChCanvas* canvas) {
 	/* drawn before the cursor, so taken away after it */
 	DeodhaiMaibraUndraw(canvas);
 
+	/* drop shadows that moved, appeared or went: their old and new places
+	 * get the wallpaper (and the shadows on it) back, every window is
+	 * recomposed over them */
+	if (DeoShadowTrack()) {
+		_window_update_all_ = true;
+		_always_on_top_update = true;
+	}
+
+	/* from the wallpaper restore to the last normal window everything is
+	 * drawn through the renderer: one GPU batch (whatever draws with the
+	 * CPU in between flushes it first) */
+	DeoRenderBatchBegin();
+
 	int _back_d_count_ = BackDirtyGetDirtyCount();
 
 	/* here we redraw all dirty surface area*/
@@ -539,6 +589,7 @@ void XRComposeFrame(ChCanvas* canvas) {
 			AddDirtyClip(0, 0, (int)canvas->canvasWidth, (int)canvas->canvasHeight);
 		}
 	}
+	DeoRenderBatchEnd();
 
 	/**
 	 * Always on Top window , stacking order
@@ -554,6 +605,10 @@ void XRComposeFrame(ChCanvas* canvas) {
 
 		if (info->hide)
 			continue;
+		if (DeodhaiOverlayCovers(win)) {
+			DeodhaiOverlayDefer(info);
+			continue;
+		}
 
 		_compose_always_on_top_dirty(canvas, info, _window_moving_, focusedWin, win);
 
@@ -1267,6 +1322,12 @@ void DeodhaiBroadcastMouse(int mouse_x, int mouse_y, int button) {
 	Window* mouseWin = NULL;
 	bool cursorRestore;
 
+	if (DeodhaiOverlayActive()) {
+		mouseGrabWin = NULL;
+		mouseWin = overlayWin;
+		goto broadcast;
+	}
+
 	if (mouseGrabWin) {
 		Window* grab = mouseGrabWin;
 		if (!(button & 1))
@@ -1415,8 +1476,12 @@ static void DeodhaiHandleMouseInput(ChCanvas* canv, const AuInputMessage* input)
 	currentCursor->xpos = input->xpos;
 	currentCursor->ypos = input->ypos;
 	int button = input->button_state;
+	/* the overlay gets the pointer before Maibra and the 3D space */
+	if (DeodhaiOverlayActive()) {
+		DeodhaiBroadcastMouse(currentCursor->xpos, currentCursor->ypos, button);
+	}
 	/* a Maibra drag owns the pointer until the button comes up */
-	if (DeodhaiMaibraMouse(currentCursor->xpos, currentCursor->ypos, button)) {
+	else if (DeodhaiMaibraMouse(currentCursor->xpos, currentCursor->ypos, button)) {
 		if (!(button & 1))
 			mouseGrabWin = NULL; /* the drop ate the release */
 	}
@@ -1426,8 +1491,11 @@ static void DeodhaiHandleMouseInput(ChCanvas* canv, const AuInputMessage* input)
 	else
 #endif
 	{
-		DeodhaiWindowCheckResizable(currentCursor->xpos, currentCursor->ypos, button);
-		DeodhaiWindowCheckDraggable(currentCursor->xpos, currentCursor->ypos, button);
+		/* the overlay takes the pointer as it is: no window drags under it */
+		if (!DeodhaiOverlayActive()) {
+			DeodhaiWindowCheckResizable(currentCursor->xpos, currentCursor->ypos, button);
+			DeodhaiWindowCheckDraggable(currentCursor->xpos, currentCursor->ypos, button);
+		}
 		DeodhaiBroadcastMouse(currentCursor->xpos, currentCursor->ypos, button);
 	}
 
@@ -1693,14 +1761,15 @@ void DeodhaiWindowHide(Window* win) {
  * @param code -- key code
  */
 void DeodhaiBroadcastKey(int code) {
-	if (!focusedWin)
+	Window* target = DeodhaiOverlayActive() ? overlayWin : focusedWin;
+	if (!target)
 		return;
 	PostEvent e;
 	memset(&e, 0, sizeof(PostEvent));
 	e.type = DEODHAI_REPLY_KEY_EVENT;
 	e.dword = code;
-	e.dword2 = focusedWin->handle;
-	e.to_id = focusedWin->ownerId;
+	e.dword2 = target->handle;
+	e.to_id = target->ownerId;
 	e.from_id = POSTBOX_ROOT_ID;
 	_KeFileIoControl(postbox_fd, POSTBOX_PUT_EVENT, &e);
 }
@@ -1764,6 +1833,7 @@ void DeodhaiCloseWindow(Window* win) {
 		Window* next = popup->next;
 		free(popup->title);
 		_KeUnmapSharedMem(popup->shWinKey);
+		DeoRender()->forget(popup->backBuffer);
 		_KeUnmapSharedMem(popup->backBufferKey);
 		ReleaseWindowEffects(popup);
 		free(popup);
@@ -1772,6 +1842,7 @@ void DeodhaiCloseWindow(Window* win) {
 
 	_KePrint("Unmapping shared mems \r\n");
 	_KeUnmapSharedMem(win->shWinKey);
+	DeoRender()->forget(win->backBuffer);
 	_KeUnmapSharedMem(win->backBufferKey);
 	_KePrint("Unmapped all shared mems from deodhai side for process\r\n");
 	ReleaseWindowEffects(win);
@@ -1785,11 +1856,19 @@ void DeodhaiCloseWindow(Window* win) {
 	/* an always-on-top window lives in the alwaysOnTop list, not rootWin;
 	 * removing it via the rootWin-only helper corrupts both lists
 	 * (leaves alwaysOnTop/alwaysOnTopLast dangling to freed memory) --axiss */
+	if (win == overlayWin) {
+		/* everything it hid comes back whole */
+		overlayWin = NULL;
+		BackDirtyAdd(0, 0, (int)screen_w, (int)screen_h);
+		_window_update_all_ = true;
+		_always_on_top_update = true;
+	}
 	if (flags & WINDOW_FLAG_ALWAYS_ON_TOP)
 		DeodhaiRemoveWindowAlwaysOnTop(win);
 	else
 		DeodhaiRemoveWindow(win);
 	_KePrint("Removing window \r\n");
+	DeoShadowWindowGone(win);
 	free(win->title);
 	free(win);
 	PostEvent e;
@@ -1921,6 +2000,8 @@ int main(int argc, char* argv[]) {
 	ChitralekhaKeyInitialise();
 
 	_KePrint("Canvas updated \r\n");
+	/* GPU renderer when the GPU driver can compose, else the CPU */
+	DeoRenderInit();
 
 	/* Prefer the user-space GPU proxy when GPUSRV=1. Keep the old kernel
 	 * device as a deliberate fallback for normal builds and supervisor
@@ -2455,7 +2536,7 @@ int main(int argc, char* argv[]) {
 				if (reszWin == removable)
 					reszWin = NULL;
 				DeodhaiPaperFlyCancel(removable);
-				if (!neverShown) {
+				if (!neverShown && removable != overlayWin) {
 					PaperAshPlane plane;
 					plane.valid = false;
 #ifdef __XENEVA_COMPOSE3D__
@@ -2512,6 +2593,32 @@ int main(int argc, char* argv[]) {
 #ifdef __DEODHAI_COMPOSE3D__
 			Deodhai3DSetEnabled(event.dword != 0);
 #endif
+			memset(&event, 0, sizeof(PostEvent));
+		}
+
+		/* a client's always-on-top window becomes the screen overlay */
+		if (event.type == DEODHAI_MESSAGE_SET_OVERLAY) {
+			for (Window* win = alwaysOnTop; win != NULL; win = win->next) {
+				if (win->handle == event.dword && win->ownerId == event.from_id) {
+					/* last in the list: composed after every other */
+					DeodhaiRemoveWindowAlwaysOnTop(win);
+					DeodhaiAddWindowAlwaysOnTop(win);
+					overlayWin = win;
+					WinSharedFlagStore(&((WinSharedInfo*)win->sharedInfo)->updateEntireWindow, true);
+					_always_on_top_update = true;
+					break;
+				}
+			}
+			memset(&event, 0, sizeof(PostEvent));
+		}
+
+		/* the frame just composed (2D or 3D), for Process/Screenshot */
+		if (event.type == DEODHAI_MESSAGE_SCREENSHOT) {
+			DeodhaiScreenshotRequest(canv, currentCursor, postbox_fd, &event);
+			memset(&event, 0, sizeof(PostEvent));
+		}
+		if (event.type == DEODHAI_MESSAGE_SCREENSHOT_DONE) {
+			DeodhaiScreenshotDone(event.dword);
 			memset(&event, 0, sizeof(PostEvent));
 		}
 

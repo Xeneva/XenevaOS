@@ -35,6 +35,8 @@
 #include <string.h>
 #include "boxblur.h"
 #include "alpha.h"
+#include "render.h"
+#include "shadow.h"
 
 uint16_t shared_win_key_prefix = 1000;
 uint16_t back_buffer_key_prefix = 400;
@@ -48,6 +50,12 @@ static uint16_t DeodhaiNextShmKey() {
 	if (next_shm_key > DEODHAI_SHM_KEY_LAST)
 		next_shm_key = DEODHAI_SHM_KEY_FIRST;
 	return key;
+}
+
+/* a shared memory key from the compositor's range, for segments other
+ * than a window's (screenshot.cpp) */
+uint16_t DeodhaiAllocShmKey() {
+	return DeodhaiNextShmKey();
 }
 
 /*
@@ -92,6 +100,7 @@ void ReleaseWindowEffects(Window* win) {
 		_KeMemUnmap(win->glassTmp, bytes);
 	win->glassBlur = win->glassTmp = NULL;
 	win->glassBlurValid = false;
+	DeoShadowRelease(win);
 #ifdef SHADOW_ENABLED
 	size_t shadowBytes = (size_t)(win->originalW + 2 * SHADOW_SIZE) *
 						 (win->originalH + 2 * SHADOW_SIZE) * sizeof(uint32_t);
@@ -133,6 +142,7 @@ bool ResizeWindowBackBuffer(Window* win, int width, int height) {
 		WindowStretchCopy(buffer, width, height, win->backBuffer, win->originalW, win->originalH);
 	else
 		memset(buffer, 0, bytes);
+	DeoRender()->forget(win->backBuffer);
 	_KeUnmapSharedMem(win->backBufferKey);
 	win->backBuffer = buffer;
 	win->backBufferKey = key;

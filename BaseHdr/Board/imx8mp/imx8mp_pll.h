@@ -141,4 +141,11 @@ extern unsigned long imx8mp_pll_recalc_rate(uint64_t pllbase, unsigned long pare
 
 extern uint32_t imx8mp_pll_get_parent_rate(uint64_t pll_base);
 
+/**
+ * @brief imx8mp_audio_pll1_enable -- AUDIO_PLL1 at 393.216 MHz (8192 * 48 kHz)
+ * with its output gate on; before the clock tree reads the PLL rates
+ * @return 0, or -1 when the PLL did not lock
+ */
+extern int imx8mp_audio_pll1_enable();
+
 #endif

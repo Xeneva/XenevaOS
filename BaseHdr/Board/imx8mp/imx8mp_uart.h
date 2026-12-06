@@ -197,5 +197,10 @@ extern int au_imx8mp_uart_getc();
 
 extern void au_imx8np_uart_initialize(uint64_t base);
 
+/**
+ * @brief au_imx8mp_uart_getc_nb -- non blocking receive, -1 when empty
+ */
+extern int au_imx8mp_uart_getc_nb();
+
 
 #endif

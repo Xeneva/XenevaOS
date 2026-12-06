@@ -130,6 +130,19 @@ typedef struct _fat_lfn_ {
 } FatLFN;
 #pragma pack(pop)
 
+/* a long name being read: the 0x0F entries in front of a short entry */
+typedef struct _fat_lfn_name_ {
+	char name[256];
+	uint8_t sum;
+	int next;
+	bool valid;
+} FatLfnName;
+
+extern void FatLfnReset(FatLfnName* a);
+extern void FatLfnFeed(FatLfnName* a, const uint8_t* entry);
+/* the long name of short entry short_name, NULL when it has none */
+extern const char* FatLfnTake(FatLfnName* a, uint8_t* short_name);
+
 #define FSTYPE_FAT12 1
 #define FSTYPE_FAT16 2
 #define FSTYPE_FAT32 3
@@ -160,6 +173,15 @@ typedef struct _FatFS_ {
 	uint8_t* __FatCache;
 	uint64_t __FatCacheLBA;
 	bool __FatCacheValid;
+	/* while a file is written (FatFatDefer .. FatFatFlush) the FAT sector
+	 * it changes is held here and written once, when another sector is
+	 * needed or the write ends: not twice (both FATs) per cluster linked */
+	bool __FatCacheDirty;
+	bool __FatDefer;
+	/* FatWrite's run buffer (FAT_RUN_PAGES contiguous pages, made on the
+	 * first long write): whole clusters that follow each other on disk
+	 * go out in one request */
+	uint8_t* __WriteRun;
 	uint8_t* __DirCache;
 	uint64_t __DirCacheLBA;
 	bool __DirCacheValid;
@@ -229,6 +251,19 @@ extern void FatAllocCluster(AuVFSNode* fsys, int position, uint32_t n_value);
 * @param cluster -- cluster to clear
 */
 extern void FatClearCluster(AuVFSNode* node, uint32_t cluster);
+
+/**
+ * FatDirNextCluster -- the cluster after a directory cluster, growing the
+ * directory by a zeroed cluster past its last one; 0: volume full
+ */
+extern uint32_t FatDirNextCluster(AuVFSNode* fsys, uint32_t cluster);
+
+/**
+ * FatFatDefer / FatFatFlush -- hold FAT changes in the FAT sector cache
+ * from here until the flush, which writes them out (every FAT copy)
+ */
+extern void FatFatDefer(AuVFSNode* fsys);
+extern void FatFatFlush(AuVFSNode* fsys);
 
 /*
 * FatReadFAT -- read the file allocation table

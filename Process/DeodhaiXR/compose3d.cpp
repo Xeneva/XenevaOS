@@ -28,6 +28,7 @@
 **/
 
 #include "compose3d.h"
+#include "compose3d_gpu.h"
 #include "compose.h"
 #include "cursor.h"
 #include "xr_present.h"
@@ -51,6 +52,8 @@
 /* ---- provided by main.cpp ------------------------------------------- */
 extern Window* _get_root_window();
 extern Window* _get_always_on_top();
+extern bool DeodhaiOverlayCovers(Window* w);
+extern void DeodhaiOverlayDefer(WinSharedInfo* info);
 extern Window* _get_focused_window();
 extern Cursor* _get_current_cursor();
 extern void _take_update_bits(bool* window_update_all, bool* always_on_top_update);
@@ -734,6 +737,7 @@ static void _compose3d_drop(Win3D* e) {
 	if (e->tear >= 0)
 		g_tears[e->tear].used = false;
 	e->tear = -1;
+	Deo3DGpuForget(e->win);
 	_compose3d_hash_remove((int)(e - g_win3d));
 	e->used = false;
 	e->win = NULL;
@@ -1353,6 +1357,9 @@ static void _compose3d_update_entry(Win3D* e, Win3D* parent, bool full, bool upd
 				   e->center.x != e->lastCenter.x || e->center.y != e->lastCenter.y ||
 				   e->center.z != e->lastCenter.z;
 	_compose3d_tear_update(e, full, changed);
+	/* a GPU copy of the window's pixels is refreshed when they may differ */
+	if (e->w != e->lastW || e->h != e->lastH || (e->visible && !e->lastVisible))
+		Deo3DGpuChanged(e->win);
 	if (!full) {
 		if (changed) {
 			if (e->lastVisible && e->lastDrawable)
@@ -1361,6 +1368,7 @@ static void _compose3d_update_entry(Win3D* e, Win3D* parent, bool full, bool upd
 				_compose3d_add_region(e->bbox.x, e->bbox.y, e->bbox.w, e->bbox.h);
 		} else if (updateAll && e->visible && e->drawable) {
 			_compose3d_add_region(e->bbox.x, e->bbox.y, e->bbox.w, e->bbox.h);
+			Deo3DGpuChanged(e->win);
 		}
 	}
 
@@ -1380,8 +1388,10 @@ static void _compose3d_update_entry(Win3D* e, Win3D* parent, bool full, bool upd
 					_compose3d_add_region(e->bbox.x, e->bbox.y, e->bbox.w, e->bbox.h);
 			}
 			e->ackDamage = true;
+			Deo3DGpuChanged(e->win);
 		}
 		if (WinSharedFlagLoad(&info->updateEntireWindow)) {
+			Deo3DGpuChanged(e->win);
 			if (e->drawable && !full)
 				_compose3d_add_region(e->bbox.x, e->bbox.y, e->bbox.w, e->bbox.h);
 			e->ackEntire = true;
@@ -1872,6 +1882,10 @@ static void _compose3d_compose_hud(ChCanvas* canvas, bool hudFull) {
 		WinSharedInfo* info = (WinSharedInfo*)w->sharedInfo;
 		if (info->hide)
 			continue;
+		if (DeodhaiOverlayCovers(w)) {
+			DeodhaiOverlayDefer(info);
+			continue;
+		}
 		bool redraw = hudFull;
 		for (int i = 0; i < g_regionCount && !redraw; i++)
 			redraw = _compose3d_rect_overlap(&g_regions[i], info->x, info->y, info->width, info->height);
@@ -2483,6 +2497,42 @@ bool Deodhai3DScreenToWindow(Window* win, int sx, int sy, int* lx, int* ly) {
 /**
  * @brief XRComposeFrame3D -- the 3D compose pipeline
  */
+/* the window into one region on the 3D core; false: the CPU mapper draws
+ * it (a tear, no GPU). Torn windows stay on the CPU, which owns the tear
+ * geometry. */
+static bool _compose3d_gpu_window(const Win3D* e, const Rect* reg) {
+	if (e->tear >= 0 && e->tearBoxValid)
+		return false;
+	WinSharedInfo* info = (WinSharedInfo*)e->win->sharedInfo;
+	const uint32_t* src = e->win->backBuffer;
+	if (!src || !e->drawable || info->width != e->w || info->height != e->h)
+		return true; /* the CPU would not draw it either */
+	Rect clip;
+	clip.x = e->bbox.x > reg->x ? e->bbox.x : reg->x;
+	clip.y = e->bbox.y > reg->y ? e->bbox.y : reg->y;
+	int x1 = (e->bbox.x + e->bbox.w) < (reg->x + reg->w) ? (e->bbox.x + e->bbox.w) : (reg->x + reg->w);
+	int y1 = (e->bbox.y + e->bbox.h) < (reg->y + reg->h) ? (e->bbox.y + e->bbox.h) : (reg->y + reg->h);
+	clip.w = x1 - clip.x;
+	clip.h = y1 - clip.y;
+	if (clip.w <= 0 || clip.h <= 0)
+		return true;
+	Deo3DGpuQuad q;
+	q.key = e->win;
+	q.handle = e->handle;
+	q.pixels = src;
+	q.width = e->w;
+	q.height = e->h;
+	for (int k = 0; k < 4; k++) {
+		Vec3 p = _compose3d_madd(&e->camO, (k & 1) ? (float)e->w : 0.0f, &e->camU);
+		p = _compose3d_madd(&p, (k & 2) ? (float)e->h : 0.0f, &e->camV);
+		q.corner[k][0] = p.x;
+		q.corner[k][1] = p.y;
+		q.corner[k][2] = p.z;
+	}
+	q.opacity = info->alpha ? (float)info->alphaValue : 1.0f;
+	return Deo3DGpuDraw(&q, &clip);
+}
+
 void XRComposeFrame3D(ChCanvas* canvas) {
 	if (!Deodhai3DEnabled() || canvas != g3d.canvas) {
 		XRComposeFrame(canvas);
@@ -2601,6 +2651,17 @@ void XRComposeFrame3D(ChCanvas* canvas) {
 		ashDepth[k] = d;
 		ashSlot[k] = i;
 	}
+	/* the windows on the 3D core when there is one (not under ash, which
+	 * interleaves its CPU drawing with the windows): the regions' backdrop
+	 * first on the CPU, then the windows queue on the GPU; a window the GPU
+	 * declines waits for the queue and is drawn by the CPU mapper */
+	bool gpu = ashCount == 0 && g_regionCount > 0 &&
+			   Deo3DGpuBegin(canvas, g3d.f, g3d.cx, g3d.cy + g3d.shear);
+	if (gpu && (!full || fading))
+		for (int r = 0; r < g_regionCount; r++) {
+			const Rect* reg = &g_regions[r];
+			DeodhaiBackSurfaceUpdate(canvas, reg->x, reg->y, reg->w, reg->h);
+		}
 	int w0 = 0;
 	for (int pass = 0; pass <= ashCount; pass++) {
 		int w1 = g_orderCount;
@@ -2612,19 +2673,26 @@ void XRComposeFrame3D(ChCanvas* canvas) {
 		for (int r = 0; r < g_regionCount; r++) {
 			const Rect* reg = &g_regions[r];
 			/* a full frame already copied the fresh panorama to the canvas */
-			if (pass == 0 && (!full || fading))
+			if (pass == 0 && (!full || fading) && !gpu)
 				DeodhaiBackSurfaceUpdate(canvas, reg->x, reg->y, reg->w, reg->h);
 			for (int i = w0; i < w1; i++) {
 				const Win3D* e = g_order[i];
-				if (e->visible && e->drawable &&
-					_compose3d_rect_overlap(reg, e->bbox.x, e->bbox.y, e->bbox.w, e->bbox.h))
-					_compose3d_draw_window(canvas, e, reg, lod);
+				if (!e->visible || !e->drawable ||
+					!_compose3d_rect_overlap(reg, e->bbox.x, e->bbox.y, e->bbox.w, e->bbox.h))
+					continue;
+				if (gpu && _compose3d_gpu_window(e, reg))
+					continue;
+				if (gpu)
+					Deo3DGpuFlush();
+				_compose3d_draw_window(canvas, e, reg, lod && !gpu);
 			}
 		}
 		if (pass < ashCount)
 			DeodhaiPaperAshDrawOne(canvas, ashSlot[pass], NULL);
 		w0 = w1;
 	}
+	if (gpu)
+		Deo3DGpuEnd();
 	for (int r = 0; r < g_regionCount; r++) {
 		const Rect* reg = &g_regions[r];
 		/* flying papers above the windows, below the HUD */

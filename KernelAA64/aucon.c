@@ -75,6 +75,12 @@ bool bypass_autextout;
  * live desktop. UART output never routes through here and is unaffected. */
 static bool display_owned;
 
+/* Set when a framebuffer was attached after boot on a board whose console
+ * started out on the serial port (AuConsoleAttachFramebuffer): kernel text
+ * keeps going out on the UART as well as on the screen, so the serial log
+ * stays complete. */
+static bool serial_mirror;
+
 /* Present hook for the no-compositor case (see aucon.h). Skipped once the
  * display token is claimed; from there the compositor owns presentation
  * and must not fight a second submitter over the GPU command queue. */
@@ -500,6 +506,115 @@ static size_t AuConsoleWrite(AuVFSNode* node, AuVFSNode* file, uint64_t* buffer,
 	return length;
 }
 
+/*
+ * Headless console. A board started without a framebuffer (U-Boot on the
+ * Verdin iMX8M Plus offers no GOP) still needs /dev/console for init's
+ * --term mode: it becomes the serial port. Output goes out as written (a
+ * terminal emulator on the other end handles ANSI sequences), with LF
+ * expanded to CR LF; input is the UART receive FIFO, polled.
+ */
+static size_t AuConsoleSerialWrite(AuVFSNode* node, AuVFSNode* file, uint64_t* buffer,
+								   uint32_t length) {
+	(void)node;
+	(void)file;
+	if (!buffer)
+		return 0;
+	uint8_t* in = (uint8_t*)buffer;
+	for (uint32_t i = 0; i < length; i++) {
+		char c = (char)in[i];
+		if (c == '\n')
+			uartPutc('\r');
+		if (c == '\b') {
+			/* xesh erases with a bare BS; a serial terminal only moves */
+			uartPutc('\b');
+			uartPutc(' ');
+		}
+		uartPutc(c);
+	}
+	return length;
+}
+
+static size_t AuConsoleSerialRead(AuVFSNode* node, AuVFSNode* file, uint64_t* buffer,
+								  uint32_t length) {
+	(void)node;
+	(void)file;
+	if (!buffer || !length)
+		return 0;
+	uint8_t* out = (uint8_t*)buffer;
+	uint32_t n = 0;
+	while (n < length) {
+		int c = uartGetcNonBlocking();
+		if (c < 0) {
+			if (n)
+				break;
+			AuThread* thr = AuGetCurrentThread();
+			if (thr) {
+				AuSleepThread(thr, 10);
+				AuScheduleNext();
+			}
+			continue;
+		}
+		if (c == '\r')
+			c = '\n';
+		else if (c == 0x7F) /* terminals send DEL for the backspace key */
+			c = '\b';
+		out[n++] = (uint8_t)c;
+		if (c == '\n')
+			break;
+	}
+	return n;
+}
+
+static int AuConsoleSerialIoControl(AuVFSNode* file, int code, void* arg) {
+	(void)file;
+	(void)code;
+	(void)arg;
+	/* no screen behind this console: every display request fails */
+	return -1;
+}
+
+static void AuConsoleSerialInitialise() {
+	AuVFSNode* fsys = AuVFSFind("/dev");
+	if (!fsys)
+		return;
+	AuVFSNode* file = (AuVFSNode*)kmalloc(sizeof(AuVFSNode));
+	if (!file)
+		return;
+	memset(file, 0, sizeof(AuVFSNode));
+	strcpy(file->filename, "console");
+	file->flags = FS_FLAG_DEVICE;
+	file->read = AuConsoleSerialRead;
+	file->write = AuConsoleSerialWrite;
+	file->iocontrol = AuConsoleSerialIoControl;
+	AuDevFSAddFile(fsys, "/", file);
+	AuTextOut("[aurora]: no framebuffer, /dev/console is the serial port \r\n");
+}
+
+/*
+ * aucon_register_graph -- publish /dev/graph, the compositor's handle on
+ * the console framebuffer (SCREEN_GET_FB and friends)
+ */
+static void aucon_register_graph(AuVFSNode* fsys) {
+	if (!fsys)
+		return;
+	AuVFSNode* file = (AuVFSNode*)kmalloc(sizeof(AuVFSNode));
+	if (!file)
+		return;
+	memset(file, 0, sizeof(AuVFSNode));
+	strcpy(file->filename, "graph");
+	file->flags = FS_FLAG_DEVICE;
+	file->uid = 0;
+	/* The stable staging framebuffer is a desktop-user surface, not a hardware
+	 * capability. Hardware ownership remains gated by /dev/hwdev and
+	 * /dev/gpusrv. */
+	file->gid = AuCredGetGroupID(AURORA_GID_MISC_WORLD);
+	file->device = fsys;
+	file->read = 0;
+	file->write = 0;
+	file->iocontrol = AuConsoleIoControl;
+	AuDevFSAddFile(fsys, "/", file);
+}
+
 /**
  * @brief AuConsolePostInitialise -- initialise the post console process
  * @param info -- pointer to kernel boot info structure
@@ -514,7 +629,7 @@ void AuConsolePostInitialise(PKERNEL_BOOT_INFO info) {
 	if (!info->graphics_framebuffer) {
 		AuTextOut(
 			"[aurora]: tur luck nai, framebuffer daalu napali, iss iss beya lagi jai deii \r\n");
-		AuTextOut("[aurora]: return marisu deii, byee byee \r\n");
+		AuConsoleSerialInitialise();
 		return;
 	}
 	aucon = (AuConsole*)kmalloc(sizeof(AuConsole));
@@ -574,22 +689,9 @@ void AuConsolePostInitialise(PKERNEL_BOOT_INFO info) {
 	early_ = 0;
 
 	AuVFSNode* fsys = AuVFSFind("/dev");
-	AuVFSNode* file = (AuVFSNode*)kmalloc(sizeof(AuVFSNode));
-	memset(file, 0, sizeof(AuVFSNode));
-	strcpy(file->filename, "graph");
-	file->flags = FS_FLAG_DEVICE;
-	file->uid = 0;
-	/* The stable staging framebuffer is a desktop-user surface, not a hardware
-	 * capability. Hardware ownership remains gated by /dev/hwdev and
-	 * /dev/gpusrv. */
-	file->gid = AuCredGetGroupID(AURORA_GID_MISC_WORLD);
-	file->device = fsys;
-	file->read = 0;
-	file->write = 0;
-	file->iocontrol = AuConsoleIoControl;
-	AuDevFSAddFile(fsys, "/", file);
+	aucon_register_graph(fsys);
 
-	file = (AuVFSNode*)kmalloc(sizeof(AuVFSNode));
+	AuVFSNode* file = (AuVFSNode*)kmalloc(sizeof(AuVFSNode));
 	memset(file, 0, sizeof(AuVFSNode));
 	strcpy(file->filename, "console");
 	file->flags = FS_FLAG_DEVICE;
@@ -739,6 +841,8 @@ void AuPutC(char c) {
 		}
 		return;
 	}
+	if (serial_mirror && is_uart_initialized())
+		uartPutc(c);
 
 	/* Compositor owns the scanout; keep the pixels, drop the glyph. */
 	if (display_owned)
@@ -784,6 +888,8 @@ void AuPutS(char* str) {
 			_print_func(str);
 		return;
 	}
+	if (serial_mirror && is_uart_initialized())
+		uartPuts(str);
 
 	/* Compositor owns the scanout; keep the pixels, drop the glyph. */
 	if (display_owned)
@@ -853,6 +959,8 @@ void AuPutS_Color(char* str, uint32_t color) {
 			_print_func(str);
 		return;
 	}
+	if (serial_mirror && is_uart_initialized())
+		uartPuts(str);
 
 	/* Compositor owns the scanout; keep the pixels, drop the glyph. */
 	if (display_owned)
@@ -1160,6 +1268,57 @@ void AuConsoleSetConInfo(uint64_t phys, uint64_t virtual, size_t xres, size_t yr
 	aucon->size = xres * yres * 4;
 	h_res = (uint32_t)xres;
 	v_res = (uint32_t)yres;
+}
+
+/**
+ * @brief AuConsoleAttachFramebuffer -- give a console that started on the
+ * serial port (no boot framebuffer) a framebuffer brought up later by a
+ * display driver, e.g. the i.MX8MP hdmi.dll (LCDIF3 -> PVI -> HDMI TX).
+ *
+ * Kernel text is drawn on it from here on and still goes out on the UART;
+ * /dev/graph appears for the compositor. /dev/console is left as it is
+ * (the serial port, which is where --term's shell already lives).
+ * @param phys -- physical base, one contiguous run of width*height*4 bytes
+ * @param virt -- kernel mapping of it (non-cacheable: the display reads
+ * memory directly)
+ * @return 0 on success, -1 if a framebuffer console already exists
+ */
+int AuConsoleAttachFramebuffer(uint64_t phys, uint64_t virt, uint32_t width, uint32_t height) {
+	if (aucon || !phys || !virt || !width || !height)
+		return -1;
+	AuConsole* con = (AuConsole*)kmalloc(sizeof(AuConsole));
+	if (!con)
+		return -1;
+	memset(con, 0, sizeof(AuConsole));
+	con->buffer = (uint32_t*)virt;
+	con->width = width;
+	con->height = height;
+	con->desktop_width = width;
+	con->desktop_height = height;
+	con->bpp = 32;
+	con->scanline = (uint16_t)width;
+	con->pitch = width * 4;
+	con->size = width * height * 4;
+	con->early_mode = false;
+
+	__framebuffer = (uint32_t*)phys;
+	h_res = width;
+	v_res = height;
+	redmask = 0x00FF0000;
+	greenmask = 0x0000FF00;
+	bluemask = 0x000000FF;
+	console_x = console_y = 0;
+	for (size_t i = 0; i < (size_t)width * height; i++)
+		con->buffer[i] = CONSOLE_BACKGROUND;
+
+	/* publish only once the structure is complete: AuPutS tests aucon */
+	aucon = con;
+	serial_mirror = true;
+	early_ = false;
+
+	aucon_register_graph(AuVFSFind("/dev"));
+	AuTextOut("[aucon]: framebuffer %dx%d attached at %x \r\n", width, height, phys);
+	return 0;
 }
 
 /**

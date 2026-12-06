@@ -747,7 +747,8 @@ void AuHandleSleepThreads() {
 					sleep_thr->futex_result = -AU_FUTEX_ETIMEDOUT;
 				if (sleep_thr->futex_frame_valid && sleep_thr->sp) {
 					AuRegisters* frame = (AuRegisters*)sleep_thr->sp;
-					AU_REGS_SET_RETURN(frame, (uint64_t)(int64_t)sleep_thr->futex_result);
+					AU_REGS_SET_RETURN_ABI(frame, (uint64_t)(int64_t)sleep_thr->futex_result,
+										   sleep_thr->futex_linux);
 					sleep_thr->futex_frame_valid = 0;
 				}
 			}
@@ -803,7 +804,7 @@ void AuScheduleThread(AuRegisters* regs) {
 	 * SVC frame.  futex_active covers a wake that raced the store; later
 	 * wakes patch the frame directly through futex_frame_valid. */
 	if (runThr->futex_active) {
-		AU_REGS_SET_RETURN(regs, (uint64_t)(int64_t)runThr->futex_result);
+		AU_REGS_SET_RETURN_ABI(regs, (uint64_t)(int64_t)runThr->futex_result, runThr->futex_linux);
 		runThr->futex_frame_valid = 1;
 		runThr->futex_active = 0;
 	}

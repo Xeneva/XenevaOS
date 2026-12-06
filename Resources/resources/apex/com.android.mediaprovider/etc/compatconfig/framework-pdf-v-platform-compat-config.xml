@@ -1,0 +1,2 @@
+<?xml version='1.0' encoding='utf-8'?>
+<config><compat-change description="For apps targeting Android V and above, all overloads of {@link Page#render(Bitmap, Rect, Matrix, int)} will render form content (i.e. text the user input to an edit text form widget). For apps targeting an SDK version &lt;em&gt;below&lt;/em&gt; this, form content will not be included in the rendered bitmaps." enableAfterTargetSdk="34" id="345564691" name="RENDER_PDF_FORM_FIELDS" /></config>

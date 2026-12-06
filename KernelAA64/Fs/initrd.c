@@ -110,6 +110,21 @@ int AuRamdiskWriteCallback(AuVDisk* vdisk, uint64_t lba, uint32_t count, uint64_
 	AuRamdiskWrite(vdisk->startingLBA + lba, count, (uint8_t*)buffer);
 	return (count * RAMDISK_SECTOR_SIZE);
 }
+uint64_t AuRamdiskSectorPhys(AuVDisk* disk, uint64_t lba) {
+	if (!disk || !ramdisk_start || strcmp(disk->diskname, "XERamdisc") != 0)
+		return 0;
+	uint64_t off = lba * RAMDISK_SECTOR_SIZE;
+	if (ramdisk_start + off >= ramdisk_end)
+		return 0;
+	return V2P(ramdisk_start) + off;
+}
+
+bool AuRamdiskContains(uint64_t phys) {
+	if (!ramdisk_start)
+		return false;
+	return phys >= V2P(ramdisk_start) && phys <= V2P(ramdisk_end);
+}
+
 /**
  * @brief AuInitrdInitialize -- initialize ramdisk 
  * @param info -- Pointer to Kernel Boot information

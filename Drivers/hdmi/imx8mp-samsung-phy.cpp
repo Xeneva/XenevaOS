@@ -34,56 +34,78 @@
 #include <Drivers/res.h>
 #include <bordoisila_bits.h>
 #include <bordoisila_io.h>
-#include <linux/compiler.h>
-#include <Log/klog.h>
-#include <_null.h>
-#include <Mm/kmalloc.h>
 #include <Drivers/uart.h>
-#include <string.h>
-#include <dtb.h>
+#include "hdmi_log.h"
 #include <Mm/vmmngr.h>
+#include <stdint.h>
+#include <_null.h>
 
-/**
- * Reference Linux source code
+/*
+ * Samsung HDMI 2.0 TX PHY of the i.MX8M Plus HDMIMIX (RM 13.10.3).
+ *
+ * The PHY has byte wide registers at a 4 byte stride and one PLL. The PLL
+ * runs off the 24 MHz HDMI_24M reference and produces the TMDS clock,
+ * which also feeds LCDIF3 as its pixel clock, so a locked PLL at the mode's
+ * pixel clock is the first thing the HDMI pipeline needs.
+ *
+ * Register fields used here:
+ *   REG01 [3:0]  PMS P (pre divider)        REG02        PMS M (multiplier)
+ *   REG03 [7:4]  PMS S - 1 (post divider)   REG04..07    fractional part
+ *   REG12 [5:4]  lock detector clock divider (FLD_CK_DIV)
+ *   REG13        lock detector target code [7:0]
+ *   REG14 [7:4]  lock detector tolerance, [3:1] RP code, [0] target [8]
+ *   REG21 [7]    TX clock inversion, [3:0] PMS S again
+ *   REG33 [7]    MODE_SET_DONE (start), [1] FIX_DA
+ *   REG34 [7]    PHY_READY, [6] PLL_LOCK, [5] PHY_CLK_READY
+ *
+ * Prerequisites (KernelAA64/Board/imx8mp, imx8mp_board_init_defaults):
+ * HDMIMIX powered with its blk-ctrl bus up, HDMI_APB and HDMI_24M running,
+ * the blk-ctrl PHY domain (RTX_CLK_CTL1 bits 22/24, RTX_RESET_CTL0 bit 12,
+ * TX_CONTROL0 bit 3 clear) and then the GPC HDMI_PHY domain.
  */
 
-#define PHY_REG(reg)   (reg * 4)
+#define SAMSUNG_PHY_PHYS     0x32FDFF00ULL
+#define HDMI_BLK_CTRL_PHYS   0x32FC0000ULL
+#define CCM_PHYS             0x30380000ULL
+#define GPC_PHYS             0x303A0000ULL
 
-#define REG01_PMS_P_MASK   BORDOISILA_GENMASK(3,0)
-#define REG03_PMS_S_MASK   BORDOISILA_GENMASK(7,4)
-#define REG12_CK_DIV_MASK  BORDOISILA_GENMASK(5,4)
+#define PHY_REF_HZ           24000000UL
+#define PHY_LOCK_TIMEOUT_US  20000
 
-#define REG13_TG_CODE_LOW_MASK  BORDOISILA_GENMASK(7,0)
-#define REG14_TOL_MASK          BORDOISILA_GENMASK(7,4)
-#define REG14_RP_CODE_MASK      BORDOISILA_GENMASK(3,1)
-#define REG14_TG_CODE_HIGH_MASK   BORDOISILA_GENMASK(0,0)
+#define REG01_P_MASK         BORDOISILA_GENMASK(3, 0)
+#define REG03_S_MASK         BORDOISILA_GENMASK(7, 4)
+#define REG12_FLD_DIV_MASK   BORDOISILA_GENMASK(5, 4)
+#define REG13_TG_LOW_MASK    BORDOISILA_GENMASK(7, 0)
+#define REG14_TOL_MASK       BORDOISILA_GENMASK(7, 4)
+#define REG14_RP_MASK        BORDOISILA_GENMASK(3, 1)
+#define REG14_TG_HIGH_MASK   BORDOISILA_GENMASK(0, 0)
+#define REG21_TX_CK_INV      BORDOISILA_BIT(7)
+#define REG21_S_MASK         BORDOISILA_GENMASK(3, 0)
+#define REG33_MODE_SET_DONE  BORDOISILA_BIT(7)
+#define REG33_FIX_DA         BORDOISILA_BIT(1)
+#define REG34_PHY_READY      BORDOISILA_BIT(7)
+#define REG34_PLL_LOCK       BORDOISILA_BIT(6)
+#define REG34_PHY_CLK_READY  BORDOISILA_BIT(5)
 
-#define REG21_SEL_TX_CK_INV    BORDOISILA_BIT(7)
-#define REG21_PMS_S_MASK       BORDOISILA_GENMASK(3,0)
-
-#define REG33_MODE_SET_DONE   BORDOISILA_BIT(7)
-#define REG33_FIX_DA          BORDOISILA_BIT(1)
-
-#define REG34_PHY_READY       BORDOISILA_BIT(7)
-#define REG34_PLL_LOCK        BORDOISILA_BIT(6)
-#define REG34_PHY_CLK_READY   BORDOISILA_BIT(5)
+#define PHY_REG(reg)         ((reg) * 4)
+#define PHY_PLL_DIV_REGS_NUM 7
 
 #ifndef MHZ
-#define MHZ   (1000UL * 1000UL)
+#define MHZ (1000UL * 1000UL)
 #endif
-
-#define PHY_PLL_DIV_REGS_NUM  7
 
 struct phy_config {
 	uint32_t pixclk;
-	uint8_t pll_div_regs[PHY_PLL_DIV_REGS_NUM];
+	uint8_t pll_div_regs[PHY_PLL_DIV_REGS_NUM]; /* REG01 .. REG07 */
 };
 
-static struct phy_config calculated_phy_pll_cfg = {
-	0,
-	{0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00},
+struct reg_settings {
+	uint8_t reg;
+	uint8_t val;
 };
 
+/* PLL settings per pixel clock: P, M, S, then the fractional registers
+ * REG04..07. Values from NXP's reference settings. */
 static const struct phy_config phy_pll_cfg[] = {
 	{ 22250000, {0xd1,0x4b,0xf1,0x89,0x88,0x80,0x40}},
 	{ 23750000, {0xd1,0x50,0xf1,0x86,0x85,0x80,0x40}},
@@ -157,11 +179,7 @@ static const struct phy_config phy_pll_cfg[] = {
 	{ 297000000, {0xd1, 0x7b, 0x15, 0x84, 0x03, 0x90, 0x45}},
 };
 
-struct reg_settings {
-	uint8_t reg;
-	uint8_t val;
-};
-
+/* the registers that do not depend on the pixel clock */
 static const struct reg_settings common_phy_cfg[] = {
 	{PHY_REG(0), 0x00},
 	/* PHY_REG(1-7) pix clk specific */
@@ -207,287 +225,304 @@ static const struct reg_settings common_phy_cfg[] = {
 	{PHY_REG(47), 0x00}
 };
 
-static uint64_t phy_reg;
-const struct phy_config* cur_cfg;
+static volatile uint8_t* phy_regs;
+static volatile uint8_t* hdmi_blk;
+static volatile uint8_t* ccm;
+static volatile uint8_t* gpc;
+static const struct phy_config* cur_cfg;
 
-static int fsl_samsung_phy_configure_pll_lock_det(const struct phy_config* cfg) {
+/* integer-PMS result for a rate no table entry matches; REG04..07 hold
+ * the fractional part, off (0x00 .. 0x80 .. 0x00) for an integer divider */
+static struct phy_config int_div_cfg = {0, {0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00}};
 
-	uint32_t pclk = cfg->pixclk;
-	UARTDebugOut("pclk pll lock det : %d \r\n", pclk);
-	uint32_t fld_tg_code;
-	uint32_t int_pllclk;
-	uint8_t div;
+static inline void phy_wr(uint32_t reg, uint8_t val) {
+	_bordoisila_writeb(val, (uint64_t)phy_regs + PHY_REG(reg));
+}
 
-	/* find int_pllclk speed */
-	for (div = 0; div < 4; div++) {
-		int_pllclk = pclk / (1 << div);
-		if (int_pllclk < (50 * MHZ))
-			break;
+static inline uint8_t phy_rd(uint32_t reg) {
+	return _bordoisila_readb((uint64_t)phy_regs + PHY_REG(reg));
+}
+
+static inline uint32_t rd32(volatile uint8_t* base, uint32_t off) {
+	return *(volatile uint32_t*)(base + off);
+}
+
+/**
+ * @brief samsung_phy_check_prereq -- dump and judge everything the PHY
+ * needs before it can lock; the usual reason for "PLL failed to lock" is
+ * one of these, not the PHY programming
+ * @return number of problems found
+ */
+static int samsung_phy_check_prereq() {
+	int bad = 0;
+	uint32_t clk0 = rd32(hdmi_blk, 0x40), clk1 = rd32(hdmi_blk, 0x50);
+	uint32_t rst = rd32(hdmi_blk, 0x20), txc = rd32(hdmi_blk, 0x200);
+	HDMI_DBG("[samsung-phy]: blk-ctrl CLK_CTL0 %x CLK_CTL1 %x RESET_CTL0 %x TX_CONTROL0 %x \r\n",
+				 clk0, clk1, rst, txc);
+	if ((clk0 & 0x403) != 0x403) {
+		UARTDebugOut("[samsung-phy]: HDMI bus clocks off (CLK_CTL0 bits 0,1,10) \r\n");
+		bad++;
+	}
+	if (!(rst & 1)) {
+		UARTDebugOut("[samsung-phy]: HDMI ADB still in reset (RESET_CTL0 bit 0) \r\n");
+		bad++;
+	}
+	if ((clk1 & ((1u << 22) | (1u << 24))) != ((1u << 22) | (1u << 24))) {
+		UARTDebugOut("[samsung-phy]: PHY apb/ref clocks gated (CLK_CTL1 bits 22,24) \r\n");
+		bad++;
+	}
+	if (!(rst & (1u << 12))) {
+		UARTDebugOut("[samsung-phy]: PHY held in reset (RESET_CTL0 bit 12) \r\n");
+		bad++;
+	}
+	if (txc & (1u << 3)) {
+		UARTDebugOut("[samsung-phy]: PHY powered down (TX_CONTROL0 bit 3) \r\n");
+		bad++;
 	}
 
-	if (unlikely(div == 4))
+	/* CCM target roots: bit 28 enable, [26:24] mux, [18:16] pre, [5:0] post */
+	uint32_t r24 = rd32(ccm, 0xBB80), apb = rd32(ccm, 0x8B00);
+	HDMI_DBG("[samsung-phy]: CCM HDMI_24M %x HDMI_APB %x \r\n", r24, apb);
+	if (!(r24 & (1u << 28)) || ((r24 >> 24) & 7) != 0 || (r24 & 0x7003F) != 0) {
+		UARTDebugOut("[samsung-phy]: HDMI_24M is not osc_24m undivided and on \r\n");
+		bad++;
+	}
+	if (!(apb & (1u << 28))) {
+		UARTDebugOut("[samsung-phy]: HDMI_APB root disabled \r\n");
+		bad++;
+	}
+
+	/* GPC: HDMIMIX (PGC 26) and HDMI PHY (PGC 27) status, PUP requests */
+	HDMI_DBG("[samsung-phy]: GPC PUP_REQ %x PWRHSK %x PGC26_SR %x PGC27_SR %x \r\n",
+				 rd32(gpc, 0xD8), rd32(gpc, 0x190), rd32(gpc, 0x800 + 26 * 0x40 + 0xC),
+				 rd32(gpc, 0x800 + 27 * 0x40 + 0xC));
+	return bad;
+}
+
+/**
+ * @brief samsung_phy_lock_detector -- program the frequency lock detector
+ *
+ * The detector divides the PLL output by 2^FLD_CK_DIV and counts 24 MHz
+ * reference cycles over 256 cycles of that divided clock; lock is declared
+ * when the count is within the tolerance of the target code. The divided
+ * clock must stay below 50 MHz, the target code is the expected count,
+ * 256 * 24 MHz / f_div, rounded up (it is a 9 bit field).
+ */
+static int samsung_phy_lock_detector(uint32_t pixclk) {
+	uint32_t div = 0;
+	while (div < 4 && (pixclk >> div) >= 50 * MHZ)
+		div++;
+	if (div == 4)
+		return -1;
+	uint32_t fld_clk = pixclk >> div;
+	uint64_t target = ((uint64_t)PHY_REF_HZ * 256 + fld_clk - 1) / fld_clk;
+	if (target > 0x1FF)
 		return -1;
 
-	_bordoisila_writeb(BORDOISILA_PREP_FIELD(REG12_CK_DIV_MASK, div), phy_reg + PHY_REG(12));
-
-	fld_tg_code = BORDOISILA_DIV_ROUND_UP(24 * MHZ * 256, int_pllclk);
-
-	fld_tg_code = 166;
-	
-	_bordoisila_writeb(BORDOISILA_PREP_FIELD(REG13_TG_CODE_LOW_MASK, fld_tg_code),
-		phy_reg + PHY_REG(13));
-	
-	_bordoisila_writeb(BORDOISILA_PREP_FIELD(REG14_TOL_MASK, 2) |
-		BORDOISILA_PREP_FIELD(REG14_RP_CODE_MASK, 2) |
-		BORDOISILA_PREP_FIELD(REG14_TG_CODE_HIGH_MASK, fld_tg_code >> 8),
-		phy_reg + PHY_REG(14));
-	
+	phy_wr(12, BORDOISILA_PREP_FIELD(REG12_FLD_DIV_MASK, div));
+	phy_wr(13, BORDOISILA_PREP_FIELD(REG13_TG_LOW_MASK, (uint32_t)target & 0xFF));
+	phy_wr(14, BORDOISILA_PREP_FIELD(REG14_TOL_MASK, 2) | BORDOISILA_PREP_FIELD(REG14_RP_MASK, 2) |
+				   BORDOISILA_PREP_FIELD(REG14_TG_HIGH_MASK, (uint32_t)target >> 8));
+	HDMI_DBG("[samsung-phy]: lock detector div %d target %d \r\n", div, (uint32_t)target);
 	return 0;
 }
 
-static unsigned long fsl_samsung_hdmi_phy_find_pms(unsigned long fout, uint8_t* p, uint16_t* m, uint8_t* s) {
-	
-	unsigned long best_freq = 0;
-	uint32_t min_delta = 0xffffffff;
-	uint8_t _p, best_p;
-	uint16_t _m, best_m;
-	uint8_t _s, best_s;
-
-	/*
-	 * Figure 13-78 of the reference manual states the PLL should be TMDS x 5
-	 * while the TMDS_CLKO should be the PLL / 5. So to calculate the PLL, 
-	 * take the pix clock x 5, then return the value of the PLL / 5/
-	 */
-	fout *= 5;
-
-	/* The ref manual sttes the values of 'p' range from 1 to 11 */
-	for (_p = 1; _p <= 11; ++_p) {
-		for (_s = 1; _s <= 16; ++_s) {
-			uint64_t tmp;
-			uint32_t delta;
-
-			/* s must be one or even */
-			if (_s > 1 && (_s & 0x01) == 1)
-				_s++;
-
-			if (_s == 14)
+/**
+ * @brief samsung_phy_pms_search -- integer PLL settings for a pixel clock
+ *
+ * At 8 bit colour the TMDS character clock equals the pixel clock and the
+ * PLL runs at five times it: f_pll = 24 MHz * M / P / S, with the VCO
+ * (24 MHz * M / P) inside 750 MHz .. 3 GHz, P 1..11, M up to 255, S 1 or
+ * even up to 16, never 14.
+ * @return the pixel clock reached (0 if nothing fits)
+ */
+static uint32_t samsung_phy_pms_search(uint32_t pixclk, uint8_t* p_out, uint8_t* m_out, uint8_t* s_out) {
+	uint64_t want = (uint64_t)pixclk * 5;
+	uint64_t best_freq = 0;
+	int64_t best_err = INT64_MAX;
+	for (uint32_t p = 1; p <= 11; p++) {
+		for (uint32_t s = 1; s <= 16; s = (s == 1) ? 2 : s + 2) {
+			if (s == 14)
 				continue;
-
-			tmp = (uint64_t)fout * (_p * _s);
-			do_div(tmp, 24 * MHZ);
-			if (tmp > 255)
+			uint64_t m = (want * p * s) / PHY_REF_HZ;
+			if (m == 0 || m > 255)
 				continue;
-			_m = tmp;
-
-			/*
-			 * Rev 2 of the Ref Manual states the
-			 * VCO can range between 750MHz and 
-			 * 3GHz. The VCO is assumed to be 
-			 * Fvco = (M * f_ref) / P,
-			 * where f_ref is 24MHz.
-			 */
-			tmp = div64_ul((uint64_t)_m * 24 * MHZ, _p);
-			if (tmp < 750 * MHZ ||
-				tmp > 3000 * MHZ)
+			uint64_t vco = (uint64_t)PHY_REF_HZ * m / p;
+			if (vco < 750 * MHZ || vco > 3000 * MHZ)
 				continue;
-
-			/* final frequency after post-divider*/
-			do_div(tmp, _s);
-
-			delta = ABS(fout - tmp);
-			if (delta < min_delta) {
-				best_p = _p;
-				best_s = _s;
-				best_m = _m;
-				min_delta = delta;
-				best_freq = tmp;
+			uint64_t f = vco / s;
+			int64_t err = (int64_t)f - (int64_t)want;
+			if (err < 0)
+				err = -err;
+			if (err < best_err) {
+				best_err = err;
+				best_freq = f;
+				*p_out = (uint8_t)p;
+				*m_out = (uint8_t)m;
+				*s_out = (uint8_t)s;
+				if (!err)
+					return (uint32_t)(best_freq / 5);
 			}
-
-			/* if we have an exact match, stop locking for a better value */
-			if (!delta)
-				goto done;
 		}
 	}
-done:
-	if (best_freq) {
-		*p = best_p;
-		*m = best_m;
-		*s = best_s;
-	}
-
-	return best_freq / 5;
+	return (uint32_t)(best_freq / 5);
 }
 
-static int fsl_samsung_phy_configure(const struct phy_config* cfg) {
-	int i, ret;
-	uint8_t val;
-
-	cur_cfg = cfg;
-
-	BPrintK(BORDOISILA_DEBUG, "fsl-samsung-hdmi: using pix clock rate : %u \r\n", cfg->pixclk);
-
-	_bordoisila_writeb(REG33_FIX_DA,phy_reg + PHY_REG(33));
-
-	/* common PHY registers */
-	for (i = 0; i < ARRAY_SIZE(common_phy_cfg); i++) {
-		UARTDebugOut("Writing val : %x to reg :%x \r\n", common_phy_cfg[i].val, common_phy_cfg[i].reg);
-		_bordoisila_writeb(common_phy_cfg[i].val, phy_reg + common_phy_cfg[i].reg);
-	}
-	
-	UARTDebugOut("REG34 Value : %x \r\n", _bordoisila_readb(phy_reg + PHY_REG(34)));
-	
-	/* set individual PLL registers PHY_REG1 ... PHY_REG7 */
-	for (i = 0; i < PHY_PLL_DIV_REGS_NUM; i++) {
-		_bordoisila_writeb(cfg->pll_div_regs[i], phy_reg + PHY_REG(1) + i * 4);
-		UARTDebugOut("Pixel clock value : %x , reg : %x \r\n", cfg->pll_div_regs[i], (phy_reg + PHY_REG(1) + i * 4));
-	}
-
-	UARTDebugOut("REG34 Value : %x \r\n", _bordoisila_readb(phy_reg + PHY_REG(34)));
-
-	/* High nibble of PHY_REG3 and low nibble of PHY_REG21 both contain 'S' */
-	UARTDebugOut("PHYREG(21) before : %x \r\n", _bordoisila_readl(phy_reg + PHY_REG(21)));
-	_bordoisila_writeb(REG21_SEL_TX_CK_INV | BORDOISILA_PREP_FIELD(REG21_PMS_S_MASK,
-		cfg->pll_div_regs[2] >> 4), phy_reg + PHY_REG(21));
-	UARTDebugOut("PHYREG(21) after : %x \r\n", _bordoisila_readl(phy_reg + PHY_REG(21)));
-
-
-	ret = fsl_samsung_phy_configure_pll_lock_det(cfg);
-	if (ret) {
-		BPrintK(BORDOISILA_ERROR, "fsl-samsung-phy-hdmi : pixclock too large \r\n");
-		return ret;
-	}
-
-	UARTDebugOut("REG34 Value : %x \r\n", _bordoisila_readb(phy_reg + PHY_REG(34)));
-
-	_bordoisila_writeb(REG33_FIX_DA | REG33_MODE_SET_DONE, phy_reg + PHY_REG(33));
-
-	ret = 1;//_bordoisila_readb_poll_timeout(phy_reg + PHY_REG(34), val, val & REG34_PLL_LOCK, 50, 20000);
-
-	UARTDebugOut("REG33 Value : %x \r\n", _bordoisila_readl(phy_reg + PHY_REG(33)));
-
-	for (volatile int i = 0; i < 10000; i++)
-		;
-
-	int timeout = 10000000;
-	while (--timeout) {
-		uint32_t v = _bordoisila_readl(phy_reg + PHY_REG(34));
-		if (v & REG34_PLL_LOCK) {
-			BPrintK(BORDOISILA_DEBUG, "REG34 pll lock got \r\n");
-			ret = 0;
-			break;
-		}
-	}
-
-	if (ret) 
-		BPrintK(BORDOISILA_ERROR, "PLL failed to lock \r\n");
-	
-	return ret;
-}
-
-static unsigned long phy_clk_recalc_rate(unsigned long parent_rate) {
-	if (!cur_cfg)
-		return 74250000;
-	return cur_cfg->pixclk;
-}
-
-static const struct phy_config* fsl_samsung_hdmi_phy_lookup_rate(unsigned long rate) {
-	int i;
-
-	BPrintK(BORDOISILA_DEBUG, "fsl_samsung_hdmi_phy_lookup rate: ARRAY_SIZE: %d \r\n", ARRAY_SIZE(phy_pll_cfg));
-
-	for (i = ARRAY_SIZE(phy_pll_cfg) - 1; i >= 0; i--)
-		if (phy_pll_cfg[i].pixclk <= rate)
-			break;
-
-	if (phy_pll_cfg[i].pixclk == rate || i + 1 > ARRAY_SIZE(phy_pll_cfg) - 1)
-		return &phy_pll_cfg[i];
-
-	return (ABS((long)rate - (long)phy_pll_cfg[i].pixclk) <
-		ABS((long)rate - (long)phy_pll_cfg[i + 1].pixclk) ?
-		&phy_pll_cfg[i] : &phy_pll_cfg[i + 1]);
-}
-
-static void fsl_samsung_hdmi_calculate_phy(struct phy_config* cal_phy, unsigned long rate, uint8_t p, uint16_t m, uint8_t s) {
-	cal_phy->pixclk = rate;
-	cal_phy->pll_div_regs[0] = BORDOISILA_PREP_FIELD(REG01_PMS_P_MASK, p);
-	cal_phy->pll_div_regs[1] = m;
-	cal_phy->pll_div_regs[2] = BORDOISILA_PREP_FIELD(REG03_PMS_S_MASK, s - 1);
-	/* pll_div_regs 3-6 are fixed and pre-defined already */
-}
-
-static const struct phy_config* fsl_samsung_hdmi_phy_find_settings(unsigned long rate) {
-
-	const struct phy_config* fract_div_phy;
-	uint32_t int_div_clk;
-	uint16_t m;
-	uint8_t p, s;
-
-	/* if the clock is out of range return error instead of searching */
-	if (rate > 297000000 || rate < 22250000)
+/**
+ * @brief samsung_phy_find_settings -- the closest of the table entry and
+ * the integer divider to the requested pixel clock
+ */
+static const struct phy_config* samsung_phy_find_settings(uint32_t pixclk) {
+	const int n = (int)(sizeof(phy_pll_cfg) / sizeof(phy_pll_cfg[0]));
+	if (pixclk < phy_pll_cfg[0].pixclk || pixclk > phy_pll_cfg[n - 1].pixclk)
 		return NULL;
 
-	fract_div_phy = fsl_samsung_hdmi_phy_lookup_rate(rate);
-	if (fract_div_phy->pixclk == rate) {
-		BPrintK(BORDOISILA_DEBUG, "fsl-samsung-phy-hdmi: fractional divider match = %u \r\n", fract_div_phy->pixclk);
-		return fract_div_phy;
+	const struct phy_config* table = &phy_pll_cfg[0];
+	for (int i = 0; i < n; i++) {
+		int64_t d_new = (int64_t)phy_pll_cfg[i].pixclk - pixclk;
+		int64_t d_old = (int64_t)table->pixclk - pixclk;
+		if ((d_new < 0 ? -d_new : d_new) < (d_old < 0 ? -d_old : d_old))
+			table = &phy_pll_cfg[i];
 	}
+	if (table->pixclk == pixclk)
+		return table;
 
-	/* calculate the integer divider */
-	int_div_clk = fsl_samsung_hdmi_phy_find_pms(rate, &p, &m, &s);
-	fsl_samsung_hdmi_calculate_phy(&calculated_phy_pll_cfg, int_div_clk, p, m, s);
-	if (int_div_clk == rate) {
-		BPrintK(BORDOISILA_DEBUG, "fsl-samsung-phy-hdmi: integer divider match = %u \r\n", calculated_phy_pll_cfg.pixclk);
-		return &calculated_phy_pll_cfg;
+	uint8_t p = 0, m = 0, s = 0;
+	uint32_t int_clk = samsung_phy_pms_search(pixclk, &p, &m, &s);
+	if (int_clk) {
+		int64_t d_int = (int64_t)int_clk - pixclk;
+		int64_t d_tab = (int64_t)table->pixclk - pixclk;
+		if ((d_int < 0 ? -d_int : d_int) < (d_tab < 0 ? -d_tab : d_tab)) {
+			int_div_cfg.pixclk = int_clk;
+			int_div_cfg.pll_div_regs[0] = BORDOISILA_PREP_FIELD(REG01_P_MASK, p);
+			int_div_cfg.pll_div_regs[1] = m;
+			int_div_cfg.pll_div_regs[2] = BORDOISILA_PREP_FIELD(REG03_S_MASK, s - 1);
+			return &int_div_cfg;
+		}
 	}
-
-	/* Calculate the absolute value of the differences and return whichever is closest */
-	if (ABS((long)rate - (long)int_div_clk) < ABS((long)rate - (long)fract_div_phy->pixclk)) {
-		BPrintK(BORDOISILA_DEBUG, "fsl-samsung-phy-hdmi: integer divider = %u \r\n", calculated_phy_pll_cfg.pixclk);
-		return &calculated_phy_pll_cfg;
-	}
-
-	BPrintK(BORDOISILA_DEBUG, "fsl-samsung-phy-hdmi: fractional divider = %u\r\n", cur_cfg->pixclk);
-
-	return fract_div_phy;
+	return table;
 }
 
-static int fsl_samsung_hdmi_phy_probe(BordoisilaDriver* driver) {
-	BPrintK(BORDOISILA_DEBUG, "fsl-samsung-hdmi-phy initializing ...\r\n");
-	
-	phy_reg = 0x32FDFF00; //size 0x100
+/**
+ * @brief samsung_phy_configure -- program the PHY for one pixel clock and
+ * wait for the PLL
+ */
+static int samsung_phy_configure(const struct phy_config* cfg) {
+	cur_cfg = cfg;
+	HDMI_DBG("[samsung-phy]: configuring for %d Hz \r\n", cfg->pixclk);
 
-	uint32_t val = _bordoisila_readl(phy_reg + PHY_REG(34));
-	UARTDebugOut("PHY_REG offset : %x, value : %x r\n", (phy_reg + PHY_REG(34)), val);
+	/* hold the PHY in setup mode while it is reprogrammed */
+	phy_wr(33, REG33_FIX_DA);
 
-	const phy_config* cfg = fsl_samsung_hdmi_phy_lookup_rate(148500000);
+	for (uint32_t i = 0; i < sizeof(common_phy_cfg) / sizeof(common_phy_cfg[0]); i++)
+		_bordoisila_writeb(common_phy_cfg[i].val, (uint64_t)phy_regs + common_phy_cfg[i].reg);
+
+	for (uint32_t i = 0; i < PHY_PLL_DIV_REGS_NUM; i++)
+		phy_wr(1 + i, cfg->pll_div_regs[i]);
+
+	/* S lives in REG03[7:4] and again in REG21[3:0] */
+	phy_wr(21, REG21_TX_CK_INV | BORDOISILA_PREP_FIELD(REG21_S_MASK, cfg->pll_div_regs[2] >> 4));
+
+	if (samsung_phy_lock_detector(cfg->pixclk)) {
+		UARTDebugOut("[samsung-phy]: pixel clock %d out of the lock detector's range \r\n",
+					 cfg->pixclk);
+		return -1;
+	}
+
+	/* read back what the PHY took: a write that never reached it (APB
+	 * clock gated, PHY in reset) reads back 0 here */
+	HDMI_DBG("[samsung-phy]: REG01..03 %x %x %x REG21 %x \r\n", phy_rd(1), phy_rd(2),
+				 phy_rd(3), phy_rd(21));
+
+	/* start: the PLL begins locking */
+	phy_wr(33, REG33_FIX_DA | REG33_MODE_SET_DONE);
+
+	uint64_t start = bordoisila_now_us();
+	uint8_t st = 0;
+	do {
+		st = phy_rd(34);
+		if (st & REG34_PLL_LOCK)
+			break;
+		bordoisila_delay_us(50);
+	} while (bordoisila_now_us() - start < PHY_LOCK_TIMEOUT_US);
+
+	HDMI_DBG("[samsung-phy]: REG34 %x: phy_ready %d pll_lock %d clk_ready %d after %d us \r\n",
+				 st, (st & REG34_PHY_READY) ? 1 : 0, (st & REG34_PLL_LOCK) ? 1 : 0,
+				 (st & REG34_PHY_CLK_READY) ? 1 : 0, (uint32_t)(bordoisila_now_us() - start));
+	if (!(st & REG34_PLL_LOCK)) {
+		UARTDebugOut("[samsung-phy]: PLL failed to lock \r\n");
+		return -1;
+	}
+	return 0;
+}
+
+/**
+ * @brief samsung_phy_rate -- pixel clock the PHY currently produces
+ */
+uint32_t samsung_phy_rate() {
+	return cur_cfg ? cur_cfg->pixclk : 0;
+}
+
+/**
+ * @brief samsung_phy_round_rate -- the pixel clock the PHY would make for
+ * a request (nearest table entry or integer divider), without touching the
+ * hardware; 0 when out of range
+ */
+uint32_t samsung_phy_round_rate(uint32_t pixclk) {
+	const struct phy_config* cfg = samsung_phy_find_settings(pixclk);
+	return cfg ? cfg->pixclk : 0;
+}
+
+/**
+ * @brief samsung_phy_set_rate -- lock the PHY PLL at (close to) a pixel
+ * clock; LCDIF3 takes this as its pixel clock
+ * @return 0 when locked
+ */
+int samsung_phy_set_rate(uint32_t pixclk) {
+	const struct phy_config* cfg = samsung_phy_find_settings(pixclk);
 	if (!cfg) {
-		BPrintK(BORDOISILA_ERROR, "[[fsl-samsung-phy]: failed to get suitable pll config \r\n");
+		UARTDebugOut("[samsung-phy]: no PLL setting for %d Hz \r\n", pixclk);
+		return -1;
+	}
+	return samsung_phy_configure(cfg);
+}
+
+static int samsung_hdmi_phy_probe(BordoisilaDriver* driver) {
+	(void)driver;
+	phy_regs = (volatile uint8_t*)AuMapMMIO(SAMSUNG_PHY_PHYS & ~0xFFFULL, 1) +
+			   (SAMSUNG_PHY_PHYS & 0xFFF);
+	hdmi_blk = (volatile uint8_t*)AuMapMMIO(HDMI_BLK_CTRL_PHYS, 1);
+	ccm = (volatile uint8_t*)AuMapMMIO(CCM_PHYS, 16);
+	gpc = (volatile uint8_t*)AuMapMMIO(GPC_PHYS, 1);
+	if (!phy_regs || !hdmi_blk || !ccm || !gpc) {
+		UARTDebugOut("[samsung-phy]: MMIO mapping failed \r\n");
 		return 1;
 	}
-	int ret = fsl_samsung_phy_configure(cfg);
-	BPrintK(BORDOISILA_DEBUG, "fsl-samsung-hdmi-phy initiailized : %u\r\n", ret);
-	for (;;);
-	return ret;
+
+	int bad = samsung_phy_check_prereq();
+	if (bad)
+		UARTDebugOut("[samsung-phy]: %d prerequisite(s) missing, trying anyway \r\n", bad);
+	HDMI_DBG("[samsung-phy]: REG34 before setup %x \r\n", phy_rd(34));
+
+	/* the PLL is locked later, at the pixel clock of the mode the display
+	 * driver picks (samsung_phy_set_rate) */
+	return 0;
 }
 
 static BordoisilaDriver _samsung_hdmi;
-
+static char _samsung_hdmi_name[] = "imx8mp-samsung-phy";
 
 int fsl_samsung_hdmi_phy_init() {
-	_samsung_hdmi.name = (char*)kmalloc(strlen("imx8mp-samsung-phy"));
-	strcpy((char*)_samsung_hdmi.name, "imx8mp-samsung-phy");
+	_samsung_hdmi.name = _samsung_hdmi_name;
 	_samsung_hdmi.type = BORDOISILA_DRIVER_NORMAL;
-	_samsung_hdmi.probe = &fsl_samsung_hdmi_phy_probe;
+	_samsung_hdmi.probe = &samsung_hdmi_phy_probe;
 	_samsung_hdmi.remove = 0;
 	_samsung_hdmi.resume = 0;
 	_samsung_hdmi.suspend = 0;
 
 	if (BordoisilaDriverRegister(&_samsung_hdmi)) {
-		BPrintK(BORDOISILA_ERROR,"fsl-samsung-hdmi-phy failed to register itself \r\n");
+		UARTDebugOut("[samsung-phy]: driver registration failed \r\n");
 		return 1;
 	}
-
-	/* start the probing process */
 	return _samsung_hdmi.probe(&_samsung_hdmi);
 }
-

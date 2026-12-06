@@ -54,6 +54,16 @@
 #define DEODHAI_MESSAGE_SET_WALLPAPER	   62
 #define DEODHAI_MESSAGE_SET_SPACE3D		   63
 #define DEODHAI_MESSAGE_WINDOW_MAXIMIZE	   64
+/* the frame on screen for a client (Process/Screenshot, DeodhaiXR
+ * screenshot.h): reply DEODHAI_REPLY_SCREENSHOT dword = shared memory key,
+ * dword2 = width, dword3 = height; the client sends _DONE (dword = key)
+ * once it has the segment mapped */
+#define DEODHAI_MESSAGE_SCREENSHOT		   65
+#define DEODHAI_MESSAGE_SCREENSHOT_DONE	   66
+/* dword = handle: that always-on-top window becomes the screen overlay --
+ * drawn above every other window, all pointer and key input goes to it
+ * until it closes (Process/Screenshot's frozen frame) */
+#define DEODHAI_MESSAGE_SET_OVERLAY		   67
 
 #define DEODHAI_REPLY_WINCREATED	 150
 #define DEODHAI_REPLY_MOUSE_EVENT	 151
@@ -65,6 +75,7 @@
 #define DEODHAI_REPLY_TOUCH_EVENT	 158
 #define DEODHAI_REPLY_DESTROY_BUFFER 159
 #define DEODHAI_REPLY_REINIT_BUFFER	 160
+#define DEODHAI_REPLY_SCREENSHOT	 161
 
 /* deodhai broadcast definitions, reply from
 	 * deodhai */

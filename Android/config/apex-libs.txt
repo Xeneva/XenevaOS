@@ -1,0 +1,18 @@
+# Native libraries of the APEXes beyond ART, bionic (runtime) and ICU
+# (i18n) that XenevaOS keeps: the ones Android programs were seen to open.
+# The rest of those APEXes' lib64 (Bluetooth, media, tethering's own...)
+# stays out of the image; their javalib jars (the boot class path) stay.
+#
+# Seen by tracing every .so a program opens (a temporary UARTDebugOut of
+# the path in the openat of KernelAA64/Hal/linux_abi.c) while AppHost ran
+# DeskClock.apk and EasterEgg.apk. An APK that needs another one fails in
+# System.loadLibrary / dlopen: add it here.
+/apex/com.android.adbd/lib64/libcrypto.so
+/apex/com.android.adbd/lib64/libcutils.so
+/apex/com.android.conscrypt/lib64/libjavacrypto.so
+/apex/com.android.conscrypt/lib64/libssl.so
+/apex/com.android.os.statsd/lib64/libstats_jni.so
+/apex/com.android.os.statsd/lib64/libstatspull.so
+/apex/com.android.os.statsd/lib64/libstatssocket.so
+/apex/com.android.tethering/lib64/libframework-connectivity-jni.so
+/apex/com.android.tethering/lib64/libframework-connectivity-tiramisu-jni.so

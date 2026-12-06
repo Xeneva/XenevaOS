@@ -30,6 +30,19 @@
 #ifndef __PAGING_H__
 #define __PAGING_H__
 
+/*
+ * XE_EL2_OWN_TABLES: when the firmware hands over at EL2, build the EL1
+ * identity map first and ERET into EL1 with the MMU already on, mapping
+ * only DDR as Normal memory and the low gigabyte as Device. Always on for
+ * the i.MX8M Plus (U-Boot runs at EL2); QEMU virt shares the layout (RAM
+ * from 1 GiB) and can opt in with make EL2_OWN_TABLES=1 to exercise the
+ * same path under -M virt,virtualization=on.
+ */
+#if defined(__TARGET_BOARD_IMX8MP_VERDIN_DAHLIA__) || defined(__TARGET_BOARD_IMX8MP_SOC__) || \
+	defined(__XENEVA_EL2_OWN_TABLES__)
+#define XE_EL2_OWN_TABLES 1
+#endif
+
 #include <stdint.h>
 
 /* memory attributes*/
@@ -68,4 +81,9 @@ extern bool XEPagingIsMapped(uint64_t virtualAddr);
 extern void XEMapMMIO(uint64_t* l1_table, uint64_t va, uint64_t pa);
 
 extern void XEPagingCopy();
+
+#ifdef XE_EL2_OWN_TABLES
+extern void XEPagingSetRamTop(uint64_t ram_top);
+extern void XEPagingBuildEL1Tables();
+#endif
 #endif

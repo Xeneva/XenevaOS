@@ -98,7 +98,7 @@ typedef struct _init_request_msg_ {
 #define XL_MAX_ROWS		 24
 #define XL_TITLE_MAX	 40
 #define XL_PATH_MAX		 48
-#define XL_PARAM_MAX	 32
+#define XL_PARAM_MAX	 128
 #define XL_KICK_MAX		 20
 #define XL_DECK_MAX		 32
 #define XL_LIVE_TEXT_MAX 40

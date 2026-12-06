@@ -28,6 +28,7 @@
 **/
 
 #include "window.h"
+#include "../chgpu.h"
 #include "../_fastcpy.h"
 #include <sys/_kefile.h>
 #include <sys/_keproc.h>
@@ -366,7 +367,12 @@ ChWindowUpdate(ChWindow* win, int x, int y, int w, int h, bool updateEntireWin, 
 	if (w <= 0 || h <= 0)
 		return;
 
-	if (lfb != canvaddr) {
+	/* canvas to the shared window buffer: a GPU copy for large areas */
+	ChGpuSurface dsurf = {lfb, (int)win->info->width, (int)win->info->height,
+						  (int)win->info->width};
+	ChGpuSurface ssurf = {canvaddr, (int)win->info->width, (int)win->info->height,
+						  (int)win->info->width};
+	if (lfb != canvaddr && !ChGpuCopy(&dsurf, x, y, &ssurf, x, y, w, h)) {
 		for (int i = 0; i < h; i++)
 			_fastcpy(lfb + (static_cast<int64_t>(y) + i) * win->info->width + x,
 					 canvaddr + (static_cast<int64_t>(y) + i) * win->info->width + x,

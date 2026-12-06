@@ -416,6 +416,7 @@ void ASCIIToChar16(const char* src, wchar_t* dst) {
 }
 
 extern "C" void prepare_el2_exit_phase1();
+extern "C" void tlb_flush_all();
 extern "C" void prepare_el2_exit_phase2();
 
 void* kernelBuff;
@@ -470,6 +471,49 @@ extern void* XEDTBGetHardcodeAddress();
 extern void XEPagingInit2();
 
 /*
+ * XEDebugMark -- one progress character straight to QEMU virt's PL011.
+ * Only meaningful on QEMU: 0x09000000 is the FlexSPI AHB window on the
+ * i.MX8M Plus, and polling it there can stall the bus.
+ */
+static inline void XEDebugMark(char c) {
+#ifdef __TARGET_BOARD_QEMU_VIRT__
+	volatile unsigned int* dbg_uart = (volatile unsigned int*)0x09000000;
+	while (*(dbg_uart + 6) & (1 << 5))
+		;
+	*dbg_uart = c;
+#else
+	(void)c;
+#endif
+}
+
+#ifdef XE_EL2_OWN_TABLES
+/*
+ * XEMemoryMapRamTop -- end of the highest descriptor that is RAM (loader,
+ * boot services, runtime, conventional, ACPI), ignoring MMIO and reserved
+ * holes the firmware may describe above DDR
+ */
+static uint64_t XEMemoryMapRamTop(const struct EfiMemoryMap& map) {
+	uint64_t top = 0;
+	uint8_t* p = (uint8_t*)map.memmap;
+	for (UINTN off = 0; off + map.DescriptorSize <= map.MemMapSize; off += map.DescriptorSize) {
+		EFI_MEMORY_DESCRIPTOR* d = (EFI_MEMORY_DESCRIPTOR*)(p + off);
+		bool ram = (d->Type >= EfiLoaderCode && d->Type <= EfiConventionalMemory) ||
+				   d->Type == EfiACPIReclaimMemory || d->Type == EfiACPIMemoryNVS;
+		if (!ram)
+			continue;
+		uint64_t end = d->PhysicalStart + d->NumberOfPages * EFI_PAGE_SIZE;
+		if (end > top)
+			top = end;
+	}
+	return top;
+}
+
+/* SCTLR_EL1 for the ERET out of EL2: the RES1 set prepare_el2_exit_phase1
+ * writes (0x30d01804, C and I on) plus M, so EL1 starts translated */
+#define XE_SCTLR_EL1_MMU_ON 0x30d01805ULL
+#endif
+
+/*
  * efi_main -- main entry of XNLDR 2.0
  * @param ImageHandle -- System parameter
  * @param SystemTable -- System parameter
@@ -482,6 +526,14 @@ extern "C" EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemT
 	//	XEUARTPrint("Exit el2 \r\n");
 	EFI_STATUS Status;
 	Status = XEInitialiseLib(ImageHandle, SystemTable);
+	/* the firmware's boot services watchdog (UEFI arms 5 minutes for a
+	 * boot application): loading the root file system can take a while */
+	SystemTable->BootServices->SetWatchdogTimer(0, 0, 0, (CHAR16*)0);
+#if defined(__TARGET_BOARD_IMX8MP_VERDIN_DAHLIA__) || defined(__TARGET_BOARD_IMX8MP_SOC__)
+	/* U-Boot already runs UART3 (the Verdin debug console); share it so
+	 * the loader is visible before ExitBootServices even without GOP */
+	XEUartInitialize();
+#endif
 	XEUARTPrint("Library initialized \r\n");
 	XEClearScreen();
 	XEBootInfo bootinfo;
@@ -549,7 +601,15 @@ extern "C" EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemT
 #ifdef __TARGET_BOARD_QEMU_VIRT__
 	XEFile* initrd = XEOpenAndReadFile(ImageHandle, (CHAR16*)L"\\initrd2.img");
 #else
-	XEFile* initrd = XEOpenAndReadFile(ImageHandle, (CHAR16*)L"\\initrd.img");
+	/* a compressed root file system reads in half the time (lz4.cpp) */
+	XEFile* initrd = (XEFile*)0;
+	if (XEFileExists(ImageHandle, (CHAR16*)L"\\initrd.lz4")) {
+		initrd = XEOpenAndReadFile(ImageHandle, (CHAR16*)L"\\initrd.lz4");
+		if (initrd)
+			initrd = XELz4Inflate(initrd);
+	}
+	if (!initrd)
+		initrd = XEOpenAndReadFile(ImageHandle, (CHAR16*)L"\\initrd.img");
 #endif
 
 	/**
@@ -635,24 +695,11 @@ extern "C" EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemT
 	//give a nice bit of room to spare
 	map.MemMapSize += 2 * map.DescriptorSize; //sizeof(EFI_MEMORY_DESCRIPTOR);
 	/* DEBUG: direct UART write to trace bootloader progress */
-	{
-		volatile unsigned int* dbg_uart = (volatile unsigned int*)0x09000000;
-		while (*(dbg_uart + 6) & (1 << 5))
-			;
-		*dbg_uart = 'm';
-		while (*(dbg_uart + 6) & (1 << 5))
-			;
-		*dbg_uart = 'm';
-		while (*(dbg_uart + 6) & (1 << 5))
-			;
-		*dbg_uart = 'p';
-		while (*(dbg_uart + 6) & (1 << 5))
-			;
-		*dbg_uart = '\r';
-		while (*(dbg_uart + 6) & (1 << 5))
-			;
-		*dbg_uart = '\n';
-	}
+	XEDebugMark('m');
+	XEDebugMark('m');
+	XEDebugMark('p');
+	XEDebugMark('\r');
+	XEDebugMark('\n');
 	char magic[16];
 	sztoa(map.DescriptorSize, magic, 16);
 	wchar_t mg16[16];
@@ -720,21 +767,38 @@ extern "C" EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemT
 	 */
 	XEUartInitialize();
 
-	{
-		volatile unsigned int* dbg_uart3 = (volatile unsigned int*)0x09000000;
-		while (*(dbg_uart3 + 6) & (1 << 5))
-			;
-		*dbg_uart3 = 'X';
-	}
+	XEDebugMark('X');
 	XEGuiPrint("Exit bootloader successfull %x\r\n", 0x1000);
 	XEInitialisePmmngr(map, (void*)earlyPhyPageStack, EARLY_PAGE_STACK_SIZE);
     XEGuiPrint("Initialized PMMngr \r\n");
+#ifdef XE_EL2_OWN_TABLES
+	bool el1_own_tables = false;
+	{
+		uint64_t ram_top = XEMemoryMapRamTop(map);
+		XEPagingSetRamTop(ram_top);
+		XEGuiPrint("RAM top : %x, entered at EL%d \r\n", ram_top, _getCurrentEL());
+	}
+	if (_getCurrentEL() == 2) {
+		/* EL1 tables first, then leave EL2 with them live: the loader
+		 * never runs at EL1 with the MMU off (Device-nGnRnE data, alignment
+		 * faults, and NC reads that miss lines dirtied at EL2) */
+		XEPagingBuildEL1Tables();
+		prepare_el2_exit_phase1();
+		write_sctlr_el1(XE_SCTLR_EL1_MMU_ON);
+		tlb_flush_all();
+		prepare_el2_exit_phase2();
+		el1_own_tables = true;
+	} else {
+		XEPagingInitialize();
+	}
+#else
 	XEPagingInitialize();
 
 	if (_getCurrentEL() != 1) {
 		prepare_el2_exit_phase1();
 		prepare_el2_exit_phase2();
 	}
+#endif
 	/* install our vector table unconditionally */
 	XEVectorInstall();
 
@@ -745,7 +809,10 @@ extern "C" EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemT
 	else
 		XEUARTPrint("MMU is disabled \r\n");
 
-#if !__TARGET_BOARD_QEMU_VIRT__
+#ifdef XE_EL2_OWN_TABLES
+	if (!el1_own_tables)
+		XEPagingInit2();
+#elif !__TARGET_BOARD_QEMU_VIRT__
 	XEPagingInit2();
 #endif
 
@@ -755,12 +822,7 @@ extern "C" EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemT
 
 	//XEUARTPrint("DOS Magic : %x \r\n", dos_->e_magic);
 
-	{
-		volatile unsigned int* dbg_uart3 = (volatile unsigned int*)0x09000000;
-		while (*(dbg_uart3 + 6) & (1 << 5))
-			;
-		*dbg_uart3 = 'P';
-	}
+	XEDebugMark('P');
 	XEPELoadImage(krnl->kBuffer);
 
 	for (int i = 0; i <= 0x100000 / PAGESIZE; i++) {
@@ -816,12 +878,7 @@ extern "C" EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemT
 	}
 
 	VOID* entry = (VOID*)(image_base + ntHeader->OptionalHeader.AddressOfEntryPoint);
-	{
-		volatile unsigned int* dbg_uart4 = (volatile unsigned int*)0x09000000;
-		while (*(dbg_uart4 + 6) & (1 << 5))
-			;
-		*dbg_uart4 = 'C';
-	}
+	XEDebugMark('C');
 	XEGuiPrint("entry addr : %x bootinfo : %x \r\n", entry, &bootinfo);
 	callKernel(&bootinfo, 0xFFFFA00000000000, 0x100000, entry);
 	while (1)

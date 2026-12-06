@@ -101,6 +101,7 @@ x86_64-build.log
 Drivers/Bt/RPI/rpibt.lib
 Drivers/Net/wifi/cyw43455/cyw43455.lib
 Drivers/SD/RPI/rpisd.lib
+Drivers/hdmi/hdmi.lib
 Drivers/Sound/IntelHDA/ihda.lib
 Drivers/USB/dwc3/*.lib
 
