@@ -48,12 +48,12 @@
  * bit 17 set as the documented sequence does */
 #define GC_PULSE_EATER_DEFAULT 0x01590880u
 
-static void gc_load_clock(gc_core_t* gc, uint32_t clock) {
+AURORA_PRIVATE void gc_load_clock(gc_core_t* gc, uint32_t clock) {
 	__write(gc, GC_HI_CLOCK_CONTROL, clock | GC_CLK_FSCALE_LOAD);
 	__write(gc, GC_HI_CLOCK_CONTROL, clock);
 }
 
-bool gc_core_init(gc_core_t* gc, const char* name, uint64_t phys) {
+AURORA_PUBLIC bool gc_core_init(gc_core_t* gc, const char* name, uint64_t phys) {
 	gc->name = name;
 	gc->phys = phys;
 	gc->mmio = (volatile uint8_t*)AuMapMMIO(phys, GC_MMIO_PAGES);
@@ -69,7 +69,7 @@ bool gc_core_init(gc_core_t* gc, const char* name, uint64_t phys) {
 	return gc->mmio != 0;
 }
 
-bool gc_reset(gc_core_t* gc) {
+AURORA_PUBLIC bool gc_reset(gc_core_t* gc) {
 	uint64_t start = gc_now_ms();
 	uint32_t control = 0, idle = 0;
 	while (gc_now_ms() - start < 1000) {
@@ -110,11 +110,13 @@ bool gc_reset(gc_core_t* gc) {
 		return true;
 	}
 	UARTDebugOut("[vivante]: %s did not come out of reset (idle %x, clock control %x) \r\n",
-				 gc->name, (uint64_t)idle, (uint64_t)control);
+				 gc->name,
+				 (uint64_t)idle,
+				 (uint64_t)control);
 	return false;
 }
 
-void gc_identify(gc_core_t* gc) {
+AURORA_PUBLIC void gc_identify(gc_core_t* gc) {
 	gc->model = __read(gc, GC_HI_CHIP_MODEL);
 	gc->revision = __read(gc, GC_HI_CHIP_REV);
 	gc->date = __read(gc, GC_HI_CHIP_DATE);
@@ -131,7 +133,7 @@ void gc_identify(gc_core_t* gc) {
 	gc->alive = true;
 }
 
-void gc_hw_init(gc_core_t* gc) {
+AURORA_PUBLIC void gc_hw_init(gc_core_t* gc) {
 	/* AXI cache attributes: cacheable, no allocate */
 	__write(gc, GC_HI_AXI_CONFIG, GC_AXI_CACHE_NOALLOC);
 	if (gc->secure)
@@ -151,7 +153,7 @@ void gc_hw_init(gc_core_t* gc) {
  * @brief gc_run -- run a command stream (ending in END) and wait for the
  * front end to finish it and the core to go idle
  */
-void gc_start(gc_core_t* gc, gc_cmdbuf_t* cb) {
+AURORA_PUBLIC void gc_start(gc_core_t* gc, gc_cmdbuf_t* cb) {
 	uint32_t prefetch = (cb->pos + 7) / 8;
 	__write(gc, GC_FE_CMD_ADDRESS, cb->phys);
 	__write(gc, GC_FE_CMD_CONTROL, GC_FE_ENABLE | GC_FE_PREFETCH(prefetch));
@@ -159,7 +161,7 @@ void gc_start(gc_core_t* gc, gc_cmdbuf_t* cb) {
 		__write(gc, GC_MMU2_SEC_CMD_CTRL, GC_FE_ENABLE | GC_FE_PREFETCH(prefetch));
 }
 
-bool gc_run(gc_core_t* gc, gc_cmdbuf_t* cb, uint32_t timeout_ms) {
+AURORA_PUBLIC bool gc_run(gc_core_t* gc, gc_cmdbuf_t* cb, uint32_t timeout_ms) {
 	(void)__read(gc, GC_HI_INTR_ACK);
 	gc_start(gc, cb);
 
@@ -168,8 +170,10 @@ bool gc_run(gc_core_t* gc, gc_cmdbuf_t* cb, uint32_t timeout_ms) {
 		uint32_t ack = __read(gc, GC_HI_INTR_ACK);
 		if (ack & (GC_INTR_AXI_ERROR | GC_INTR_MMU_EXCEPTION)) {
 			UARTDebugOut("[vivante]: %s: %s while running a command stream (intr %x, axi %x) \r\n",
-						 gc->name, (ack & GC_INTR_AXI_ERROR) ? "AXI bus error" : "MMU exception",
-						 (uint64_t)ack, (uint64_t)__read(gc, GC_HI_AXI_STATUS));
+						 gc->name,
+						 (ack & GC_INTR_AXI_ERROR) ? "AXI bus error" : "MMU exception",
+						 (uint64_t)ack,
+						 (uint64_t)__read(gc, GC_HI_AXI_STATUS));
 			gc_dump(gc);
 			return false;
 		}
@@ -187,11 +191,15 @@ bool gc_run(gc_core_t* gc, gc_cmdbuf_t* cb, uint32_t timeout_ms) {
 	}
 }
 
-void gc_dump(gc_core_t* gc) {
+AURORA_PUBLIC void gc_dump(gc_core_t* gc) {
 	UARTDebugOut("[vivante]: %s: idle %x, clock %x, FE dma %x status %x debug %x, axi %x, "
 				 "mmu %x \r\n",
-				 gc->name, (uint64_t)__read(gc, GC_HI_IDLE_STATE),
-				 (uint64_t)__read(gc, GC_HI_CLOCK_CONTROL), (uint64_t)__read(gc, GC_FE_DMA_ADDRESS),
-				 (uint64_t)__read(gc, GC_FE_DMA_STATUS), (uint64_t)__read(gc, GC_FE_DMA_DEBUG_STATE),
-				 (uint64_t)__read(gc, GC_HI_AXI_STATUS), (uint64_t)__read(gc, GC_MMU2_CONTROL));
+				 gc->name,
+				 (uint64_t)__read(gc, GC_HI_IDLE_STATE),
+				 (uint64_t)__read(gc, GC_HI_CLOCK_CONTROL),
+				 (uint64_t)__read(gc, GC_FE_DMA_ADDRESS),
+				 (uint64_t)__read(gc, GC_FE_DMA_STATUS),
+				 (uint64_t)__read(gc, GC_FE_DMA_DEBUG_STATE),
+				 (uint64_t)__read(gc, GC_HI_AXI_STATUS),
+				 (uint64_t)__read(gc, GC_MMU2_CONTROL));
 }

@@ -56,6 +56,9 @@
 
 #define AURORA_SYSCALL_MAGIC 0x15062023
 
+#define XENEVA_PRIVATE static
+#define XENEVA_PUBLIC
+
 #ifdef _MSC_VER
 #define INLINE __inline
 #else

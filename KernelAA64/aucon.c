@@ -56,6 +56,7 @@
 #include <Hal/cpu.h>
 #include <Hal/lowlevel.h>
 #include <Ipc/postbox.h>
+#include <aurora.h>
 
 /* temporary input-freeze diagnostics */
 extern void AuVirtioKbdDebug(void);
@@ -73,30 +74,30 @@ bool bypass_autextout;
 /* Set once the compositor owns the display. The compositor's canvas aliases
  * this same framebuffer, so further text output here would scribble over the
  * live desktop. UART output never routes through here and is unaffected. */
-static bool display_owned;
+AURORA_PRIVATE bool display_owned;
 
 /* Set when a framebuffer was attached after boot on a board whose console
  * started out on the serial port (AuConsoleAttachFramebuffer): kernel text
  * keeps going out on the UART as well as on the screen, so the serial log
  * stays complete. */
-static bool serial_mirror;
+AURORA_PRIVATE bool serial_mirror;
 
 /* Present hook for the no-compositor case (see aucon.h). Skipped once the
  * display token is claimed; from there the compositor owns presentation
  * and must not fight a second submitter over the GPU command queue. */
-static AuConsolePresentFn present_hook;
+AURORA_PRIVATE AuConsolePresentFn present_hook;
 
 /* Dirty-row tracking for the mirror. Low-level painters (AuPutC/AuPutS)
  * only mark rows; high-level entries (AuTextOut, AuConsoleWrite) suppress
  * per-fragment submits and flush once, so a userspace write that paints
  * char-by-char still costs exactly one transfer+flush. Rows are text rows
  * (16 px each); conversion to pixels happens only here. --axiss */
-static int mirror_suppress;
-static int mirror_dirty_top;
-static int mirror_dirty_bot;
-static bool mirror_dirty_valid;
+AURORA_PRIVATE int mirror_suppress;
+AURORA_PRIVATE int mirror_dirty_top;
+AURORA_PRIVATE int mirror_dirty_bot;
+AURORA_PRIVATE bool mirror_dirty_valid;
 
-static void AuConsoleMarkDirty(int y_top, int y_bot) {
+AURORA_PRIVATE void AuConsoleMarkDirty(int y_top, int y_bot) {
 	if (y_bot < y_top) {
 		/* Cursor wrapped backwards: a scroll moved every row. */
 		mirror_dirty_top = 0;
@@ -118,7 +119,7 @@ static void AuConsoleMarkDirty(int y_top, int y_bot) {
 	}
 }
 
-static void AuConsoleFlushMirror(void) {
+AURORA_PRIVATE void AuConsoleFlushMirror(void) {
 	int y_px, bot_px;
 	if (!mirror_dirty_valid)
 		return;
@@ -134,8 +135,10 @@ static void AuConsoleFlushMirror(void) {
 		else {
 			y_px = mirror_dirty_top * 16;
 			bot_px = (mirror_dirty_bot + 1) * 16;
-			if (y_px < 0) y_px = 0;
-			if (bot_px > (int)aucon->height) bot_px = aucon->height;
+			if (y_px < 0)
+				y_px = 0;
+			if (bot_px > (int)aucon->height)
+				bot_px = aucon->height;
 			if (bot_px > y_px)
 				AuGpuProxyDamage(0, y_px, (int)aucon->width, bot_px - y_px);
 		}
@@ -143,8 +146,7 @@ static void AuConsoleFlushMirror(void) {
 		return;
 	}
 	if (mirror_dirty_bot == 0x7fffffff) {
-		present_hook(aucon->buffer, aucon->pitch, 0, 0,
-			(int)aucon->width, (int)aucon->height);
+		present_hook(aucon->buffer, aucon->pitch, 0, 0, (int)aucon->width, (int)aucon->height);
 		return;
 	}
 	y_px = mirror_dirty_top * 16;
@@ -154,8 +156,7 @@ static void AuConsoleFlushMirror(void) {
 	if (bot_px > (int)aucon->height)
 		bot_px = aucon->height;
 	if (bot_px > y_px)
-		present_hook(aucon->buffer, aucon->pitch, 0, y_px,
-			(int)aucon->width, bot_px - y_px);
+		present_hook(aucon->buffer, aucon->pitch, 0, y_px, (int)aucon->width, bot_px - y_px);
 }
 
 void (*_print_func)(const char* text, ...);
@@ -173,7 +174,7 @@ void AuTestPrint() {
  * console
  * @param info -- Pointer to kernel boot info structure
  */
-void AuConsoleInitialize(PKERNEL_BOOT_INFO info, bool early) {
+AURORA_PUBLIC void AuConsoleInitialize(PKERNEL_BOOT_INFO info, bool early) {
 	if (early) {
 		/* the UEFI loader callback points into XNLDR's image, cant rely on
 		 * that bs mapping once VM bootstrap kicks in since its not part
@@ -193,7 +194,7 @@ void AuConsoleInitialize(PKERNEL_BOOT_INFO info, bool early) {
  * past the SCREEN_GET_FB mapping and die on the guest black. Report the
  * real console size while the override is bigger than what can be
  * drawn. --axiss */
-static void aucon_desktop_size(uint32_t* width, uint32_t* height) {
+AURORA_PRIVATE void aucon_desktop_size(uint32_t* width, uint32_t* height) {
 	uint32_t w = aucon->desktop_width ? aucon->desktop_width : aucon->width;
 	uint32_t h = aucon->desktop_height ? aucon->desktop_height : aucon->height;
 	if (w > aucon->width || h > aucon->height) {
@@ -312,35 +313,33 @@ int AuConsoleIoControl(AuVFSNode* file, int code, void* arg) {
 	return ret;
 }
 
-static int _con_shift;
-static int _con_ctrl;
-static int _con_esc;
+AURORA_PRIVATE int _con_shift;
+AURORA_PRIVATE int _con_ctrl;
+AURORA_PRIVATE int _con_esc;
 
-static const char _con_map[58] = {
-	0,	 0,	  '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', '\b',
-	'\t', 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\n', 0,
-	'a',  's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`', 0,	 '\\',
-	'z',  'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '/', 0,	0,	 0,	 ' '
-};
+AURORA_PRIVATE const char _con_map[58] = {
+	0,	  0,   '1', '2', '3', '4', '5', '6', '7', '8', '9',	 '0', '-', '=',	 '\b',
+	'\t', 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p',	 '[', ']', '\n', 0,
+	'a',  's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`', 0,   '\\', 'z',
+	'x',  'c', 'v', 'b', 'n', 'm', ',', '.', '/', 0,   0,	 0,	  ' '};
 
-static const char _con_map_s[58] = {
-	0,	 0,	  '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+', '\b',
+AURORA_PRIVATE const char _con_map_s[58] = {
+	0,	  0,   '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+',	'\b',
 	'\t', 'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', '\n', 0,
-	'A',  'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '"', '~', 0,	 '|',
-	'Z',  'X', 'C', 'V', 'B', 'N', 'M', '<', '>', '?', 0,	0,	 0,	 ' '
-};
+	'A',  'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '"', '~', 0,	  '|',	'Z',
+	'X',  'C', 'V', 'B', 'N', 'M', '<', '>', '?', 0,   0,	0,	 ' '};
 
 /* Bytes waiting for the next reader of stdin. Ctrl+V fills this from the
  * clipboard, so a pasted line arrives exactly like one that was typed and
  * every console application gets paste without knowing it exists. */
-static uint8_t con_paste[CLIPBOARD_MAX];
-static uint32_t con_paste_r;
-static uint32_t con_paste_w;
+AURORA_PRIVATE uint8_t con_paste[CLIPBOARD_MAX];
+AURORA_PRIVATE uint32_t con_paste_r;
+AURORA_PRIVATE uint32_t con_paste_w;
 
 /*
  * AuConsolePasteClipboard -- queue the clipboard ahead of the keyboard
  */
-static void AuConsolePasteClipboard() {
+AURORA_PRIVATE void AuConsolePasteClipboard() {
 	/* Drop what the reader has already taken, then append. Compacting
 	 * instead of wrapping keeps both indices trivial. There is no memmove
 	 * in this libc, but the destination is below the source, so a forward
@@ -363,7 +362,7 @@ static void AuConsolePasteClipboard() {
  * @brief AuConsoleMapKey -- map a virtio/XT scancode to ASCII
  * @param code -- scancode from /dev/kybrd
  */
-static char AuConsoleMapKey(uint32_t code) {
+AURORA_PRIVATE char AuConsoleMapKey(uint32_t code) {
 	uint8_t sc = (uint8_t)(code & 0xFF);
 	if (sc == 0x2a || sc == 0x36) {
 		_con_shift = 1;
@@ -406,7 +405,10 @@ static char AuConsoleMapKey(uint32_t code) {
  * @param buffer -- destination
  * @param length -- max bytes
  */
-static size_t AuConsoleRead(AuVFSNode* node, AuVFSNode* file, uint64_t* buffer, uint32_t length) {
+AURORA_PRIVATE size_t AuConsoleRead(AuVFSNode* node,
+									AuVFSNode* file,
+									uint64_t* buffer,
+									uint32_t length) {
 	uint8_t* out;
 	uint32_t n;
 	(void)node;
@@ -432,15 +434,16 @@ static size_t AuConsoleRead(AuVFSNode* node, AuVFSNode* file, uint64_t* buffer, 
 		memset(&msg, 0, sizeof(msg));
 		AuDevReadConsoleKybrd(&msg);
 		c = 0;
-		if (msg.type == AU_INPUT_KEYBOARD){
+		if (msg.type == AU_INPUT_KEYBOARD) {
 			c = AuConsoleMapKey(msg.code);
 			UARTDebugOut("Reading console key++ \r\n");
-		}if (c == '\r')
+		}
+		if (c == '\r')
 			c = '\n';
 		if (msg.type != 0) {
 			con_dbg_msgs++;
-			UARTDebugOut("[con-dbg]: type=%d code=%x ch=%c \n",
-				(int)msg.type, (int)msg.code, c ? c : '.');
+			UARTDebugOut(
+				"[con-dbg]: type=%d code=%x ch=%c \n", (int)msg.type, (int)msg.code, c ? c : '.');
 		}
 		if (c) {
 			out[n++] = (uint8_t)c;
@@ -454,8 +457,8 @@ static size_t AuConsoleRead(AuVFSNode* node, AuVFSNode* file, uint64_t* buffer, 
 				break;
 			con_dbg_polls++;
 			if ((con_dbg_polls % 500) == 0) {
-				UARTDebugOut("[con-dbg]: polls=%d msgs=%d \n",
-					(int)con_dbg_polls, (int)con_dbg_msgs);
+				UARTDebugOut(
+					"[con-dbg]: polls=%d msgs=%d \n", (int)con_dbg_polls, (int)con_dbg_msgs);
 				AuVirtioKbdDebug();
 			}
 			AuThread* thr = AuGetCurrentThread();
@@ -475,7 +478,10 @@ static size_t AuConsoleRead(AuVFSNode* node, AuVFSNode* file, uint64_t* buffer, 
  * @param buffer -- source
  * @param length -- byte count
  */
-static size_t AuConsoleWrite(AuVFSNode* node, AuVFSNode* file, uint64_t* buffer, uint32_t length) {
+AURORA_PRIVATE size_t AuConsoleWrite(AuVFSNode* node,
+									 AuVFSNode* file,
+									 uint64_t* buffer,
+									 uint32_t length) {
 	uint8_t* in;
 	uint32_t i;
 	(void)node;
@@ -513,8 +519,10 @@ static size_t AuConsoleWrite(AuVFSNode* node, AuVFSNode* file, uint64_t* buffer,
  * terminal emulator on the other end handles ANSI sequences), with LF
  * expanded to CR LF; input is the UART receive FIFO, polled.
  */
-static size_t AuConsoleSerialWrite(AuVFSNode* node, AuVFSNode* file, uint64_t* buffer,
-								   uint32_t length) {
+AURORA_PRIVATE size_t AuConsoleSerialWrite(AuVFSNode* node,
+										   AuVFSNode* file,
+										   uint64_t* buffer,
+										   uint32_t length) {
 	(void)node;
 	(void)file;
 	if (!buffer)
@@ -534,8 +542,10 @@ static size_t AuConsoleSerialWrite(AuVFSNode* node, AuVFSNode* file, uint64_t* b
 	return length;
 }
 
-static size_t AuConsoleSerialRead(AuVFSNode* node, AuVFSNode* file, uint64_t* buffer,
-								  uint32_t length) {
+AURORA_PRIVATE size_t AuConsoleSerialRead(AuVFSNode* node,
+										  AuVFSNode* file,
+										  uint64_t* buffer,
+										  uint32_t length) {
 	(void)node;
 	(void)file;
 	if (!buffer || !length)
@@ -565,7 +575,7 @@ static size_t AuConsoleSerialRead(AuVFSNode* node, AuVFSNode* file, uint64_t* bu
 	return n;
 }
 
-static int AuConsoleSerialIoControl(AuVFSNode* file, int code, void* arg) {
+AURORA_PRIVATE int AuConsoleSerialIoControl(AuVFSNode* file, int code, void* arg) {
 	(void)file;
 	(void)code;
 	(void)arg;
@@ -573,7 +583,7 @@ static int AuConsoleSerialIoControl(AuVFSNode* file, int code, void* arg) {
 	return -1;
 }
 
-static void AuConsoleSerialInitialise() {
+AURORA_PRIVATE void AuConsoleSerialInitialise() {
 	AuVFSNode* fsys = AuVFSFind("/dev");
 	if (!fsys)
 		return;
@@ -594,7 +604,7 @@ static void AuConsoleSerialInitialise() {
  * aucon_register_graph -- publish /dev/graph, the compositor's handle on
  * the console framebuffer (SCREEN_GET_FB and friends)
  */
-static void aucon_register_graph(AuVFSNode* fsys) {
+AURORA_PRIVATE void aucon_register_graph(AuVFSNode* fsys) {
 	if (!fsys)
 		return;
 	AuVFSNode* file = (AuVFSNode*)kmalloc(sizeof(AuVFSNode));
@@ -619,7 +629,7 @@ static void aucon_register_graph(AuVFSNode* fsys) {
  * @brief AuConsolePostInitialise -- initialise the post console process
  * @param info -- pointer to kernel boot info structure
  */
-void AuConsolePostInitialise(PKERNEL_BOOT_INFO info) {
+AURORA_PUBLIC void AuConsolePostInitialise(PKERNEL_BOOT_INFO info) {
 	/* little boot won't support framebuffer, need to
 	 * rely on graphics driver
 	 */
@@ -651,17 +661,17 @@ void AuConsolePostInitialise(PKERNEL_BOOT_INFO info) {
 	 * else the GOP mode. Text output keeps using width/height above. --axiss */
 	aucon->desktop_width = info->X_Resolution;
 	aucon->desktop_height = info->Y_Resolution;
-	#ifdef __XENEVA_GPUSRV__
-	/* GPUSRV starts with the firmware framebuffer as its stable staging
+#ifdef __XENEVA_GPUSRV__
+/* GPUSRV starts with the firmware framebuffer as its stable staging
 	 * surface. Do not expose a loader-only desktop override until the user
 	 * server owns a suitably sized backing surface. */
-	#else
+#else
 	if (info->DesktopOverrideWidth >= 640 && info->DesktopOverrideWidth <= 4096 &&
 		info->DesktopOverrideHeight >= 480 && info->DesktopOverrideHeight <= 4096) {
 		aucon->desktop_width = info->DesktopOverrideWidth;
 		aucon->desktop_height = info->DesktopOverrideHeight;
 	}
-	#endif
+#endif
 	aucon->bpp = 32;
 	aucon->scanline = info->pixels_per_line;
 	aucon->pitch = 4 * info->pixels_per_line;
@@ -735,7 +745,7 @@ int_fast8_t low_set_bit(size_t sz) {
  * @param y -- y location of the screen
  * @param col -- color of the pixel
  */
-void AuPutPixel(size_t x, size_t y, uint32_t col) {
+AURORA_PUBLIC void AuPutPixel(size_t x, size_t y, uint32_t col) {
 	uint32_t* framebuffer = aucon->buffer;
 	uint32_t bpp = aucon->bpp;
 	uint32_t pixelPerLine = aucon->scanline;
@@ -758,11 +768,11 @@ void AuPutPixel(size_t x, size_t y, uint32_t col) {
  * @brief Put a character to console output 
  * @param c -- character to print
  */
-void AuConsoleSetDisplayOwned(void) {
+AURORA_PUBLIC void AuConsoleSetDisplayOwned(void) {
 	display_owned = true;
 }
 
-void AuConsoleSetPresentHook(AuConsolePresentFn fn) {
+AURORA_PUBLIC void AuConsoleSetPresentHook(AuConsolePresentFn fn) {
 	present_hook = fn;
 }
 
@@ -778,7 +788,7 @@ void AuConsoleSetPresentHook(AuConsolePresentFn fn) {
  * display, and muzzling it would leave the scanout frozen on its last text
  * frame once the compositor takes over.
  */
-void AuConsolePresentRect(int x, int y, int w, int h) {
+AURORA_PUBLIC void AuConsolePresentRect(int x, int y, int w, int h) {
 	if (!present_hook || !aucon)
 		return;
 
@@ -801,7 +811,7 @@ void AuConsolePresentRect(int x, int y, int w, int h) {
 /*
  * aucon_scroll_one -- one text row up; the cursor follows
  */
-static void aucon_scroll_one(uint32_t* lfb) {
+AURORA_PRIVATE void aucon_scroll_one(uint32_t* lfb) {
 	size_t row = h_res * 16;
 	for (size_t i = 0; i < (v_res - 16) * h_res; i++)
 		lfb[i] = lfb[i + row];
@@ -818,7 +828,7 @@ static void aucon_scroll_one(uint32_t* lfb) {
  * with several newlines near the bottom drew past the end of the buffer
  * (Pi 5: a fault on the shadow surface). Returns true when it scrolled
  */
-static bool aucon_fit(uint32_t* lfb) {
+AURORA_PRIVATE bool aucon_fit(uint32_t* lfb) {
 	bool scrolled = false;
 	if (h_res >= 9 && console_x >= h_res / 9) {
 		console_x = 0;
@@ -831,7 +841,7 @@ static bool aucon_fit(uint32_t* lfb) {
 	return scrolled;
 }
 
-void AuPutC(char c) {
+AURORA_PUBLIC void AuPutC(char c) {
 	if (early_) {
 		if (is_uart_initialized())
 			uartPutc(c);
@@ -880,7 +890,7 @@ void AuPutC(char c) {
  * @brief Prints string to console output
  * @param str -- string to print
  */
-void AuPutS(char* str) {
+AURORA_PUBLIC void AuPutS(char* str) {
 	if (early_) {
 		if (is_uart_initialized())
 			uartPuts(str);
@@ -914,8 +924,7 @@ void AuPutS(char* str) {
 				--console_x;
 				for (size_t y = 0; y < 16; ++y)
 					for (size_t x = 0; x < 9; ++x)
-						AuPutPixel(x + console_x * 9, y + console_y * 16,
-							CONSOLE_BACKGROUND);
+						AuPutPixel(x + console_x * 9, y + console_y * 16, CONSOLE_BACKGROUND);
 			}
 		} else {
 			ps_scrolled |= aucon_fit(lfb);
@@ -951,7 +960,7 @@ void AuPutS(char* str) {
  * @param str -- string to print
  * @param col -- foreground color
  */
-void AuPutS_Color(char* str, uint32_t color) {
+AURORA_PUBLIC void AuPutS_Color(char* str, uint32_t color) {
 	if (early_) {
 		if (is_uart_initialized())
 			uartPuts(str);
@@ -982,8 +991,7 @@ void AuPutS_Color(char* str, uint32_t color) {
 				--console_x;
 				for (size_t y = 0; y < 16; ++y)
 					for (size_t x = 0; x < 9; ++x)
-						AuPutPixel(x + console_x * 9, y + console_y * 16,
-							CONSOLE_BACKGROUND);
+						AuPutPixel(x + console_x * 9, y + console_y * 16, CONSOLE_BACKGROUND);
 			}
 		} else {
 			pc2_scrolled |= aucon_fit(lfb);
@@ -1022,7 +1030,7 @@ extern void store_x0_x7(uint64_t* buffer);
  * for entire kernel
  * @param text -- text to output
  */
-void AuTextOut(const char* format, ...) {
+AURORA_PUBLIC void AuTextOut(const char* format, ...) {
 	if (bypass_autextout)
 		return;
 
@@ -1107,7 +1115,7 @@ void AuTextOut(const char* format, ...) {
  * for entire kernel
  * @param text -- text to output
  */
-void AuTextOutpro_Call(const char* format, void* reg_save_area, void* entry_sp) {
+AURORA_PUBLIC void AuTextOutpro_Call(const char* format, void* reg_save_area, void* entry_sp) {
 #ifdef __GNUC__
 	/* x1..x7 sit in the save area; from the 8th argument on, AAPCS64 (and
 	 * Windows ARM64 variadics) pass them on the caller's stack at entry_sp */
@@ -1194,7 +1202,7 @@ void AuTextOutpro_Call(const char* format, void* reg_save_area, void* entry_sp) 
  * mode text output
  * @param value -- boolean value
  */
-void AuConsoleEarlyEnable(bool value) {
+AURORA_PUBLIC void AuConsoleEarlyEnable(bool value) {
 	aucon->early_mode = value;
 }
 
@@ -1208,7 +1216,7 @@ void AuConsoleEarlyEnable(bool value) {
  * Falls back to the real console geometry while no driver backs a
  * manual override, same value SCREEN_GETWIDTH hands out. --axiss
  */
-uint32_t AuConsoleGetScreenWidth() {
+AURORA_PUBLIC uint32_t AuConsoleGetScreenWidth() {
 	if (!aucon)
 		return 0;
 	uint32_t width = 0, height = 0;
@@ -1223,7 +1231,7 @@ uint32_t AuConsoleGetScreenWidth() {
  * See AuConsoleGetScreenWidth: desktop size for pointer mapping.
  * --axiss
  */
-uint32_t AuConsoleGetScreenHeight() {
+AURORA_PUBLIC uint32_t AuConsoleGetScreenHeight() {
 	if (!aucon)
 		return 0;
 	uint32_t width = 0, height = 0;
@@ -1231,7 +1239,7 @@ uint32_t AuConsoleGetScreenHeight() {
 	return height;
 }
 
-void AuConsoleFlushFramebuffer() {
+AURORA_PUBLIC void AuConsoleFlushFramebuffer() {
 	aa64_data_cache_clean_range(aucon->buffer, aucon->size);
 }
 
@@ -1239,16 +1247,16 @@ void AuConsoleFlushFramebuffer() {
  * can be moved back when no compositor will ever present the GPU backing
  * (TERM mode). Cursor position is deliberately not stashed: text continues
  * where it left off. --axiss */
-static bool bootfb_saved;
-static uint32_t* bootfb_phys;
-static uint32_t* bootfb_virt;
-static size_t bootfb_w;
-static size_t bootfb_h;
-static size_t bootfb_scanline;
-static size_t bootfb_pitch;
-static size_t bootfb_size;
+AURORA_PRIVATE bool bootfb_saved;
+AURORA_PRIVATE uint32_t* bootfb_phys;
+AURORA_PRIVATE uint32_t* bootfb_virt;
+AURORA_PRIVATE size_t bootfb_w;
+AURORA_PRIVATE size_t bootfb_h;
+AURORA_PRIVATE size_t bootfb_scanline;
+AURORA_PRIVATE size_t bootfb_pitch;
+AURORA_PRIVATE size_t bootfb_size;
 
-void AuConsoleSetConInfo(uint64_t phys, uint64_t virtual, size_t xres, size_t yres) {
+AURORA_PUBLIC void AuConsoleSetConInfo(uint64_t phys, uint64_t virtual, size_t xres, size_t yres) {
 	if (aucon && !bootfb_saved) {
 		bootfb_phys = __framebuffer;
 		bootfb_virt = aucon->buffer;
@@ -1283,7 +1291,8 @@ void AuConsoleSetConInfo(uint64_t phys, uint64_t virtual, size_t xres, size_t yr
  * memory directly)
  * @return 0 on success, -1 if a framebuffer console already exists
  */
-int AuConsoleAttachFramebuffer(uint64_t phys, uint64_t virt, uint32_t width, uint32_t height) {
+AURORA_PUBLIC int
+AuConsoleAttachFramebuffer(uint64_t phys, uint64_t virt, uint32_t width, uint32_t height) {
 	if (aucon || !phys || !virt || !width || !height)
 		return -1;
 	AuConsole* con = (AuConsole*)kmalloc(sizeof(AuConsole));
@@ -1326,7 +1335,7 @@ int AuConsoleAttachFramebuffer(uint64_t phys, uint64_t virt, uint32_t width, uin
  * boot (GOP/ramfb) framebuffer saved by the first SetConInfo repoint
  * @return 1 when restored, 0 when there is nothing to restore
  */
-int AuConsoleRestoreBootFb(void) {
+AURORA_PUBLIC int AuConsoleRestoreBootFb(void) {
 	if (!aucon || !bootfb_saved || !bootfb_virt)
 		return 0;
 	__framebuffer = bootfb_phys;
@@ -1346,11 +1355,10 @@ int AuConsoleRestoreBootFb(void) {
 	 * the full repaint supersedes it. --axiss */
 	mirror_dirty_valid = false;
 	if (present_hook && !display_owned)
-		present_hook(aucon->buffer, aucon->pitch, 0, 0,
-			(int)aucon->width, (int)aucon->height);
+		present_hook(aucon->buffer, aucon->pitch, 0, 0, (int)aucon->width, (int)aucon->height);
 	return 1;
 }
 
-void AuConsoleBypassAuTextOut() {
+AURORA_PUBLIC void AuConsoleBypassAuTextOut() {
 	bypass_autextout = 1;
 }

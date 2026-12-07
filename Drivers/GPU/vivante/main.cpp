@@ -85,7 +85,7 @@ uint64_t gc_now_ms() {
 }
 
 /* identify, reset, init: the core answers and is idle */
-static bool core_bringup(gc_core_t* gc, const char* name, uint64_t phys) {
+AURORA_PRIVATE bool core_bringup(gc_core_t* gc, const char* name, uint64_t phys) {
 	if (!gc_core_init(gc, name, phys))
 		return false;
 	/* identity first: whether the core resets through its security block
@@ -121,7 +121,7 @@ static bool core_bringup(gc_core_t* gc, const char* name, uint64_t phys) {
 }
 
 /* select the pipe and stop: the front end fetched and executed */
-static bool fe_selftest(gc_core_t* gc, gc_cmdbuf_t* cb, uint32_t pipe) {
+AURORA_PRIVATE bool fe_selftest(gc_core_t* gc, gc_cmdbuf_t* cb, uint32_t pipe) {
 	gc_cmd_reset(cb);
 	gc_cmd_pipe(cb, pipe);
 	gc_cmd_end(cb);
@@ -133,7 +133,7 @@ static bool fe_selftest(gc_core_t* gc, gc_cmdbuf_t* cb, uint32_t pipe) {
 	return gc->fe_ok;
 }
 
-static bool test_buf(test_buf_t* b, uint32_t gva) {
+AURORA_PRIVATE bool test_buf(test_buf_t* b, uint32_t gva) {
 	b->phys = AuPmmngrAllocPages(TEST_PAGES, 1, GC_DMA_LIMIT, AURORA_PAGE_KERNEL);
 	if (b->phys == PMM_INVALID_PHYS)
 		return false;
@@ -157,14 +157,14 @@ static bool test_buf(test_buf_t* b, uint32_t gva) {
 #define T_W	 33
 #define T_H	 29
 
-static const uint8_t test_alphas[5] = {0x00, 0x40, 0x80, 0xC0, 0xFF};
+AURORA_PRIVATE const uint8_t test_alphas[5] = {0x00, 0x40, 0x80, 0xC0, 0xFF};
 
-static uint32_t test_pattern(int x, int y) {
+AURORA_PRIVATE uint32_t test_pattern(int x, int y) {
 	return ((uint32_t)test_alphas[x % 5] << 24) | ((uint32_t)(x * 4 & 0xFF) << 16) |
 		   ((uint32_t)(y * 4 & 0xFF) << 8) | 0x80u;
 }
 
-static uint32_t mix(uint32_t s, uint32_t d, uint32_t a) {
+AURORA_PRIVATE uint32_t mix(uint32_t s, uint32_t d, uint32_t a) {
 	uint32_t out = 0;
 	for (int c = 0; c < 24; c += 8) {
 		uint32_t sc = (s >> c) & 0xFF, dc = (d >> c) & 0xFF;
@@ -173,7 +173,7 @@ static uint32_t mix(uint32_t s, uint32_t d, uint32_t a) {
 	return out;
 }
 
-static uint32_t test_expect(uint8_t op, uint32_t s, uint32_t d) {
+AURORA_PRIVATE uint32_t test_expect(uint8_t op, uint32_t s, uint32_t d) {
 	switch (op) {
 	case VIVANTE_OP_FILL:
 		return TEST_FILL;
@@ -186,7 +186,7 @@ static uint32_t test_expect(uint8_t op, uint32_t s, uint32_t d) {
 	}
 }
 
-static bool test_close(uint8_t op, uint32_t got, uint32_t want) {
+AURORA_PRIVATE bool test_close(uint8_t op, uint32_t got, uint32_t want) {
 	if (op == VIVANTE_OP_FILL || op == VIVANTE_OP_COPY)
 		return got == want;
 	for (int c = 0; c < 24; c += 8) {
@@ -197,7 +197,7 @@ static bool test_close(uint8_t op, uint32_t got, uint32_t want) {
 	return true;
 }
 
-static const char* op_name(uint8_t op) {
+AURORA_PRIVATE const char* op_name(uint8_t op) {
 	return op == VIVANTE_OP_FILL   ? "fill"
 		   : op == VIVANTE_OP_COPY ? "copy"
 		   : op == VIVANTE_OP_OVER ? "over"
@@ -205,7 +205,7 @@ static const char* op_name(uint8_t op) {
 }
 
 /* run one operation on the test surfaces (pitch in pixels) and check it */
-static bool op_selftest(uint8_t op, int pitch, bool quiet) {
+AURORA_PRIVATE bool op_selftest(uint8_t op, int pitch, bool quiet) {
 	for (int i = 0; i < pitch * TEST_H; i++) {
 		tdst.px[i] = TEST_BACKGROUND;
 		tsrc.px[i] = test_pattern(i % pitch, i / pitch);
@@ -291,12 +291,12 @@ static bool op_selftest(uint8_t op, int pitch, bool quiet) {
 #define S_DW 45
 #define S_DH 38
 
-static uint32_t stretch_pattern(int x, int y, bool blend) {
+AURORA_PRIVATE uint32_t stretch_pattern(int x, int y, bool blend) {
 	uint32_t a = (!blend || ((x + y) & 1)) ? 0xFF000000u : 0;
 	return a | ((uint32_t)x << 16) | ((uint32_t)y << 8) | ((uint32_t)(x * 13 + y * 7) & 0xFF);
 }
 
-static bool stretch_ok(uint32_t got, int u, int v, bool blend) {
+AURORA_PRIVATE bool stretch_ok(uint32_t got, int u, int v, bool blend) {
 	uint32_t fx = (S_SW << 16) / S_DW, fy = (S_SH << 16) / S_DH;
 	int sxc = (int)((u * fx) >> 16), syc = (int)((v * fy) >> 16);
 	for (int sy = syc - 1; sy <= syc + 1; sy++)
@@ -310,7 +310,7 @@ static bool stretch_ok(uint32_t got, int u, int v, bool blend) {
 	return false;
 }
 
-static bool stretch_selftest(bool blend, bool quiet) {
+AURORA_PRIVATE bool stretch_selftest(bool blend, bool quiet) {
 	for (int i = 0; i < TEST_W * TEST_H; i++)
 		tdst.px[i] = TEST_BACKGROUND;
 	for (int y = 0; y < S_SH; y++)
@@ -363,7 +363,7 @@ static bool stretch_selftest(bool blend, bool quiet) {
 }
 
 /* the 2D core's MMU on, then every operation once through it */
-static void gpu2d_bringup() {
+AURORA_PRIVATE void gpu2d_bringup() {
 	if (!test_buf(&tdst, TEST_DST_VA) || !test_buf(&tsrc, TEST_SRC_VA)) {
 		UARTDebugOut("[vivante]: no memory below 2 GiB for test surfaces \r\n");
 		return;
@@ -444,7 +444,7 @@ static void gpu2d_bringup() {
 
 /* ---- /dev/vivante ---- */
 
-static int vivante_ioctl(AuVFSNode* node, int code, void* arg) {
+AURORA_PRIVATE int vivante_ioctl(AuVFSNode* node, int code, void* arg) {
 	(void)node;
 	AuFileIOControl* io = (AuFileIOControl*)arg;
 	if (!io)
@@ -486,7 +486,7 @@ static int vivante_ioctl(AuVFSNode* node, int code, void* arg) {
 	}
 }
 
-static size_t vivante_read(AuVFSNode* fs, AuVFSNode* file, uint64_t* buf, uint32_t len) {
+AURORA_PRIVATE size_t vivante_read(AuVFSNode* fs, AuVFSNode* file, uint64_t* buf, uint32_t len) {
 	(void)fs;
 	(void)file;
 	(void)buf;
@@ -494,7 +494,7 @@ static size_t vivante_read(AuVFSNode* fs, AuVFSNode* file, uint64_t* buf, uint32
 	return 0;
 }
 
-static size_t vivante_write(AuVFSNode* fs, AuVFSNode* file, uint64_t* buf, uint32_t len) {
+AURORA_PRIVATE size_t vivante_write(AuVFSNode* fs, AuVFSNode* file, uint64_t* buf, uint32_t len) {
 	(void)fs;
 	(void)file;
 	(void)buf;
@@ -506,7 +506,7 @@ static size_t vivante_write(AuVFSNode* fs, AuVFSNode* file, uint64_t* buf, uint3
  * the process's last one, the mappings it made go now instead of waiting
  * to be evicted. Runs in the closing process (close() or its own exit);
  * its fd slot is already cleared. */
-static int vivante_close(AuVFSNode* node, AuVFSNode* file) {
+AURORA_PRIVATE int vivante_close(AuVFSNode* node, AuVFSNode* file) {
 	(void)node;
 	(void)file;
 	AuProcess* proc = AuProcessCurrent();
@@ -522,7 +522,7 @@ static int vivante_close(AuVFSNode* node, AuVFSNode* file) {
 	return 0;
 }
 
-static void vivante_publish() {
+AURORA_PRIVATE void vivante_publish() {
 	AuVFSNode* devfs = AuVFSFind((char*)"/dev");
 	if (!devfs)
 		return;

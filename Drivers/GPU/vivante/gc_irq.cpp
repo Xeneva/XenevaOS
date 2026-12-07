@@ -55,12 +55,12 @@
 #include <bordoisila_io.h>
 #include "vivante.h"
 
-#define GC_SPIN_US 40
+#define GC_SPIN_US	   40
 #define GC_INTR_ERRORS (GC_INTR_AXI_ERROR | GC_INTR_MMU_EXCEPTION)
 
 static gc_core_t* irq_core;
 
-static void gc_irq_handler(int intid) {
+AURORA_PRIVATE void gc_irq_handler(int intid) {
 	(void)intid;
 	gc_core_t* gc = irq_core;
 	if (!gc)
@@ -77,7 +77,7 @@ static void gc_irq_handler(int intid) {
 	}
 }
 
-void gc_irq_init(gc_core_t* gc, uint32_t intid) {
+AURORA_PUBLIC void gc_irq_init(gc_core_t* gc, uint32_t intid) {
 	irq_core = gc;
 	(void)__read(gc, GC_HI_INTR_ACK);
 	gc->irq_bits = 0;
@@ -87,12 +87,12 @@ void gc_irq_init(gc_core_t* gc, uint32_t intid) {
 }
 
 /* the core is done with the stream: idle, front end past its start */
-static bool core_done(gc_core_t* gc, gc_cmdbuf_t* cb) {
+AURORA_PRIVATE bool core_done(gc_core_t* gc, gc_cmdbuf_t* cb) {
 	return (__read(gc, GC_HI_IDLE_STATE) & 0x7FFFFFFFu) == 0x7FFFFFFFu &&
 		   __read(gc, GC_FE_DMA_ADDRESS) != cb->phys;
 }
 
-bool gc_run_wait(gc_core_t* gc, gc_cmdbuf_t* cb, uint32_t timeout_ms) {
+AURORA_PUBLIC bool gc_run_wait(gc_core_t* gc, gc_cmdbuf_t* cb, uint32_t timeout_ms) {
 	if (!gc->irq_live)
 		return gc_run(gc, cb, timeout_ms);
 
@@ -132,7 +132,8 @@ bool gc_run_wait(gc_core_t* gc, gc_cmdbuf_t* cb, uint32_t timeout_ms) {
 	}
 
 	if (bits & GC_INTR_ERRORS) {
-		UARTDebugOut("[vivante]: %s: %s while running a command stream (intr %x) \r\n", gc->name,
+		UARTDebugOut("[vivante]: %s: %s while running a command stream (intr %x) \r\n",
+					 gc->name,
 					 (bits & GC_INTR_AXI_ERROR) ? "AXI bus error" : "MMU exception",
 					 (uint64_t)bits);
 		gc_dump(gc);
@@ -146,7 +147,8 @@ bool gc_run_wait(gc_core_t* gc, gc_cmdbuf_t* cb, uint32_t timeout_ms) {
 		gc->irq_live = false;
 		UARTDebugOut("[vivante]: %s: finished but no interrupt arrived (%d so far); polling "
 					 "from now on \r\n",
-					 gc->name, (int)gc->irq_count);
+					 gc->name,
+					 (int)gc->irq_count);
 		return true;
 	}
 	UARTDebugOut("[vivante]: %s: command stream did not finish \r\n", gc->name);

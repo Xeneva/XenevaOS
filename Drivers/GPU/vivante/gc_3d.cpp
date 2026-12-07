@@ -72,7 +72,7 @@
 #define RT_CLEAR  0x00000000u
 #define TRI_COLOR 0xFF00FF00u /* green, from the vertex colors (0, 1, 0, 1) */
 
-bool buf_alloc(gc_buf_t* b, uint32_t pages) {
+AURORA_PUBLIC bool buf_alloc(gc_buf_t* b, uint32_t pages) {
 	b->phys = AuPmmngrAllocPages(pages, 1, GC_DMA_LIMIT, AURORA_PAGE_KERNEL);
 	if (b->phys == PMM_INVALID_PHYS)
 		return false;
@@ -81,7 +81,7 @@ bool buf_alloc(gc_buf_t* b, uint32_t pages) {
 }
 
 /* a state whose value is 16.16 fixed point, converted by the front end */
-void state_fixp(gc_cmdbuf_t* cb, uint32_t reg, uint32_t value) {
+AURORA_PUBLIC void state_fixp(gc_cmdbuf_t* cb, uint32_t reg, uint32_t value) {
 	gc_cmd_align(cb);
 	gc_cmd_emit(cb, GC_CMD_LOAD_STATE | LOAD_STATE_FIXP | (1u << 16) | ((reg >> 2) & 0xFFFF));
 	gc_cmd_emit(cb, value);
@@ -89,14 +89,14 @@ void state_fixp(gc_cmdbuf_t* cb, uint32_t reg, uint32_t value) {
 
 /* 'to' waits for 'from' to have finished everything before (semaphore
  * and stall token, as for units other than the front end) */
-void stall(gc_cmdbuf_t* cb, uint32_t from, uint32_t to) {
+AURORA_PUBLIC void stall(gc_cmdbuf_t* cb, uint32_t from, uint32_t to) {
 	uint32_t token = from | (to << 8);
 	gc_cmd_state(cb, GL_SEMAPHORE_TOKEN, token);
 	gc_cmd_state(cb, GL_STALL_TOKEN, token);
 }
 
 /* states every 3D context starts from (what a GL driver resets to) */
-void reset_state(gc_cmdbuf_t* cb) {
+AURORA_PUBLIC void reset_state(gc_cmdbuf_t* cb) {
 	gc_cmd_state(cb, GL_API_MODE, 0); /* OpenGL */
 	gc_cmd_state(cb, PA_W_CLIP_LIMIT, 0x34000001);
 	gc_cmd_state(cb, PA_FLAGS, 0);
@@ -154,7 +154,7 @@ void bits(uint32_t* w, uint32_t pos, uint32_t len, uint32_t value) {
 }
 
 /* source slot n: USE, REG, SWIZ, NEG, ABS, AMODE, RGROUP */
-static void src_at(uint32_t* w, int n, const isrc_t* s) {
+AURORA_PRIVATE void src_at(uint32_t* w, int n, const isrc_t* s) {
 	static const uint32_t use[3] = {43, 70, 99};
 	static const uint32_t reg[3] = {44, 71, 100};
 	static const uint32_t swz[3] = {54, 81, 110};
@@ -193,7 +193,7 @@ void inst(volatile uint32_t* code,
 
 /* the encoder against Mesa's test vectors: a wrong field shows here,
  * not as a hung shader */
-static bool encoder_ok() {
+AURORA_PRIVATE bool encoder_ok() {
 	static const uint32_t mul[4] = {0x00801003, 0x00001804, 0x00000040, 0x00000000};
 	static const uint32_t dp4[4] = {0x00801006, 0x39001804, 0x01c800c0, 0x00000000};
 	static const uint32_t movu[4] = {0x07011009, 0x00000004, 0x00000000, 0x20390018};
@@ -228,7 +228,7 @@ typedef struct {
 } draw_t;
 
 /* several consecutive states in one LOAD_STATE */
-void states(gc_cmdbuf_t* cb, uint32_t reg, const uint32_t* v, uint32_t count) {
+AURORA_PUBLIC void states(gc_cmdbuf_t* cb, uint32_t reg, const uint32_t* v, uint32_t count) {
 	gc_cmd_align(cb);
 	gc_cmd_emit(cb, GC_CMD_LOAD_STATE | ((count & 0x3FF) << 16) | ((reg >> 2) & 0xFFFF));
 	for (uint32_t i = 0; i < count; i++)
@@ -236,7 +236,7 @@ void states(gc_cmdbuf_t* cb, uint32_t reg, const uint32_t* v, uint32_t count) {
 }
 
 /* the draw's state: target, vertices, fixed function, shaders */
-static void draw_state(gc_cmdbuf_t* cb, const draw_t* d) {
+AURORA_PRIVATE void draw_state(gc_cmdbuf_t* cb, const draw_t* d) {
 	gc_cmd_state(cb, GL_FLUSH_CACHE, FLUSH_COLOR | FLUSH_DEPTH);
 	stall(cb, SYNC_RA, SYNC_PE);
 
@@ -384,7 +384,7 @@ static void draw_state(gc_cmdbuf_t* cb, const draw_t* d) {
 	stall(cb, SYNC_RA, SYNC_PE);
 }
 
-static void draw_triangles(gc_cmdbuf_t* cb, uint32_t vertices) {
+AURORA_PRIVATE void draw_triangles(gc_cmdbuf_t* cb, uint32_t vertices) {
 	gc_cmd_align(cb);
 	gc_cmd_emit(cb, CMD_DRAW_INSTANCED | (PRIMITIVE_TRIANGLES << 16) | 1); /* one instance */
 	gc_cmd_emit(cb, vertices & 0xFFFFFF);
@@ -393,7 +393,7 @@ static void draw_triangles(gc_cmdbuf_t* cb, uint32_t vertices) {
 }
 
 /* build, run and wait for one draw; false when the stream did not finish */
-static bool run_draw(gc_core_t* gc, gc_cmdbuf_t* cb, const draw_t* d, const char* what) {
+AURORA_PRIVATE bool run_draw(gc_core_t* gc, gc_cmdbuf_t* cb, const draw_t* d, const char* what) {
 	gc_cmd_reset(cb);
 	gc_cmd_pipe(cb, GC_PIPE_3D);
 	if (d->mmu)
@@ -424,17 +424,17 @@ static bool run_draw(gc_core_t* gc, gc_cmdbuf_t* cb, const draw_t* d, const char
 /* ---- the tests ---- */
 
 /* 64 x 64 target, vertex buffer, shader code, depth buffer */
-static gc_buf_t rt, vb, code, zb;
+AURORA_PRIVATE gc_buf_t rt, vb, code, zb;
 
 #define TEST_GVA 0xC0400000u /* test 2 sees the target here */
 
-static void clear(volatile uint32_t* p, uint32_t value) {
+AURORA_PRIVATE void clear(volatile uint32_t* p, uint32_t value) {
 	for (int i = 0; i < RT_W * RT_H; i++)
 		p[i] = value;
 }
 
 /* the NOP triangle (tests 1 and 2) */
-static bool test_triangle(gc_core_t* gc, gc_cmdbuf_t* cb, bool mmu) {
+AURORA_PRIVATE bool test_triangle(gc_core_t* gc, gc_cmdbuf_t* cb, bool mmu) {
 	const char* name = mmu ? "draw test through the MMU" : "draw test";
 	clear(rt.va, RT_CLEAR);
 	static const uint32_t tri[3][8] = {
@@ -496,13 +496,13 @@ static bool test_triangle(gc_core_t* gc, gc_cmdbuf_t* cb, bool mmu) {
 	return ok;
 }
 
-static bool green_half(uint32_t p) {
+AURORA_PRIVATE bool green_half(uint32_t p) {
 	uint32_t g = (p >> 8) & 0xFF;
 	return (p & 0xFFFF00FFu) == 0xFF000000u && g >= 0x7E && g <= 0x81;
 }
 
 /* test 3: shaders with constants, and depth */
-static bool test_shaders(gc_core_t* gc, gc_cmdbuf_t* cb) {
+AURORA_PRIVATE bool test_shaders(gc_core_t* gc, gc_cmdbuf_t* cb) {
 	clear(rt.va, RT_CLEAR);
 	/* depth 1.0 everywhere (layout does not matter for a constant) */
 	clear(zb.va, 0xFFFFFFFFu);
@@ -592,7 +592,7 @@ static bool test_shaders(gc_core_t* gc, gc_cmdbuf_t* cb) {
 	return ok;
 }
 
-void gc_3d_bringup(gc_core_t* gc, gc_cmdbuf_t* cb, uint32_t* caps) {
+AURORA_PUBLIC void gc_3d_bringup(gc_core_t* gc, gc_cmdbuf_t* cb, uint32_t* caps) {
 	if (!buf_alloc(&rt, RT_PAGES) || !buf_alloc(&vb, 1) || !buf_alloc(&code, 1) ||
 		!buf_alloc(&zb, RT_PAGES)) {
 		UARTDebugOut("[vivante]: 3D core: no memory for the self tests \r\n");

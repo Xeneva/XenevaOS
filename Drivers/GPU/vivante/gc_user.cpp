@@ -63,22 +63,22 @@
 #include <Hal/sched.h>
 #include "vivante.h"
 
-#define USER_LIMIT     0x0000800000000000ULL
-#define DESC_ADDR      0x0000FFFFFFFFF000ULL
+#define USER_LIMIT	   0x0000800000000000ULL
+#define DESC_ADDR	   0x0000FFFFFFFFF000ULL
 #define APTABLE_NO_EL0 (1ULL << 61)
-#define APTABLE_RO     (1ULL << 62)
-#define AP_RO          (1ULL << 7)
+#define APTABLE_RO	   (1ULL << 62)
+#define AP_RO		   (1ULL << 7)
 #define ATTR_NORMAL_WB 1
 
 typedef struct {
-	uint32_t handle;	/* 0: slot free */
-	uint32_t gva;		/* GPU address of uva */
-	uint32_t chunks;	/* GC_USER_CHUNK units it occupies */
-	uint64_t root;		/* translation table of the address space that made it */
-	uint64_t uva;		/* page aligned start */
-	uint32_t offset;	/* first pixel - uva */
+	uint32_t handle; /* 0: slot free */
+	uint32_t gva;	 /* GPU address of uva */
+	uint32_t chunks; /* GC_USER_CHUNK units it occupies */
+	uint64_t root;	 /* translation table of the address space that made it */
+	uint64_t uva;	 /* page aligned start */
+	uint32_t offset; /* first pixel - uva */
 	uint32_t pages;
-	uint32_t width, height, pitch;	/* pitch in pixels */
+	uint32_t width, height, pitch; /* pitch in pixels */
 	uint64_t last_use;
 } gc_map_t;
 
@@ -88,37 +88,37 @@ typedef struct {
 	bool cached;
 } upage_t;
 
-static gc_map_t maps[GC_USER_MAPS];
-static uint8_t chunk_used[GC_USER_CHUNKS];
-static uint32_t generation;
-static uint64_t use_clock;
-static gc_core_t* core;
-static gc_cmdbuf_t* cmd;
-static uint32_t op_caps;
-static uint32_t align_bytes = 4;
-static volatile uint32_t busy;
-static volatile uint64_t busy_since;
-static uint32_t failures;
-static uint64_t ops_done, ops_us, submits;
+AURORA_PRIVATE gc_map_t maps[GC_USER_MAPS];
+AURORA_PRIVATE uint8_t chunk_used[GC_USER_CHUNKS];
+AURORA_PRIVATE uint32_t generation;
+AURORA_PRIVATE uint64_t use_clock;
+AURORA_PRIVATE gc_core_t* core;
+AURORA_PRIVATE gc_cmdbuf_t* cmd;
+AURORA_PRIVATE uint32_t op_caps;
+AURORA_PRIVATE uint32_t align_bytes = 4;
+AURORA_PRIVATE volatile uint32_t busy;
+AURORA_PRIVATE volatile uint64_t busy_since;
+AURORA_PRIVATE uint32_t failures;
+AURORA_PRIVATE uint64_t ops_done, ops_us, submits;
 
-static bool lock_try();
-static void lock_drop();
+AURORA_PRIVATE bool lock_try();
+AURORA_PRIVATE void lock_drop();
 
-void gc_user_init(gc_core_t* gc2d, gc_cmdbuf_t* cb, uint32_t caps, uint32_t align) {
+AURORA_PUBLIC void gc_user_init(gc_core_t* gc2d, gc_cmdbuf_t* cb, uint32_t caps, uint32_t align) {
 	core = gc2d;
 	cmd = cb;
 	op_caps = caps;
 	align_bytes = align ? align : 4;
 }
 
-static uint64_t current_root() {
+AURORA_PRIVATE uint64_t current_root() {
 	uint64_t ttbr0;
 	__asm__ volatile("mrs %0, ttbr0_el1" : "=r"(ttbr0));
 	return ttbr0 & DESC_ADDR;
 }
 
 /* the caller's page behind va: physical address and access */
-static bool user_page(uint64_t va, upage_t* out) {
+AURORA_PRIVATE bool user_page(uint64_t va, upage_t* out) {
 	if (va >= USER_LIMIT)
 		return false;
 	uint64_t* tbl = (uint64_t*)P2V(current_root());
@@ -152,11 +152,11 @@ static bool user_page(uint64_t va, upage_t* out) {
 	return false;
 }
 
-static uint32_t slot_gva(int slot) {
+AURORA_PRIVATE uint32_t slot_gva(int slot) {
 	return maps[slot].gva;
 }
 
-static void slot_release(int slot) {
+AURORA_PRIVATE void slot_release(int slot) {
 	gc_map_t* m = &maps[slot];
 	for (uint32_t i = 0; i < m->pages; i++)
 		gc_mmu_set(slot_gva(slot) + i * PAGE_SIZE, 0, false);
@@ -168,7 +168,7 @@ static void slot_release(int slot) {
 }
 
 /* first run of n free chunks, -1 when there is none */
-static int chunks_find(uint32_t n) {
+AURORA_PRIVATE int chunks_find(uint32_t n) {
 	uint32_t run = 0;
 	for (uint32_t c = 0; c < GC_USER_CHUNKS; c++) {
 		run = chunk_used[c] ? 0 : run + 1;
@@ -179,7 +179,7 @@ static int chunks_find(uint32_t n) {
 }
 
 /* the least recently used mapping, -1 when none is left */
-static int slot_oldest() {
+AURORA_PRIVATE int slot_oldest() {
 	int oldest = -1;
 	for (int i = 0; i < GC_USER_MAPS; i++)
 		if (maps[i].handle && (oldest < 0 || maps[i].last_use < maps[oldest].last_use))
@@ -190,7 +190,7 @@ static int slot_oldest() {
 /* (re)enter the pages [first, last] of a mapping; false when one is not
  * mapped (or not writable when the GPU writes it). *cached: one of them is
  * write-back memory */
-static bool slot_follow(int slot, uint32_t first, uint32_t last, bool write, bool* cached) {
+AURORA_PRIVATE bool slot_follow(int slot, uint32_t first, uint32_t last, bool write, bool* cached) {
 	gc_map_t* m = &maps[slot];
 	*cached = false;
 	for (uint32_t i = first; i <= last && i < m->pages; i++) {
@@ -207,8 +207,8 @@ static bool slot_follow(int slot, uint32_t first, uint32_t last, bool write, boo
 	return true;
 }
 
-static int map_locked(uint64_t pixels, uint32_t width, uint32_t height, uint32_t pitch,
-					  uint64_t* handle) {
+AURORA_PRIVATE int
+map_locked(uint64_t pixels, uint32_t width, uint32_t height, uint32_t pitch, uint64_t* handle) {
 	if (!core || !core->mmu_on || !width || !height || pitch < width || (pixels & 3) ||
 		width > 0x7FFF || height > 0x7FFF)
 		return -1;
@@ -261,8 +261,8 @@ static int map_locked(uint64_t pixels, uint32_t width, uint32_t height, uint32_t
 	return 0;
 }
 
-int gc_user_map(uint64_t pixels, uint32_t width, uint32_t height, uint32_t pitch,
-				uint64_t* handle) {
+AURORA_PUBLIC int
+gc_user_map(uint64_t pixels, uint32_t width, uint32_t height, uint32_t pitch, uint64_t* handle) {
 	if (!core || !lock_try())
 		return -1;
 	int r = map_locked(pixels, width, height, pitch, handle);
@@ -270,7 +270,7 @@ int gc_user_map(uint64_t pixels, uint32_t width, uint32_t height, uint32_t pitch
 	return r;
 }
 
-static int slot_of(uint64_t handle) {
+AURORA_PRIVATE int slot_of(uint64_t handle) {
 	int slot = (int)(handle & 0xFF) - 1;
 	if (slot < 0 || slot >= GC_USER_MAPS || !handle || maps[slot].handle != handle ||
 		maps[slot].root != current_root())
@@ -280,7 +280,7 @@ static int slot_of(uint64_t handle) {
 
 /* a process is done with /dev/vivante: every mapping its address space
  * made goes (the GPU is idle between operations: submits are synchronous) */
-int gc_user_release_root(uint64_t root) {
+AURORA_PUBLIC int gc_user_release_root(uint64_t root) {
 	if (!core || !lock_try())
 		return -1;
 	int n = 0;
@@ -293,7 +293,7 @@ int gc_user_release_root(uint64_t root) {
 	return n;
 }
 
-int gc_user_unmap(uint64_t handle) {
+AURORA_PUBLIC int gc_user_unmap(uint64_t handle) {
 	if (!core || !lock_try())
 		return -1;
 	int slot = slot_of(handle);
@@ -303,7 +303,7 @@ int gc_user_unmap(uint64_t handle) {
 	return slot >= 0 ? 0 : -1;
 }
 
-static uint64_t dcache_line() {
+AURORA_PRIVATE uint64_t dcache_line() {
 	uint64_t ctr;
 	__asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
 	return 4ULL << ((ctr >> 16) & 0xF);
@@ -311,7 +311,7 @@ static uint64_t dcache_line() {
 
 /* clean (cvac) or clean + invalidate (civac) the rows of a rectangle, by
  * the caller's own addresses */
-static void rows_maintain(gc_map_t* m, int x, int y, int w, int h, bool invalidate) {
+AURORA_PRIVATE void rows_maintain(gc_map_t* m, int x, int y, int w, int h, bool invalidate) {
 	uint64_t line = dcache_line();
 	uint64_t pitch = (uint64_t)m->pitch * 4;
 	uint64_t base = m->uva + m->offset + (uint64_t)y * pitch + (uint64_t)x * 4;
@@ -335,7 +335,7 @@ static void rows_maintain(gc_map_t* m, int x, int y, int w, int h, bool invalida
 }
 
 /* the rectangle lies in the surface; its pages are current */
-static bool rect_ready(int slot, int x, int y, int w, int h, bool write, bool* cached) {
+AURORA_PRIVATE bool rect_ready(int slot, int x, int y, int w, int h, bool write, bool* cached) {
 	gc_map_t* m = &maps[slot];
 	if (x + w > (int)m->width || y + h > (int)m->height)
 		return false;
@@ -345,11 +345,11 @@ static bool rect_ready(int slot, int x, int y, int w, int h, bool write, bool* c
 	uint64_t first = m->offset + ((uint64_t)y * m->pitch + x) * 4;
 	uint64_t last = m->offset + ((uint64_t)(y + h - 1) * m->pitch + x + w) * 4 - 1;
 	m->last_use = ++use_clock;
-	return slot_follow(slot, (uint32_t)(first / PAGE_SIZE), (uint32_t)(last / PAGE_SIZE), write,
-					   cached);
+	return slot_follow(
+		slot, (uint32_t)(first / PAGE_SIZE), (uint32_t)(last / PAGE_SIZE), write, cached);
 }
 
-static gc_surface_t slot_surface(int slot) {
+AURORA_PRIVATE gc_surface_t slot_surface(int slot) {
 	gc_surface_t s;
 	s.addr = slot_gva(slot) + maps[slot].offset;
 	s.stride = maps[slot].pitch * 4;
@@ -359,7 +359,7 @@ static gc_surface_t slot_surface(int slot) {
 }
 
 /* after a failed operation: reset the core, set it up again, MMU on */
-static void recover() {
+AURORA_PRIVATE void recover() {
 	if (gc_mmu_restart(core, cmd))
 		UARTDebugOut("[vivante]: 2D core reset after a failed operation \r\n");
 	else
@@ -368,7 +368,7 @@ static void recover() {
 
 /* run the stream built in cmd (operations, already pipe-selected and
  * flushed) to its end; recover the core when it failed */
-static bool submit(uint32_t count) {
+AURORA_PRIVATE bool submit(uint32_t count) {
 	gc_cmd_wait_idle(cmd);
 	gc_cmd_event(cmd, 0);
 	gc_cmd_end(cmd);
@@ -382,7 +382,10 @@ static bool submit(uint32_t count) {
 	if ((before < 256 && ops_done >= 256) || (before >> 14) != (ops_done >> 14))
 		UARTDebugOut("[vivante]: %d 2D operations in %d submits, %d us per submit on average, "
 					 "%d interrupts (%s) \r\n",
-					 (int)ops_done, (int)submits, (int)(ops_us / submits), (int)core->irq_count,
+					 (int)ops_done,
+					 (int)submits,
+					 (int)(ops_us / submits),
+					 (int)core->irq_count,
 					 core->irq_live ? "waiting on the interrupt" : "polling");
 	if (!ok) {
 		if (++failures <= 8)
@@ -392,7 +395,7 @@ static bool submit(uint32_t count) {
 	return ok;
 }
 
-static void stream_begin() {
+AURORA_PRIVATE void stream_begin() {
 	gc_cmd_reset(cmd);
 	gc_cmd_pipe(cmd, GC_PIPE_2D);
 	gc_mmu_flush(cmd);
@@ -405,13 +408,13 @@ typedef struct {
 	int x, y, w, h;
 } gc_after_t;
 
-static void after_done(const gc_after_t* a) {
+AURORA_PRIVATE void after_done(const gc_after_t* a) {
 	if (a->slot >= 0)
 		rows_maintain(&maps[a->slot], a->x, a->y, a->w, a->h, true);
 }
 
 /* fill / copy / over / alpha */
-static bool draw_prepare(const vivante_op_t* o, gc_after_t* after) {
+AURORA_PRIVATE bool draw_prepare(const vivante_op_t* o, gc_after_t* after) {
 	uint8_t op = o->op;
 	uint32_t need = op == VIVANTE_OP_FILL	 ? VIVANTE_CAP_2D_FILL
 					: op == VIVANTE_OP_COPY	 ? VIVANTE_CAP_2D_BLIT
@@ -468,7 +471,7 @@ static bool draw_prepare(const vivante_op_t* o, gc_after_t* after) {
 }
 
 /* the whole source scaled to (dx, dy, dw, dh), written inside the clip */
-static bool stretch_prepare(const vivante_op_t* o, gc_after_t* after) {
+AURORA_PRIVATE bool stretch_prepare(const vivante_op_t* o, gc_after_t* after) {
 	uint8_t flags = o->alpha;
 	if (!(op_caps & VIVANTE_CAP_2D_STRETCH))
 		return false;
@@ -514,14 +517,24 @@ static bool stretch_prepare(const vivante_op_t* o, gc_after_t* after) {
 
 	gc_surface_t dst = slot_surface(ds);
 	gc_surface_t src = slot_surface(ss);
-	gc_2d_stretch(cmd, &dst, dx, dy, dw, dh, &src, x0, y0, x1 - x0, y1 - y0,
+	gc_2d_stretch(cmd,
+				  &dst,
+				  dx,
+				  dy,
+				  dw,
+				  dh,
+				  &src,
+				  x0,
+				  y0,
+				  x1 - x0,
+				  y1 - y0,
 				  (flags & VIVANTE_STRETCH_BLEND) != 0);
 	return true;
 }
 
 /* checks one operation, keeps the CPU caches out of its way and appends
  * it to the stream; false: refused, nothing appended */
-static bool op_prepare(const vivante_op_t* o, gc_after_t* after) {
+AURORA_PRIVATE bool op_prepare(const vivante_op_t* o, gc_after_t* after) {
 	after->slot = -1;
 	if (!core->mmu_on)
 		return false;
@@ -537,7 +550,7 @@ static bool op_prepare(const vivante_op_t* o, gc_after_t* after) {
  * GPU never returns to let go: after two seconds the next one takes over */
 #define GC_LOCK_WAIT_MS 20
 
-static bool lock_try() {
+AURORA_PRIVATE bool lock_try() {
 	uint64_t start = gc_now_ms();
 	while (1) {
 		if (!__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) {
@@ -556,12 +569,12 @@ static bool lock_try() {
 	}
 }
 
-static void lock_drop() {
+AURORA_PRIVATE void lock_drop() {
 	__atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
 }
 
-int gc_user_draw(uint8_t op, uint8_t alpha, uint32_t dst, uint32_t src, uint64_t xy4,
-				 uint64_t whc) {
+AURORA_PUBLIC int
+gc_user_draw(uint8_t op, uint8_t alpha, uint32_t dst, uint32_t src, uint64_t xy4, uint64_t whc) {
 	if (!core || !lock_try())
 		return -1;
 	vivante_op_t o;
@@ -592,10 +605,10 @@ int gc_user_draw(uint8_t op, uint8_t alpha, uint32_t dst, uint32_t src, uint64_t
  * ends the batch there, and *done tells the caller how many, from the
  * first, the GPU drew.
  */
-static vivante_op_t batch_ops[VIVANTE_BATCH_MAX];
-static gc_after_t batch_after[VIVANTE_BATCH_MAX];
+AURORA_PRIVATE vivante_op_t batch_ops[VIVANTE_BATCH_MAX];
+AURORA_PRIVATE gc_after_t batch_after[VIVANTE_BATCH_MAX];
 
-int gc_user_batch(uint64_t ops, uint32_t count, uint32_t* done) {
+AURORA_PUBLIC int gc_user_batch(uint64_t ops, uint32_t count, uint32_t* done) {
 	*done = 0;
 	if (!count)
 		return 0;
@@ -647,18 +660,18 @@ int gc_user_batch(uint64_t ops, uint32_t count, uint32_t* done) {
 
 #include "gc_3d.h"
 
-static gc_core_t* core3d;
-static gc_cmdbuf_t* cmd3d;
-static uint32_t failures3d;
-static vivante_3d_draw_t draws3d[VIVANTE_3D_DRAWS_MAX];
-static gc_after_t after3d[VIVANTE_3D_DRAWS_MAX][2];
+AURORA_PRIVATE gc_core_t* core3d;
+AURORA_PRIVATE gc_cmdbuf_t* cmd3d;
+AURORA_PRIVATE uint32_t failures3d;
+AURORA_PRIVATE vivante_3d_draw_t draws3d[VIVANTE_3D_DRAWS_MAX];
+AURORA_PRIVATE gc_after_t after3d[VIVANTE_3D_DRAWS_MAX][2];
 
-void gc_user_init_3d(gc_core_t* gc, gc_cmdbuf_t* cb) {
+AURORA_PUBLIC void gc_user_init_3d(gc_core_t* gc, gc_cmdbuf_t* cb) {
 	core3d = gc;
 	cmd3d = cb;
 }
 
-static bool aligned64(const gc_surface_t* s) {
+AURORA_PRIVATE bool aligned64(const gc_surface_t* s) {
 	return !(s->addr & 63) && !(s->stride & 63);
 }
 
@@ -670,10 +683,10 @@ typedef struct {
 	int slot, y0, y1;
 	bool write;
 } band_t;
-static band_t bands[BANDS_MAX];
-static int band_count;
+AURORA_PRIVATE band_t bands[BANDS_MAX];
+AURORA_PRIVATE int band_count;
 
-static bool band_done(int slot, int y, int h, bool write) {
+AURORA_PRIVATE bool band_done(int slot, int y, int h, bool write) {
 	for (int i = 0; i < band_count; i++)
 		if (bands[i].slot == slot && bands[i].y0 <= y && bands[i].y1 >= y + h &&
 			(bands[i].write || !write))
@@ -681,7 +694,7 @@ static bool band_done(int slot, int y, int h, bool write) {
 	return false;
 }
 
-static void band_note(int slot, int y, int h, bool write) {
+AURORA_PRIVATE void band_note(int slot, int y, int h, bool write) {
 	if (band_count < BANDS_MAX)
 		bands[band_count++] = {slot, y, y + h, write};
 }
@@ -690,7 +703,7 @@ static void band_note(int slot, int y, int h, bool write) {
  * current, caches cleaned and invalidated; 'after' gets it for later (a
  * band inside one this submit already has needs neither: the earlier
  * one's 'after' covers it) */
-static bool band_write(int slot, int y, int h, gc_after_t* after) {
+AURORA_PRIVATE bool band_write(int slot, int y, int h, gc_after_t* after) {
 	if (band_done(slot, y, h, true))
 		return true;
 	gc_map_t* m = &maps[slot];
@@ -709,7 +722,7 @@ static bool band_write(int slot, int y, int h, gc_after_t* after) {
 	return true;
 }
 
-static bool band_read(int slot, int y, int h) {
+AURORA_PRIVATE bool band_read(int slot, int y, int h) {
 	if (band_done(slot, y, h, false))
 		return true;
 	gc_map_t* m = &maps[slot];
@@ -722,7 +735,7 @@ static bool band_read(int slot, int y, int h) {
 	return true;
 }
 
-static bool resolve_3d(const vivante_3d_draw_t* d, gc3d_job_t* j, gc_after_t* after) {
+AURORA_PRIVATE bool resolve_3d(const vivante_3d_draw_t* d, gc3d_job_t* j, gc_after_t* after) {
 	after[0].slot = after[1].slot = -1;
 	if (!d->count || d->count % 3 || d->depth_func > 7 || d->blend_src > 10 || d->blend_dst > 10)
 		return false;
@@ -791,7 +804,7 @@ static bool resolve_3d(const vivante_3d_draw_t* d, gc3d_job_t* j, gc_after_t* af
 }
 
 /* after a failed stream: the 3D core reset, its MMU on again */
-static void recover3d() {
+AURORA_PRIVATE void recover3d() {
 	core3d->mmu_on = false;
 	if (gc_reset(core3d)) {
 		gc_hw_init(core3d);
@@ -804,9 +817,9 @@ static void recover3d() {
 	core3d = 0;
 }
 
-static gc3d_job_t job3d;
+AURORA_PRIVATE gc3d_job_t job3d;
 
-int gc_user_3d_submit(uint64_t ptr, uint32_t count, uint32_t* done) {
+AURORA_PUBLIC int gc_user_3d_submit(uint64_t ptr, uint32_t count, uint32_t* done) {
 	*done = 0;
 	if (!count)
 		return 0;

@@ -75,6 +75,8 @@ typedef uint32_t CapRights;
 #endif
 #endif
 
+#define AURORA_PUBLIC		  /** preprocessor macro expands to nothing */
+#define AURORA_PRIVATE static /** restricts visibility to the current source code */
 /**
  * Kernel specific information
  */

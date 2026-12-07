@@ -72,14 +72,14 @@ static bool ready;
 #define SWZ_ZZZZ 0xAA
 
 /* texld dst, tex0, src.xyyy (the encoding Mesa's test vectors show) */
-static void texld(volatile uint32_t* c, uint32_t dst, uint32_t src) {
+AURORA_PRIVATE void texld(volatile uint32_t* c, uint32_t dst, uint32_t src) {
 	c[0] = (WM_XYZW << 23) | (dst << 16) | 0x1000 | OP_TEXLD;
 	c[1] = (SWZ_XYZW << 3) | 0x800 | (src << 12) | ((uint32_t)SWZ_XYYY << 22);
 	c[2] = 0;
 	c[3] = 0;
 }
 
-static void build_programs() {
+AURORA_PRIVATE void build_programs() {
 	for (int i = 0; i < 1024; i++)
 		code.va[i] = 0; /* the vertex shader at 0: one NOP */
 	for (int v = 0; v < PS_VARIANTS; v++) {
@@ -105,7 +105,7 @@ static void build_programs() {
 }
 
 /* log2 in 8.8 fixed point, without floating point */
-static uint32_t log2_88(uint32_t v) {
+AURORA_PRIVATE uint32_t log2_88(uint32_t v) {
 	if (!v)
 		return 0;
 	int i = 31;
@@ -124,7 +124,7 @@ static uint32_t log2_88(uint32_t v) {
 }
 
 /* an A8R8G8B8 linear 2D texture descriptor */
-static void
+AURORA_PRIVATE void
 fill_desc(volatile uint32_t* d, uint32_t addr, uint32_t w, uint32_t h, uint32_t stride) {
 	for (int i = 0; i < 64; i++)
 		d[i] = 0;
@@ -141,7 +141,7 @@ fill_desc(volatile uint32_t* d, uint32_t addr, uint32_t w, uint32_t h, uint32_t 
 	d[0x84 / 4] = 1;												/* 3D_CONFIG: depth 1 */
 }
 
-bool gc_3dapi_init(gc_core_t* gc, gc_cmdbuf_t* cb) {
+AURORA_PUBLIC bool gc_3dapi_init(gc_core_t* gc, gc_cmdbuf_t* cb) {
 	(void)gc;
 	(void)cb;
 	if (!buf_alloc(&code, 1) || !buf_alloc(&descs, 2))
@@ -153,7 +153,7 @@ bool gc_3dapi_init(gc_core_t* gc, gc_cmdbuf_t* cb) {
 }
 
 /* one draw's state and the draw */
-void gc_3d_emit_job(gc_cmdbuf_t* cb, const gc3d_job_t* j, uint32_t slot) {
+AURORA_PUBLIC void gc_3d_emit_job(gc_cmdbuf_t* cb, const gc3d_job_t* j, uint32_t slot) {
 	const vivante_3d_draw_t* d = &j->d;
 	bool tex = j->tex != 0;
 	int variant = (tex ? ((d->flags & VIVANTE_3D_TEX_REPLACE) ? 2 : 1) : 0) * 2 +
@@ -342,7 +342,7 @@ void gc_3d_emit_job(gc_cmdbuf_t* cb, const gc3d_job_t* j, uint32_t slot) {
 }
 
 /* n / 255 as an IEEE single, exact enough for colors, integer only */
-uint32_t gc_unorm8_to_float(uint32_t n) {
+AURORA_PUBLIC uint32_t gc_unorm8_to_float(uint32_t n) {
 	if (!n)
 		return 0;
 	if (n >= 255)
@@ -360,20 +360,20 @@ uint32_t gc_unorm8_to_float(uint32_t n) {
 	return (exp << 23) | mant;
 }
 
-void gc_3d_stream_begin(gc_cmdbuf_t* cb) {
+AURORA_PUBLIC void gc_3d_stream_begin(gc_cmdbuf_t* cb) {
 	gc_cmd_reset(cb);
 	gc_cmd_pipe(cb, GC_PIPE_3D);
 	gc_mmu_flush(cb);
 	reset_state(cb);
 }
 
-void gc_3d_stream_end(gc_cmdbuf_t* cb) {
+AURORA_PUBLIC void gc_3d_stream_end(gc_cmdbuf_t* cb) {
 	gc_cmd_state(cb, GL_FLUSH_CACHE, FLUSH_COLOR | FLUSH_DEPTH);
 	gc_cmd_wait_idle(cb);
 	gc_cmd_end(cb);
 }
 
-bool gc_3d_ready() {
+AURORA_PUBLIC bool gc_3d_ready() {
 	return ready;
 }
 
@@ -381,12 +381,13 @@ bool gc_3d_ready() {
 
 #define TEX_GVA 0xC0800000u
 
-static uint32_t quadrant(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+AURORA_PRIVATE uint32_t quadrant(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
 	static const uint32_t c[4] = {0xFFFF0000u, 0xFF00FF00u, 0xFF0000FFu, 0xFFFFFFFFu};
 	return c[(x >= (w + 1) / 2 ? 1 : 0) + (y >= (h + 1) / 2 ? 2 : 0)];
 }
 
-static void put_vertex(volatile uint32_t* v, uint32_t x, uint32_t y, uint32_t u, uint32_t t) {
+AURORA_PRIVATE void
+put_vertex(volatile uint32_t* v, uint32_t x, uint32_t y, uint32_t u, uint32_t t) {
 	uint32_t vtx[12] = {x, y, F_0, F_1, F_1, F_1, F_1, F_1, u, t, F_1, F_0};
 	for (int i = 0; i < 12; i++)
 		v[i] = vtx[i];
@@ -394,7 +395,7 @@ static void put_vertex(volatile uint32_t* v, uint32_t x, uint32_t y, uint32_t u,
 
 #define F_N1 0xBF800000u
 
-static bool run_jobs(gc_core_t* gc, gc_cmdbuf_t* cb, const gc3d_job_t* jobs, uint32_t n) {
+AURORA_PRIVATE bool run_jobs(gc_core_t* gc, gc_cmdbuf_t* cb, const gc3d_job_t* jobs, uint32_t n) {
 	gc_3d_stream_begin(cb);
 	for (uint32_t i = 0; i < n; i++)
 		gc_3d_emit_job(cb, &jobs[i], i);
@@ -409,15 +410,15 @@ static bool run_jobs(gc_core_t* gc, gc_cmdbuf_t* cb, const gc3d_job_t* jobs, uin
 }
 
 /* a quad with a w x h quadrant texture of the given stride */
-static bool tex_test(gc_core_t* gc,
-					 gc_cmdbuf_t* cb,
-					 gc_buf_t* rt,
-					 uint32_t rt_gva,
-					 gc_buf_t* tx,
-					 gc_buf_t* vb,
-					 uint32_t w,
-					 uint32_t h,
-					 uint32_t stride) {
+AURORA_PRIVATE bool tex_test(gc_core_t* gc,
+							 gc_cmdbuf_t* cb,
+							 gc_buf_t* rt,
+							 uint32_t rt_gva,
+							 gc_buf_t* tx,
+							 gc_buf_t* vb,
+							 uint32_t w,
+							 uint32_t h,
+							 uint32_t stride) {
 	for (int i = 0; i < 64 * 64; i++)
 		rt->va[i] = 0;
 	for (uint32_t y = 0; y < h; y++)
@@ -468,7 +469,7 @@ static bool tex_test(gc_core_t* gc,
 }
 
 /* a triangle clockwise on screen with VIVANTE_3D_CULL_CW: dropped? */
-static bool cull_test(
+AURORA_PRIVATE bool cull_test(
 	gc_core_t* gc, gc_cmdbuf_t* cb, gc_buf_t* rt, uint32_t rt_gva, gc_buf_t* vb, bool* dropped) {
 	for (int i = 0; i < 64 * 64; i++)
 		rt->va[i] = 0;
@@ -490,7 +491,8 @@ static bool cull_test(
 	return true;
 }
 
-bool gc_3dapi_selftest(gc_core_t* gc, gc_cmdbuf_t* cb, gc_buf_t* rt, uint32_t rt_gva) {
+AURORA_PUBLIC bool
+gc_3dapi_selftest(gc_core_t* gc, gc_cmdbuf_t* cb, gc_buf_t* rt, uint32_t rt_gva) {
 	gc_buf_t tx, vb;
 	if (!gc_3dapi_init(gc, cb) || !buf_alloc(&tx, 1) || !buf_alloc(&vb, 1) ||
 		!gc_mmu_identity(vb.phys, 1)) {

@@ -63,14 +63,14 @@
 #include "vivante.h"
 
 /* source origin mode the core honours, see the self test */
-static bool src_relative = true;
+AURORA_PRIVATE bool src_relative = true;
 
 void gc_2d_set_relative(bool relative) {
 	src_relative = relative;
 }
 
 /* stretch factor convention, see the self test */
-static bool gdi_stretch = true;
+AURORA_PRIVATE bool gdi_stretch = true;
 
 void gc_2d_set_gdi_stretch(bool gdi) {
 	gdi_stretch = gdi;
@@ -80,7 +80,7 @@ void gc_2d_set_gdi_stretch(bool gdi) {
 #define DE_ORIGIN(x, y) (((uint32_t)(x) & 0xFFFF) | (((uint32_t)(y) & 0xFFFF) << 16))
 
 /* destination and the states every operation resets */
-static void de_dest(gc_cmdbuf_t* cb, const gc_surface_t* dst, uint32_t command) {
+AURORA_PRIVATE void de_dest(gc_cmdbuf_t* cb, const gc_surface_t* dst, uint32_t command) {
 	gc_cmd_state(cb, GC_DE_DEST_ADDRESS, dst->addr);
 	gc_cmd_state(cb, GC_DE_DEST_STRIDE, dst->stride);
 	gc_cmd_state(cb, GC_DE_DEST_ROTATION, 0);
@@ -105,7 +105,7 @@ static void de_dest(gc_cmdbuf_t* cb, const gc_surface_t* dst, uint32_t command) 
 }
 
 /* no source */
-static void de_no_source(gc_cmdbuf_t* cb) {
+AURORA_PRIVATE void de_no_source(gc_cmdbuf_t* cb) {
 	gc_cmd_state(cb, GC_DE_SRC_ADDRESS, 0);
 	gc_cmd_state(cb, GC_DE_SRC_STRIDE, 0);
 	gc_cmd_state(cb, GC_DE_SRC_ROTATION, 0);
@@ -120,8 +120,8 @@ static void de_no_source(gc_cmdbuf_t* cb) {
 
 /* a source surface in memory, its (sx, sy) landing on the destination's
  * (dx, dy) */
-static void de_source(gc_cmdbuf_t* cb, const gc_surface_t* src, int dx, int dy, int sx, int sy,
-					  int w, int h) {
+AURORA_PRIVATE void
+de_source(gc_cmdbuf_t* cb, const gc_surface_t* src, int dx, int dy, int sx, int sy, int w, int h) {
 	uint32_t config = GC_DE_SRC_FORMAT(GC_DE_FORMAT_A8R8G8B8) | GC_DE_SRC_MEMORY;
 	uint32_t origin = DE_ORIGIN(sx, sy);
 	if (src_relative) {
@@ -140,14 +140,15 @@ static void de_source(gc_cmdbuf_t* cb, const gc_surface_t* src, int dx, int dy, 
 	gc_cmd_state(cb, GC_DE_STRETCH_HIGH, 0);
 }
 
-static void de_rop_copy(gc_cmdbuf_t* cb) {
-	gc_cmd_state(cb, GC_DE_ROP,
+AURORA_PRIVATE void de_rop_copy(gc_cmdbuf_t* cb) {
+	gc_cmd_state(cb,
+				 GC_DE_ROP,
 				 GC_DE_ROP_FG(GC_ROP_SRCCOPY) | GC_DE_ROP_BG(GC_ROP_SRCCOPY) | GC_DE_ROP_TYPE_ROP4);
 }
 
 /* one rectangle, bottom-right exclusive, then let the pixel engine write
  * it all out before anything else */
-static void de_draw(gc_cmdbuf_t* cb, int x, int y, int w, int h) {
+AURORA_PRIVATE void de_draw(gc_cmdbuf_t* cb, int x, int y, int w, int h) {
 	gc_cmd_align(cb);
 	gc_cmd_emit(cb, GC_CMD_DRAW_2D | (1u << 8));
 	gc_cmd_emit(cb, 0);
@@ -160,8 +161,8 @@ static void de_draw(gc_cmdbuf_t* cb, int x, int y, int w, int h) {
 	gc_cmd_state(cb, GC_GL_FLUSH_CACHE, GC_FLUSH_PE2D);
 }
 
-void gc_2d_clear(gc_cmdbuf_t* cb, const gc_surface_t* dst, int x, int y, int w, int h,
-				 uint32_t argb) {
+AURORA_PUBLIC void
+gc_2d_clear(gc_cmdbuf_t* cb, const gc_surface_t* dst, int x, int y, int w, int h, uint32_t argb) {
 	de_no_source(cb);
 	de_dest(cb, dst, GC_DE_CMD_CLEAR);
 	de_rop_copy(cb);
@@ -172,40 +173,64 @@ void gc_2d_clear(gc_cmdbuf_t* cb, const gc_surface_t* dst, int x, int y, int w, 
 	de_draw(cb, x, y, w, h);
 }
 
-void gc_2d_copy(gc_cmdbuf_t* cb, const gc_surface_t* dst, int dx, int dy,
-				const gc_surface_t* src, int sx, int sy, int w, int h) {
+AURORA_PUBLIC void gc_2d_copy(gc_cmdbuf_t* cb,
+							  const gc_surface_t* dst,
+							  int dx,
+							  int dy,
+							  const gc_surface_t* src,
+							  int sx,
+							  int sy,
+							  int w,
+							  int h) {
 	de_source(cb, src, dx, dy, sx, sy, w, h);
 	de_dest(cb, dst, GC_DE_CMD_BIT_BLT);
 	de_rop_copy(cb);
 	de_draw(cb, dx, dy, w, h);
 }
 
-void gc_2d_over(gc_cmdbuf_t* cb, const gc_surface_t* dst, int dx, int dy,
-				const gc_surface_t* src, int sx, int sy, int w, int h) {
+AURORA_PUBLIC void gc_2d_over(gc_cmdbuf_t* cb,
+							  const gc_surface_t* dst,
+							  int dx,
+							  int dy,
+							  const gc_surface_t* src,
+							  int sx,
+							  int sy,
+							  int w,
+							  int h) {
 	de_source(cb, src, dx, dy, sx, sy, w, h);
 	de_dest(cb, dst, GC_DE_CMD_BIT_BLT);
 	de_rop_copy(cb);
 	gc_cmd_state(cb, GC_DE_ALPHA_CONTROL, GC_DE_ALPHA_ENABLE);
-	gc_cmd_state(cb, GC_DE_ALPHA_MODES,
-				 GC_DE_SRC_BLEND(GC_BLEND_ONE) | GC_DE_DST_BLEND(GC_BLEND_INVERSED));
+	gc_cmd_state(
+		cb, GC_DE_ALPHA_MODES, GC_DE_SRC_BLEND(GC_BLEND_ONE) | GC_DE_DST_BLEND(GC_BLEND_INVERSED));
 	gc_cmd_state(cb, GC_DE_COLOR_MULTIPLY, GC_DE_SRC_PREMULTIPLY);
 	de_draw(cb, dx, dy, w, h);
 }
 
-void gc_2d_alpha(gc_cmdbuf_t* cb, const gc_surface_t* dst, int dx, int dy,
-				 const gc_surface_t* src, int sx, int sy, int w, int h, uint8_t alpha) {
+AURORA_PUBLIC void gc_2d_alpha(gc_cmdbuf_t* cb,
+							   const gc_surface_t* dst,
+							   int dx,
+							   int dy,
+							   const gc_surface_t* src,
+							   int sx,
+							   int sy,
+							   int w,
+							   int h,
+							   uint8_t alpha) {
 	de_source(cb, src, dx, dy, sx, sy, w, h);
 	de_dest(cb, dst, GC_DE_CMD_BIT_BLT);
 	de_rop_copy(cb);
 	gc_cmd_state(cb, GC_DE_ALPHA_CONTROL, GC_DE_ALPHA_ENABLE);
-	gc_cmd_state(cb, GC_DE_ALPHA_MODES, GC_DE_GLOBAL_SRC_ALPHA | GC_DE_SRC_BLEND(GC_BLEND_ONE) |
-											GC_DE_DST_BLEND(GC_BLEND_INVERSED));
+	gc_cmd_state(cb,
+				 GC_DE_ALPHA_MODES,
+				 GC_DE_GLOBAL_SRC_ALPHA | GC_DE_SRC_BLEND(GC_BLEND_ONE) |
+					 GC_DE_DST_BLEND(GC_BLEND_INVERSED));
 	gc_cmd_state(cb, GC_DE_GLOBAL_SRC_COLOR, (uint32_t)alpha << 24);
 	gc_cmd_state(cb, GC_DE_COLOR_MULTIPLY, GC_DE_SRC_GLOBAL_PREMUL);
 	de_draw(cb, dx, dy, w, h);
 }
 
-static uint32_t stretch_factor(int src, int dst) {
+AURORA_PRIVATE uint32_t stretch_factor(int src, int dst) {
 	if (gdi_stretch)
 		return (uint32_t)(((uint64_t)src << 16) / (uint64_t)dst);
 	if (src <= 1 || dst <= 1)
@@ -213,8 +238,18 @@ static uint32_t stretch_factor(int src, int dst) {
 	return (uint32_t)(((uint64_t)(src - 1) << 16) / (uint64_t)(dst - 1));
 }
 
-void gc_2d_stretch(gc_cmdbuf_t* cb, const gc_surface_t* dst, int dx, int dy, int dw, int dh,
-				   const gc_surface_t* src, int cx, int cy, int cw, int ch, bool blend) {
+AURORA_PUBLIC void gc_2d_stretch(gc_cmdbuf_t* cb,
+								 const gc_surface_t* dst,
+								 int dx,
+								 int dy,
+								 int dw,
+								 int dh,
+								 const gc_surface_t* src,
+								 int cx,
+								 int cy,
+								 int cw,
+								 int ch,
+								 bool blend) {
 	gc_cmd_state(cb, GC_DE_SRC_ADDRESS, src->addr);
 	gc_cmd_state(cb, GC_DE_SRC_STRIDE, src->stride);
 	gc_cmd_state(cb, GC_DE_SRC_ROTATION, 0);
@@ -231,7 +266,8 @@ void gc_2d_stretch(gc_cmdbuf_t* cb, const gc_surface_t* dst, int dx, int dy, int
 	de_rop_copy(cb);
 	if (blend) {
 		gc_cmd_state(cb, GC_DE_ALPHA_CONTROL, GC_DE_ALPHA_ENABLE);
-		gc_cmd_state(cb, GC_DE_ALPHA_MODES,
+		gc_cmd_state(cb,
+					 GC_DE_ALPHA_MODES,
 					 GC_DE_SRC_BLEND(GC_BLEND_ONE) | GC_DE_DST_BLEND(GC_BLEND_INVERSED));
 		gc_cmd_state(cb, GC_DE_COLOR_MULTIPLY, GC_DE_SRC_PREMULTIPLY);
 	}

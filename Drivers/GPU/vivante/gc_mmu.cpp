@@ -52,18 +52,18 @@
 #include <Mm/vmmngr.h>
 #include "vivante.h"
 
-static uint64_t mtlb_phys;
-static volatile uint32_t* mtlb;
-static uint64_t safe_phys;
+AURORA_PRIVATE uint64_t mtlb_phys;
+AURORA_PRIVATE volatile uint32_t* mtlb;
+AURORA_PRIVATE uint64_t safe_phys;
 
-static uint64_t dcache_line() {
+AURORA_PRIVATE uint64_t dcache_line() {
 	uint64_t ctr;
 	__asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
 	return 4ULL << ((ctr >> 16) & 0xF);
 }
 
 /* write what the CPU changed back to memory, where the GPU reads */
-static void clean(const volatile void* p, uint64_t len) {
+AURORA_PRIVATE void clean(const volatile void* p, uint64_t len) {
 	uint64_t line = dcache_line();
 	uint64_t a = (uint64_t)p & ~(line - 1);
 	uint64_t end = (uint64_t)p + len;
@@ -72,14 +72,14 @@ static void clean(const volatile void* p, uint64_t len) {
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 
-static uint64_t table_page() {
+AURORA_PRIVATE uint64_t table_page() {
 	uint64_t p = AuPmmngrAllocPages(1, 1, GC_DMA_LIMIT, AURORA_PAGE_KERNEL);
 	if (p == PMM_INVALID_PHYS)
 		return 0;
 	return p;
 }
 
-bool gc_mmu_init() {
+AURORA_PUBLIC bool gc_mmu_init() {
 	mtlb_phys = table_page();
 	safe_phys = table_page();
 	if (!mtlb_phys || !safe_phys) {
@@ -99,7 +99,7 @@ bool gc_mmu_init() {
 }
 
 /* the slave table for gva, created when 'create' and missing */
-static volatile uint32_t* stlb_for(uint32_t gva, bool create) {
+AURORA_PRIVATE volatile uint32_t* stlb_for(uint32_t gva, bool create) {
 	uint32_t m = gva >> 22;
 	uint32_t e = mtlb[m];
 	if (e & GC_PTE_PRESENT)
@@ -118,7 +118,7 @@ static volatile uint32_t* stlb_for(uint32_t gva, bool create) {
 	return stlb;
 }
 
-bool gc_mmu_set(uint32_t gva, uint64_t phys, bool writable) {
+AURORA_PUBLIC bool gc_mmu_set(uint32_t gva, uint64_t phys, bool writable) {
 	if (phys >> 40)
 		return false;
 	volatile uint32_t* stlb = stlb_for(gva, phys != 0);
@@ -139,7 +139,7 @@ bool gc_mmu_set(uint32_t gva, uint64_t phys, bool writable) {
 	return true;
 }
 
-uint64_t gc_mmu_get(uint32_t gva) {
+AURORA_PUBLIC uint64_t gc_mmu_get(uint32_t gva) {
 	volatile uint32_t* stlb = stlb_for(gva, false);
 	if (!stlb)
 		return 0;
@@ -150,19 +150,20 @@ uint64_t gc_mmu_get(uint32_t gva) {
 }
 
 /* the driver's own buffers: GPU address = physical address */
-bool gc_mmu_identity(uint64_t phys, uint32_t pages) {
+AURORA_PUBLIC bool gc_mmu_identity(uint64_t phys, uint32_t pages) {
 	if (phys + (uint64_t)pages * PAGE_SIZE > GC_USER_VA_BASE)
 		return false;
 	for (uint32_t i = 0; i < pages; i++)
-		if (!gc_mmu_set((uint32_t)(phys + (uint64_t)i * PAGE_SIZE),
-						phys + (uint64_t)i * PAGE_SIZE, true))
+		if (!gc_mmu_set(
+				(uint32_t)(phys + (uint64_t)i * PAGE_SIZE), phys + (uint64_t)i * PAGE_SIZE, true))
 			return false;
 	return true;
 }
 
-bool gc_mmu_enable(gc_core_t* gc, gc_cmdbuf_t* cb) {
+AURORA_PUBLIC bool gc_mmu_enable(gc_core_t* gc, gc_cmdbuf_t* cb) {
 	if (!(gc->minor1 & GC_MINOR1_MMU_VERSION)) {
-		UARTDebugOut("[vivante]: %s has no MMUv2 (minor features 1: %x) \r\n", gc->name,
+		UARTDebugOut("[vivante]: %s has no MMUv2 (minor features 1: %x) \r\n",
+					 gc->name,
 					 (uint64_t)gc->minor1);
 		return false;
 	}
@@ -186,29 +187,33 @@ bool gc_mmu_enable(gc_core_t* gc, gc_cmdbuf_t* cb) {
 	return true;
 }
 
-void gc_mmu_flush(gc_cmdbuf_t* cb) {
-	gc_cmd_state(cb, GC_MMU2_CONFIGURATION,
-				 GC_MMU2_FLUSH | GC_MMU2_MODE_MASK | GC_MMU2_ADDRESS_MASK);
+AURORA_PUBLIC void gc_mmu_flush(gc_cmdbuf_t* cb) {
+	gc_cmd_state(
+		cb, GC_MMU2_CONFIGURATION, GC_MMU2_FLUSH | GC_MMU2_MODE_MASK | GC_MMU2_ADDRESS_MASK);
 	gc_cmd_wait_idle(cb);
 }
 
 /* false (and the faulting address logged) after an MMU exception */
-bool gc_mmu_check(gc_core_t* gc) {
+AURORA_PUBLIC bool gc_mmu_check(gc_core_t* gc) {
 	uint32_t status = __read(gc, GC_MMU2_STATUS);
 	if (!status)
 		return true;
 	for (int i = 0; i < 4; i++) {
 		uint32_t kind = (status >> (i * 4)) & 0xF;
 		if (kind)
-			UARTDebugOut("[vivante]: %s: MMU exception %d (%s) at %x \r\n", gc->name, (uint64_t)i,
-						 kind == 2 ? "page not present" : kind == 3 ? "write violation" : "other",
+			UARTDebugOut("[vivante]: %s: MMU exception %d (%s) at %x \r\n",
+						 gc->name,
+						 (uint64_t)i,
+						 kind == 2	 ? "page not present"
+						 : kind == 3 ? "write violation"
+									 : "other",
 						 (uint64_t)__read(gc, GC_MMU2_EXCEPTION + 4 * i));
 	}
 	return false;
 }
 
 /* the tables exist (gc_mmu_init ran) */
-bool gc_mmu_ready() {
+AURORA_PUBLIC bool gc_mmu_ready() {
 	return mtlb_phys != 0;
 }
 
@@ -220,9 +225,9 @@ bool gc_mmu_ready() {
  * Then SEC_CONTROL turns it on. Both cores then translate through the
  * same tables, so a surface mapped once is reachable by both.
  */
-static uint64_t pta_phys;
+AURORA_PRIVATE uint64_t pta_phys;
 
-bool gc_mmu_enable_secure(gc_core_t* gc, gc_cmdbuf_t* cb) {
+AURORA_PUBLIC bool gc_mmu_enable_secure(gc_core_t* gc, gc_cmdbuf_t* cb) {
 	if (!mtlb_phys)
 		return false;
 	if (__read(gc, GC_MMU2_SEC_CONTROL) & GC_MMU2_ENABLE) {
@@ -261,17 +266,19 @@ bool gc_mmu_enable_secure(gc_core_t* gc, gc_cmdbuf_t* cb) {
 }
 
 /* secure mode: false (and the faulting address logged) after an exception */
-bool gc_mmu_check_secure(gc_core_t* gc) {
+AURORA_PUBLIC bool gc_mmu_check_secure(gc_core_t* gc) {
 	uint32_t status = __read(gc, GC_MMU2_SEC_STATUS);
 	if (!status)
 		return true;
-	UARTDebugOut("[vivante]: %s: MMU exception (status %x) at %x \r\n", gc->name,
-				 (uint64_t)status, (uint64_t)__read(gc, GC_MMU2_SEC_EXCEPTION));
+	UARTDebugOut("[vivante]: %s: MMU exception (status %x) at %x \r\n",
+				 gc->name,
+				 (uint64_t)status,
+				 (uint64_t)__read(gc, GC_MMU2_SEC_EXCEPTION));
 	return false;
 }
 
 /* reset the core and bring it back with its MMU on (the tables are kept) */
-bool gc_mmu_restart(gc_core_t* gc, gc_cmdbuf_t* cb) {
+AURORA_PUBLIC bool gc_mmu_restart(gc_core_t* gc, gc_cmdbuf_t* cb) {
 	gc->mmu_on = false;
 	if (!gc_reset(gc))
 		return false;

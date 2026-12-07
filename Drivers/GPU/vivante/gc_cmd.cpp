@@ -43,7 +43,7 @@
 #include <Mm/pmmngr.h>
 #include "vivante.h"
 
-bool gc_cmdbuf_alloc(gc_cmdbuf_t* cb, uint32_t pages) {
+AURORA_PUBLIC bool gc_cmdbuf_alloc(gc_cmdbuf_t* cb, uint32_t pages) {
 	uint64_t p = AuPmmngrAllocPages(pages, 1, GC_DMA_LIMIT, AURORA_PAGE_KERNEL);
 	if (p == PMM_INVALID_PHYS || p + (uint64_t)pages * PAGE_SIZE > GC_DMA_LIMIT + 1)
 		return false;
@@ -56,11 +56,11 @@ bool gc_cmdbuf_alloc(gc_cmdbuf_t* cb, uint32_t pages) {
 	return true;
 }
 
-void gc_cmd_reset(gc_cmdbuf_t* cb) {
+AURORA_PUBLIC void gc_cmd_reset(gc_cmdbuf_t* cb) {
 	cb->pos = 0;
 }
 
-void gc_cmd_emit(gc_cmdbuf_t* cb, uint32_t word) {
+AURORA_PUBLIC void gc_cmd_emit(gc_cmdbuf_t* cb, uint32_t word) {
 	if (cb->pos + 4 > cb->size)
 		return;
 	cb->va[cb->pos / 4] = word;
@@ -68,24 +68,24 @@ void gc_cmd_emit(gc_cmdbuf_t* cb, uint32_t word) {
 }
 
 /* pad to the next command boundary */
-void gc_cmd_align(gc_cmdbuf_t* cb) {
+AURORA_PUBLIC void gc_cmd_align(gc_cmdbuf_t* cb) {
 	while (cb->pos & 7)
 		gc_cmd_emit(cb, 0);
 }
 
-void gc_cmd_state(gc_cmdbuf_t* cb, uint32_t reg, uint32_t value) {
+AURORA_PUBLIC void gc_cmd_state(gc_cmdbuf_t* cb, uint32_t reg, uint32_t value) {
 	gc_cmd_align(cb);
 	gc_cmd_emit(cb, GC_CMD_LOAD_STATE | (1u << 16) | ((reg >> 2) & 0xFFFF));
 	gc_cmd_emit(cb, value);
 }
 
-void gc_cmd_pipe(gc_cmdbuf_t* cb, uint32_t pipe) {
+AURORA_PUBLIC void gc_cmd_pipe(gc_cmdbuf_t* cb, uint32_t pipe) {
 	gc_cmd_state(cb, GC_GL_PIPE_SELECT, pipe);
 }
 
 /* the front end waits until the pixel engine has finished everything
  * queued before it */
-void gc_cmd_wait_idle(gc_cmdbuf_t* cb) {
+AURORA_PUBLIC void gc_cmd_wait_idle(gc_cmdbuf_t* cb) {
 	uint32_t token = GC_SYNC_FE | (GC_SYNC_PE << 8);
 	gc_cmd_state(cb, GC_GL_SEMAPHORE, token);
 	gc_cmd_align(cb);
@@ -93,7 +93,7 @@ void gc_cmd_wait_idle(gc_cmdbuf_t* cb) {
 	gc_cmd_emit(cb, token);
 }
 
-void gc_cmd_end(gc_cmdbuf_t* cb) {
+AURORA_PUBLIC void gc_cmd_end(gc_cmdbuf_t* cb) {
 	gc_cmd_align(cb);
 	gc_cmd_emit(cb, GC_CMD_END);
 	gc_cmd_emit(cb, 0);
@@ -101,6 +101,6 @@ void gc_cmd_end(gc_cmdbuf_t* cb) {
 
 /* raise event 'id' (HI_INTR_ACK bit, and the interrupt) once the pixel
  * engine has finished everything before it */
-void gc_cmd_event(gc_cmdbuf_t* cb, uint32_t id) {
+AURORA_PUBLIC void gc_cmd_event(gc_cmdbuf_t* cb, uint32_t id) {
 	gc_cmd_state(cb, GC_GL_EVENT, GC_EVENT_ID(id) | GC_EVENT_FROM_PE);
 }
