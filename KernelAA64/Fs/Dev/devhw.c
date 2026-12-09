@@ -272,11 +272,11 @@ bool AuHwdevHandleOwnsDma(AuProcess* proc, int fd, uint64_t phys,
 }
 
 static uint64_t hw_reserve_va(AuProcess* proc, uint64_t len) {
-	uint64_t mmap_daif = AuAcquireSpinlockIrqSave(proc->mmap_lock);
+	AuAcquireSpinlock(proc->mmap_lock);
 	uint64_t va = proc->mmap_next;
 	proc->mmap_next += len;
 	proc->proc_mmap_len += len;
-	AuReleaseSpinlockIrqRestore(proc->mmap_lock, mmap_daif);
+	AuReleaseSpinlock(proc->mmap_lock);
 	return va;
 }
 

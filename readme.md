@@ -14,36 +14,12 @@ Refer to [API Documentation of XenevaOS](https://bytejoseph.github.io/xeneva-sou
 XenevaOS is an open-source project that welcomes contributions from developers, researchers, and enthusiasts who are passionate about low-level system development. Whether you're interested in Kernel development, driver development, low-level graphics, or application-level features, there are many ways to get involved. We encourage contributions in the form of code, documentation, bug reports, and feature suggestions. If you're interested in contributing, check out the [Contribution Guideline](Docs/Contributing.md), our [AI Policy](Docs/AIPolicy.md), explore open issues, and join the discussion to help shape the project.
 
 
-## __Features__ :
-- ACPI (through acpica)
-- x64 and arm64 Kernel
-- Fully Higher Half Memory with MMIO mappings
-- Driver _loading and linking_ through dll files
-- Intel High Definition Audio
-- Multiprocessor support (multiprocessor scheduler not ready!!)
-- Application loader and dynamic library (shared library)
-- Freetype2 as font rendering engine
-- Compositing Window Manager called "Deodhai"
-- Graphics Library known as "Chitralekha"
-- Xeneva Terminal with basic ANSI/VT100 escape sequence support
-- Desktop environment called Namdapha Desktop
-- Storage supports : AHCI/SATA, NVMe
-- USB3 Class drivers (USB HID Mouse, USB Tablet, USB MSC driver) ..etc
-- Audio Server called "Deodhai-Audio" with 
-    (44kHz/16bit audio format, stereo/mono panning, gain control)
-- Networking (IPv4/6, UDP/IP, TCP/IP, ICMP, NDP, Routing)
-- Bluetooth Stack with Bluetooth HCI UART
-- DWC2 otg driver as usb controller 
-- Virtio drivers
-- Upcoming RISC-V implementation
-- Networking tools (Telnet/dig/nslook/ping/curl/Gopher/iptables)
-- Netsurf (work in progress)
-- Games (Doom II, Knplay with pacman,flappy bird, etc)
 
 
 ## __ARCH Specific Board Support__ :
 - iMX8MP SoC based (__Toradex Verdin Dahlia SoM__) [work in progress]
-- BCM2837 SoC based (__Raspberry Pi 3b+__)[work in progress]
+- BCM2837 SoC based (__Raspberry Pi 3b+__)
+- BCM2712 SoC based (__Raspberry Pi 5__)
 - QEMU Virt Board 
 
 _And many more coming soon_
@@ -67,18 +43,6 @@ _And many more coming soon_
 
 
 
-# Installed Applications :
-
-- Audio player called Accent Player
-- File Browser
-- Calculator
-- Xeneva Terminal (ANSI/VT100 support)
-- XEShell
-- Audio Server called (DeodhaiAudio)
-- play (_CLI Application_)
-- piano (_CLI Application_)
-- Calendar 
-- Background Services like - Net Manager
 
 
 # Building the project
