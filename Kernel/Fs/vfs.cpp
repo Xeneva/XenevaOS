@@ -35,12 +35,15 @@
 #include <string.h>
 #include <Hal/serial.h>
 #include <Fs/pipe.h>
+#include <Sync/spinlock.h>
 
 
 AuVFSContainer* __RootContainer;
 AuVFSNode* __RootFS;
 bool _vfs_debug_on;
+/* 0 = free, 1 = reserved, 2 = committed to a mounted volume. */
 static char _mount_letters[26];
+static Spinlock _mount_letter_lock;
 /*
  * AuVFSInitialise -- initialise the virtual
  * file system
@@ -66,18 +69,37 @@ void AuVFSInitialise() {
  * @brief AuVFSReserveMountPointLetter -- reserve a letter to 
  * mount a file system
  */
-char* AuVFSReserveMountPointLetter() {
-	static char path[4];
+int AuVFSReserveMountPointLetter(char out[2]) {
+	if (!out)
+		return 0;
+	AuAcquireSpinlock(&_mount_letter_lock);
 	for (int i = 0; i < 26; i++) {
-		if (_mount_letters[i] == 1) 
+		if (_mount_letters[i] != 0)
 			continue;
 		_mount_letters[i] = 1;
-		path[0] = '/';
-		path[1] = 'a' + i;
-		path[2] = '\0';
-		return path;
+		out[0] = 'a' + i;
+		out[1] = '\0';
+		AuReleaseSpinlock(&_mount_letter_lock);
+		return 1;
 	}
-	return NULL;
+	AuReleaseSpinlock(&_mount_letter_lock);
+	return 0;
+}
+
+void AuVFSReleaseMountPointLetter(char letter) {
+	int i = letter - 'a';
+	AuAcquireSpinlock(&_mount_letter_lock);
+	if (i >= 0 && i < 26 && _mount_letters[i] == 1)
+		_mount_letters[i] = 0;
+	AuReleaseSpinlock(&_mount_letter_lock);
+}
+
+void AuVFSCommitMountPointLetter(char letter) {
+	int i = letter - 'a';
+	AuAcquireSpinlock(&_mount_letter_lock);
+	if (i >= 0 && i < 26 && _mount_letters[i] == 1)
+		_mount_letters[i] = 2;
+	AuReleaseSpinlock(&_mount_letter_lock);
 }
 
 
@@ -125,13 +147,20 @@ AuVFSNode* AuVFSFind(char* path) {
  * vfs list
  * @param node -- file system node to add
  */
-AU_EXTERN AU_EXPORT void AuVFSAddFileSystem(AuVFSNode* node) {
-	for (int i = 0; i < __RootContainer->childs->pointer; i++) {
+AU_EXTERN AU_EXPORT int AuVFSAddFileSystem(AuVFSNode* node) {
+	if (!node || !__RootContainer || !__RootContainer->childs)
+		return -1;
+	for (unsigned int i = 0; i < __RootContainer->childs->pointer; i++) {
 		AuVFSNode* node_ = (AuVFSNode*)list_get_at(__RootContainer->childs, i);
 		if (node_ == node)
-			return;
+			return 0;
 	}
 	list_add(__RootContainer->childs, node);
+	for (unsigned int i = 0; i < __RootContainer->childs->pointer; i++) {
+		if (list_get_at(__RootContainer->childs, i) == node)
+			return 0;
+	}
+	return -1;
 }
 
 
@@ -230,11 +259,10 @@ AU_EXTERN AU_EXPORT size_t AuVFSNodeRead(AuVFSNode* node, AuVFSNode* file, uint6
  * @param buffer -- buffer to write
  * @param length -- length of the data
  */
-AU_EXTERN AU_EXPORT void AuVFSNodeWrite(AuVFSNode* node, AuVFSNode * file, uint64_t *buffer, uint32_t length) {
-	if (!node)
-		return;
-	if (node->write)
-		node->write(node, file, buffer, length);
+AU_EXTERN AU_EXPORT size_t AuVFSNodeWrite(AuVFSNode* node, AuVFSNode * file, uint64_t *buffer, uint32_t length) {
+	if (!node || !node->write)
+		return 0;
+	return node->write(node, file, buffer, length);
 }
 
 /*
@@ -332,22 +360,17 @@ AU_EXTERN AU_EXPORT void AuVFSNodeClose(AuVFSNode* node, AuVFSNode* file) {
  * @param node -- file system node to remove
  */
 AU_EXTERN AU_EXPORT int AuVFSRemoveFileSystem(AuVFSNode* node) {
-	int index = 0;
-	for (int i = 0; i < __RootContainer->childs->pointer; i++) {
-		AuVFSNode *_node = (AuVFSNode*)list_get_at(__RootContainer->childs, i);
-		if (_node == node){
-			index = i;
-			break;
-		}
-	}
-	list_remove(__RootContainer->childs, index);
-	if (node->close)
-		return node->close(node, NULL);
-	else {
-		kfree(node);
+	if (!node || !__RootContainer || !__RootContainer->childs)
+		return -1;
+	for (unsigned int i = 0; i < __RootContainer->childs->pointer; i++) {
+		if (list_get_at(__RootContainer->childs, i) != node)
+			continue;
+		list_remove(__RootContainer->childs, i);
+		if (__RootFS == node)
+			__RootFS = NULL;
 		return 0;
 	}
-
+	return -1;
 }
 
 /*

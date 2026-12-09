@@ -105,7 +105,6 @@ void aa64_dc_cvac_range(void* addr, size_t sz) {
 
 	dsb_sy_barrier();
 	isb_flush();
-	AA64SleepUS(100);
 }
 
 void aa64_dc_ivac_range(void* addr, size_t sz) {
@@ -122,7 +121,6 @@ void aa64_dc_ivac_range(void* addr, size_t sz) {
 
 	dsb_sy_barrier();
 	isb_flush();
-	AA64SleepUS(100);
 }
 
 void AA64CPUImplementer(uint32_t midr) {

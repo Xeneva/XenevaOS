@@ -234,6 +234,33 @@
     <ClCompile Include="Fs\Ext2\Ext2.c">
       <Filter>Fs\Ext2</Filter>
     </ClCompile>
+    <ClCompile Include="Fs\XFS\xfs_btree.c">
+      <Filter>Fs\XFS</Filter>
+    </ClCompile>
+    <ClCompile Include="Fs\XFS\xfs_buf.c">
+      <Filter>Fs\XFS</Filter>
+    </ClCompile>
+    <ClCompile Include="Fs\XFS\xfs_crc32c.c">
+      <Filter>Fs\XFS</Filter>
+    </ClCompile>
+    <ClCompile Include="Fs\XFS\xfs_dir.c">
+      <Filter>Fs\XFS</Filter>
+    </ClCompile>
+    <ClCompile Include="Fs\XFS\xfs_inode.c">
+      <Filter>Fs\XFS</Filter>
+    </ClCompile>
+    <ClCompile Include="Fs\XFS\xfs_log.c">
+      <Filter>Fs\XFS</Filter>
+    </ClCompile>
+    <ClCompile Include="Fs\XFS\xfs_mount.c">
+      <Filter>Fs\XFS</Filter>
+    </ClCompile>
+    <ClCompile Include="Fs\XFS\xfs_vfs.c">
+      <Filter>Fs\XFS</Filter>
+    </ClCompile>
+    <ClCompile Include="Fs\XFS\xfs_write.c">
+      <Filter>Fs\XFS</Filter>
+    </ClCompile>
     <ClCompile Include="Net\tcp.c">
       <Filter>Net</Filter>
     </ClCompile>
@@ -354,6 +381,9 @@
     <Filter Include="Fs\Ext2">
       <UniqueIdentifier>{9e3c015e-2730-4f5a-b260-96fd6a826e4d}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Fs\XFS">
+      <UniqueIdentifier>{72ee27ee-b682-4ec5-a031-9fed70405807}</UniqueIdentifier>
+    </Filter>
     <Filter Include="Cap">
       <UniqueIdentifier>{ff284144-c4ef-46a6-8a98-d6967d078115}</UniqueIdentifier>
     </Filter>
@@ -432,6 +462,12 @@
       <Filter>Include</Filter>
     </ClInclude>
     <ClInclude Include="..\BaseHdr\Fs\initrd.h">
+      <Filter>Include\Fs</Filter>
+    </ClInclude>
+    <ClInclude Include="..\BaseHdr\Fs\XFS\xfs.h">
+      <Filter>Include\Fs</Filter>
+    </ClInclude>
+    <ClInclude Include="..\BaseHdr\Fs\XFS\xfs_format.h">
       <Filter>Include\Fs</Filter>
     </ClInclude>
     <ClInclude Include="..\BaseHdr\Hal\AA64\sched.h">

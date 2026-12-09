@@ -46,6 +46,7 @@ typedef enum {
 	AURORA_FS_FAT32,
 	AURORA_FS_EXT2,
 	AURORA_FS_NTFS,
+	AURORA_FS_XFS,
 }aurora_fs_type;
 
 

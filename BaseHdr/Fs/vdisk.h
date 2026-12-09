@@ -131,9 +131,7 @@ typedef struct _VDISK_ {
 	/* more device specific functions
 	 * needs to be added like eject
 	 */
-	/* Set when the backing device is present.  A surprise unplug clears
-	 * it and detaches the file system without freeing either the fs node
-	 * or this disk, so a re-plug can reuse both. */
+	/* A retired disk stays offline while references to old handles exist. */
 	uint8_t online;
 	/* Set while the file system node is attached to the VFS.  An explicit
 	 * unmount clears it but keeps the reserved mount letter. */
@@ -141,6 +139,10 @@ typedef struct _VDISK_ {
 	/* optional asynchronous reads, see vdisk_submit_read above */
 	vdisk_submit_read SubmitRead;
 	vdisk_poll_io PollIO;
+	uint64_t last_lba; /* inclusive endpoint of the selected GPT partition */
+	uint64_t media_generation;
+	uint32_t io_users;
+	uint8_t draining;
 }AuVDisk;
 //#pragma pack(pop)
 
@@ -178,7 +180,7 @@ AU_EXTERN AU_EXPORT uint8_t AuVDiskGetIndex();
 * @brief AuVDiskRegister -- adds a vdisk service to the list
 * @param disk -- disk to add
 */
-AU_EXTERN AU_EXPORT void AuVDiskRegister(AuVDisk* disk);
+AU_EXTERN AU_EXPORT int AuVDiskRegister(AuVDisk* disk);
 
 /**
  * @brief AuCreateVDisk -- creates a vdisk and
@@ -198,6 +200,15 @@ AU_EXTERN AU_EXPORT AuVDisk *AuCreateVDisk();
  * @return return the amount of data being read in bytes
  */
 AU_EXTERN AU_EXPORT size_t AuVDiskRead(AuVDisk *disk, uint64_t lba, uint32_t count, uint64_t* buffer);
+
+/* Admission for transport callbacks and compound filesystem operations. */
+int AuVDiskCanIO(AuVDisk* disk);
+int AuVDiskPin(AuVDisk* disk, uint64_t generation);
+void AuVDiskUnpin(AuVDisk* disk);
+uint64_t AuVDiskVolumeBlocks(const AuVDisk* disk);
+/* Permanently detach removed media and recycle its registry/mount slots.
+ * Existing filesystem handles retain their offline disk, never a new one. */
+AU_EXTERN AU_EXPORT void AuVDiskRetire(AuVDisk* disk);
 
 /**
 * @brief AuVDiskWrite -- reads a disk block from registered disk
@@ -242,14 +253,6 @@ AU_EXTERN AU_EXPORT int AuVDiskMount(const char* name);
 */
 AU_EXTERN AU_EXPORT int AuVDiskUnmount(const char* name);
 
-/**
-* @brief AuVDiskSetOnline -- track whether the backing device is present.
-* Going offline detaches the file system without flushing (the device is
-* already gone); coming online reattaches a previously mounted volume.
-* @param vdisk -- virtual disk to update
-* @param online -- non-zero when the device is present
-*/
-AU_EXTERN AU_EXPORT void AuVDiskSetOnline(AuVDisk* vdisk, int online);
 
 /**
  * @brief AuVDiskDestroy -- destroy's a vdisk

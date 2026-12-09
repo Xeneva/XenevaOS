@@ -13,6 +13,7 @@ v sudo apt upgrade
 v sudo apt install make
 v sudo apt install dosfstools
 v sudo apt install mtools
+v sudo apt install xfsprogs
 sudo apt install qemu-system-arm
 
 case $2 in 

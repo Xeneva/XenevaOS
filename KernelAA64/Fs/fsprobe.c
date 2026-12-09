@@ -31,6 +31,7 @@
 
 #include <string.h>
 #include <Fs/vdisk.h>
+#include <Fs/fsprobe.h>
 #include <Mm/kmalloc.h>
 #include <Mm/pmmngr.h>
 #include <Drivers/uart.h>
@@ -39,14 +40,6 @@
  * fsprobe -- file system matching function, called by vdisk when
  * registering new block device
  */
-
-typedef enum {
-	AURORA_FS_UNKNOWN,
-	AURORA_FS_FAT16,
-	AURORA_FS_FAT32,
-	AURORA_FS_EXT2,
-	AURORA_FS_NTFS,
-} aurora_fs_type;
 
 /**
  * @brief AuProbeFileSystem -- get the currently used file system type of given block
@@ -84,6 +77,15 @@ aurora_fs_type AuProbeFileSystem(AuVDisk* vdisk) {
 		AuPmmngrReleasePage((uint64_t)V2P((uint64_t)sector));
 		return AURORA_FS_FAT16;
 	}
+
+#ifdef ARCH_ARM64
+	/* XFS v5 keeps its magic at byte 0 of sector 0. */
+	if (memcmp(sector, "XFSB", 4) == 0) {
+		UARTDebugOut("xfs \r\n");
+		AuPmmngrReleasePage((uint64_t)V2P((uint64_t)sector));
+		return AURORA_FS_XFS;
+	}
+#endif
 
 	/* check ext2/3/4 -- superblocks */
 	memset(sector, 0, 512);

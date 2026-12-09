@@ -178,7 +178,7 @@ void XHCIEventRingInit(XHCIDevice* dev) {
 	dev->event_ring_segment = event_ring_seg_v;
 	dev->event_ring_seg_phys = (uint64_t*)event_ring_seg;
 
-	xhci_erst_t* erst = (xhci_erst_t*)e_ring_seg_table;
+	xhci_erst_t* erst = (xhci_erst_t*)event_ring_seg_table_v;
 	erst->event_ring_segment_lo = event_ring_seg & UINT32_MAX;
 	erst->event_ring_seg_hi = (event_ring_seg >> 32) & UINT32_MAX;
 	erst->ring_seg_size = 4096 / 16;
@@ -189,8 +189,8 @@ void XHCIEventRingInit(XHCIDevice* dev) {
 	dev->evnt_ring_max = erst->ring_seg_size;
 
 	dev->rt_regs->intr_reg[0].evtRngSegTabSz = 1;
-	dev->rt_regs->intr_reg[0].evtRngDeqPtrLo = (event_ring_seg << 4) | (1 << 3);
-	dev->rt_regs->intr_reg[0].evtRngDeqPtrHi = (event_ring_seg >> 32);
+	dev->rt_regs->intr_reg[0].evtRngDeqPtrHi = event_ring_seg >> 32;
+	dev->rt_regs->intr_reg[0].evtRngDeqPtrLo = (uint32_t)event_ring_seg | (1 << 3);
 	dev->rt_regs->intr_reg[0].evtRngSegBaseLo = e_ring_seg_table;
 	dev->rt_regs->intr_reg[0].evtRngSegBaseHi = (e_ring_seg_table >> 32);
 	dev->rt_regs->intr_reg[0].intr_mod = (0 << 16) | 500;
@@ -214,27 +214,28 @@ void XHCIHandleEventInterrupt() {
 	while ((event[xhcidev->evnt_ring_index].trb_control & (1 << 0)) == xhcidev->evnt_ring_cycle) {
 		//SeTextOut("Event ring interrupt %d\r\n", evt[xhcidev->evnt_ring_index].trbType);
 
-		/*  TRANSFER EVENT INTERRUPT */
-		if (evt[xhcidev->evnt_ring_index].trbType == TRB_EVENT_TRANSFER) {
-			uint8_t endpoint_id = (event[xhcidev->evnt_ring_index].trb_control >> 16) & 0x1f;
-			uint8_t comp_code = (event[xhcidev->evnt_ring_index].trb_status >> 24) & 0xff;
-			uint8_t slot_id = (event[xhcidev->evnt_ring_index].trb_control >> 24) & 0xff;
-			uint64_t data = (event[xhcidev->evnt_ring_index].trb_param_1 | event[xhcidev->evnt_ring_index].trb_param_2);
-			xhcidev->event_available = true;
-			xhcidev->poll_return_trb_type = TRB_EVENT_TRANSFER;
-			xhcidev->trb_event_index = xhcidev->evnt_ring_index;
-			xhci_trb_t* trb = (xhci_trb_t*)&evt[xhcidev->evnt_ring_index];
-
-			/* check if this event belongs to endpoint */
-			if (endpoint_id >= 2) {
-				XHCISlot* slot = XHCIGetSlotByID(xhcidev, slot_id);
-				XHCIEndpoint* ep = XHCISlotGetEP_DCI(slot, endpoint_id);
-
-				/* if belongs, call the handler of that endpoint */
-				if (ep->callback)
-					ep->callback(xhcidev, slot, ep);
+		const auto& trb = event[xhcidev->evnt_ring_index];
+		const uint32_t type = (trb.trb_control >> 10) & 0x3f;
+		const uint8_t dci = (trb.trb_control >> 16) & 0x1f;
+		XHCISlot* slot = type == TRB_EVENT_TRANSFER
+			? XHCIGetSlotByID(xhcidev, (uint8_t)(trb.trb_control >> 24)) : NULL;
+		XHCIEndpoint* ep = slot && dci >= 2 ? XHCISlotGetEP_DCI(slot, dci) : NULL;
+		/* Async endpoint callbacks consume their own events, not queue slots. */
+		if ((type == TRB_EVENT_TRANSFER && (dci == 1 ||
+			 (slot && slot->transfer_pending && dci == slot->transfer_dci))) ||
+			type == TRB_EVENT_CMD_COMPLETION) {
+			unsigned next = (xhcidev->event_queue_tail + 1) % XHCI_EVENT_QUEUE_MAX;
+			if (next != xhcidev->event_queue_head) {
+				XHCIEventRecord* q = &xhcidev->event_queue[xhcidev->event_queue_tail];
+				q->trb = event[xhcidev->evnt_ring_index];
+				q->ring_index = (uint16_t)xhcidev->evnt_ring_index;
+				q->used = 0;
+				xhcidev->event_queue_tail = next;
 			}
 		}
+
+		if (ep && ep->callback)
+			ep->callback(xhcidev, slot, ep);
 
 		/*
 		 * PORT Connection/disconnection handling
@@ -289,17 +290,6 @@ void XHCIHandleEventInterrupt() {
 			}
 		}
 
-
-		/*
-		 * COMMAND COMPLETION EVENT
-		 */
-		if (evt[xhcidev->evnt_ring_index].trbType == TRB_EVENT_CMD_COMPLETION) {
-			xhcidev->event_available = true;
-			xhcidev->poll_return_trb_type = TRB_EVENT_CMD_COMPLETION;
-			xhcidev->trb_event_index = xhcidev->evnt_ring_index;
-			xhci_trb_t* trb = (xhci_trb_t*)&evt[xhcidev->evnt_ring_index];
-		}
-
 		xhcidev->evnt_ring_index++;
 
 		if (xhcidev->evnt_ring_index == xhcidev->evnt_ring_max) {
@@ -310,8 +300,9 @@ void XHCIHandleEventInterrupt() {
 
 	/* Update the Dequeue Pointer of interrupt 0 to recently
 	* processed event_ring_segment entry (known as TRB Entry) */
-	xhcidev->rt_regs->intr_reg[0].evtRngDeqPtrLo = (erdp + sizeof(xhci_trb_t) * xhcidev->evnt_ring_index) << 4 | (1 << 3);
-	xhcidev->rt_regs->intr_reg[0].evtRngDeqPtrHi = (erdp + sizeof(xhci_trb_t) * xhcidev->evnt_ring_index) >> 32;
+	erdp += sizeof(xhci_trb_t) * xhcidev->evnt_ring_index;
+	xhcidev->rt_regs->intr_reg[0].evtRngDeqPtrHi = erdp >> 32;
+	xhcidev->rt_regs->intr_reg[0].evtRngDeqPtrLo = (uint32_t)erdp | (1 << 3);
 
 	/* Update the interrupt pending bit with value 1, so
 	* that new interrupt gets asserted with new events */
@@ -336,8 +327,11 @@ void XHCIInterrupt(size_t v, void* p) {
 	xhcidev->op_regs->op_usbsts = status;
 
 
-	if (status & XHCI_USB_STS_EINT) 
+	if (status & XHCI_USB_STS_EINT) {
+		uint64_t irq = AuAcquireSpinlockIrqSave(&xhciEventLock);
 		XHCIHandleEventInterrupt();
+		AuReleaseSpinlockIrqRestore(&xhciEventLock, irq);
+	}
 
 	/*End Of Interrupt to Interrupt Controller */
 	AuInterruptEnd(xhcidev->irq);
@@ -422,6 +416,7 @@ AU_EXTERN AU_EXPORT int AuDriverMain() {
 
 
 	xhcidev = (XHCIDevice*)kmalloc(sizeof(XHCIDevice));
+	memset(xhcidev, 0, sizeof *xhcidev);
 	xhcidev->initialised = false;
 	xhcidev->usb_lock = AuCreateSpinlock(false);
 	usbThreadCmd = 0;
@@ -500,10 +495,6 @@ AU_EXTERN AU_EXPORT int AuDriverMain() {
 	xhcidev->num_ports = (cap->cap_hcsparams1 >> 24);
 	xhcidev->max_intrs = (cap->cap_hcsparams1 >> 8) & 0xffff;
 
-	xhcidev->trb_event_index = -1;
-	xhcidev->event_available = false;
-	xhcidev->poll_event_for_trb = -1;
-	xhcidev->poll_return_trb_type = -1;
 	/* initialize the slot list */
 	xhcidev->slot_list = initialize_list();
 	

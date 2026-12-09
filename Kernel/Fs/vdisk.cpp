@@ -37,7 +37,7 @@
 #include <Hal/x86_64_hal.h>
 #include <string.h>
 #include <stdio.h>
-#include <Fs/Fat/fat.h>
+#include <Fs/Fat/Fat.h>
 #include <Fs/Dev/devfs.h>
 
 AuVDisk *VdiskArray[MAX_VDISK_DEVICES];
@@ -91,6 +91,7 @@ uint8_t AuVDiskGetIndex() {
 		if (!VdiskArray[i])
 			return i;
 	}
+	return UINT8_MAX;
 }
 
 
@@ -112,7 +113,7 @@ AuVDisk *AuCreateVDisk(){
  * @param buffer -- Buffer, where to store the data
  */
 size_t AuVDiskRead(AuVDisk *disk, uint64_t lba, uint32_t count, uint64_t* buffer) {
-	if (disk->Read) 
+	if (disk && disk->online && disk->Read)
 		return disk->Read(disk, disk->startingLBA + lba, count, buffer);
 	return 0;
 }
@@ -126,7 +127,7 @@ size_t AuVDiskRead(AuVDisk *disk, uint64_t lba, uint32_t count, uint64_t* buffer
 * @param buffer -- Buffer, where to store the data
 */
 size_t AuVDiskWrite(AuVDisk* disk, uint64_t lba, uint32_t count, uint64_t* buffer) {
-	if (disk->Write)
+	if (disk && disk->online && disk->Write)
 		return disk->Write(disk, disk->startingLBA + lba, count, buffer);
 	return 0;
 }
@@ -202,19 +203,34 @@ void AuVDiskRegisterPartition(AuVDisk* vdisk){
 * AuVDiskRegister -- adds a vdisk service to the list
 * @param disk -- disk to add
 */
-void AuVDiskRegister(AuVDisk* disk) {
+int AuVDiskRegister(AuVDisk* disk) {
 	uint8_t _index = AuVDiskGetIndex();
-	/* check for last time, for any errors */
-	if (VdiskArray[_index])
-		return;
+	if (!disk || _index >= MAX_VDISK_DEVICES || VdiskArray[_index])
+		return -1;
 
 	VdiskArray[_index] = disk;
 	AuTextOut("Vdisk registered name -> %s, serial -> %s \n", disk->diskname,
 		disk->serialNumber);
 
 	disk->__VDiskID = _index;
+	disk->online = 1;
 	/* Register a partition and initialise the file system*/
 	AuVDiskRegisterPartition(disk);
+	return 0;
+}
+
+/* Stale filesystem handles retain the disk object, never a new transport. */
+AU_EXTERN AU_EXPORT void AuVDiskRetire(AuVDisk* disk) {
+	if (!disk)
+		return;
+	disk->online = 0;
+	const uint8_t index = disk->__VDiskID;
+	if (index >= MAX_VDISK_DEVICES || VdiskArray[index] != disk)
+		return;
+	if (disk->fsys)
+		AuVFSRemoveFileSystem(disk->fsys);
+	disk->mounted = 0;
+	VdiskArray[index] = NULL;
 }
 
 /*

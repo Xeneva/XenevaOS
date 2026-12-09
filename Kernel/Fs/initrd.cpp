@@ -109,7 +109,7 @@ void AuInitrdInitialize(KERNEL_BOOT_INFO* info) {
 	* are all identity mapped, so everything is all set.
 	*/
 	ramdisk_start = P2V((uint64_t)info->driver_entry1);
-	ramdisk_end = ramdisk_start + (info->hid - 1);
+	ramdisk_end = ramdisk_start + info->hid;
 
 
 	if (ramdisk_start == 0) {

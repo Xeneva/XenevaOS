@@ -54,7 +54,9 @@ enum {
 };
 
 #define RQ_BUFFERS 32
-#define VIRTIO_BLK_F_RO  (1u << 5)
+#define VIRTIO_BLK_F_RO         (1u << 5)
+#define VIRTIO_BLK_F_FLUSH      (1u << 9)
+#define VIRTIO_BLK_F_CONFIG_WCE (1u << 11)
 
 typedef struct {
 	uint32_t type;
@@ -124,4 +126,6 @@ struct virtioblk_dev_config {
 		uint8_t unused2[3];
 	}zoned;
 };
+static_assert(__builtin_offsetof(virtioblk_dev_config, writeback) == 32,
+			  "virtio-blk CONFIG_WCE field must be at byte 32");
 #endif

@@ -52,7 +52,11 @@ typedef struct __VFS_NODE__ {
 | ``create_dir`` | Used in file systems, used for creating a directory |
 | ``remove_dir`` | Used in file systems, used for removing a directory |
 | ``remove_file`` | Used in file systems, used for removing file |
-| ``close`` | Used both in filesystems and files. Closing a specific file calls its cleanup handler. For a filesystem, it unmounts the filesystem after cleaning up its internal data structures. |
+| ``close`` | Used in filesystems; called on detach/unmount to release caches and other volume state. It does not free the filesystem node. |
+| ``refresh`` | Optional; refreshes cached file attributes (for example size) before a stat. Pair it with `FS_FLAG_REFRESHABLE`. |
+| ``revalidate`` | Used in filesystems; verifies that a volume being explicitly remounted still matches the geometry and log state recorded at mount time. A physically removed USB volume is probed afresh. |
+| ``read_user`` | Optional fault-aware syscall read. XFS stages into contiguous kernel memory (or a single-page fallback) and advances the file cursor only by bytes actually copied. |
+| ``write_chunk`` | Preferred physically contiguous write staging size in bytes; zero means one page. |
 | ``read_block`` | Used in filesystems; reads a single block. Depends on the filesystem configuration (e.g., whether it uses 4 KiB block size or another size). |
 | ``read_dir`` | Used in filesystems; used for reading the entries of a directory. |
 | ``get_blockfor`` | Used in filesystems; retrieves the desired block address corresponding to a given file position in bytes. |
@@ -71,15 +75,17 @@ Ensure you set the appropriate flags so the VFS handles the node correctly. The 
 * `FS_FLAG_SOCKET` `(1<<9)` : Network socket node. (Temporary/Freeable)
 * `FS_FLAG_FILE_SYSTEM_GENERAL` `(1<<10)` : Identifies a standard general-purpose block file system. Can be used in conjunction with `FS_FLAG_FILE_SYSTEM`.
 * `FS_FLAG_CACHED` `(1<<11)` : Indicates that the file is being cached and has been added to the file cache manager.
+* `FS_FLAG_REFRESHABLE` `(1<<12)` : `file->refresh` is valid and should be called before reporting stat attributes.
+* `FS_FLAG_REVALIDATABLE` `(1<<13)` : A filesystem node provides a valid `revalidate` callback for an explicit remount.
 
 ## VFS Mount Point Rules
 XenevaOS differentiates between **General (Block-based) Filesystems** (such as FAT32, Ext2) and **Virtual/Memory-based Filesystems** (such as `/dev`, `/proc`, `/tty`).
 
 ### Mount Point Letter Reservation
 For general, block-backed filesystems that require mounting to a specific drive/volume hierarchy:
-* **Function:** Always call `AuVFSReserveMountPointLetter()` during mounting to reserve a mount letter.
+* **Function:** Call `AuVFSReserveMountPointLetter(char out[2])` to reserve a letter. On mount success, commit it with `AuVFSCommitMountPointLetter(out[0])`; on failure, call `AuVFSReleaseMountPointLetter(out[0])`. On ARM64, permanent USB removal also releases the committed letter after the owning volume has been detached; explicit unmount does not.
 * **Limitation:** This function is **only** applicable to general filesystems.
-* **Prohibition:** Do **NOT** use `AuVFSReserveMountPointLetter()` for virtual or memory-based filesystems like `/proc`, `/tty`, or `/dev`. These are mounted directly to fixed virtual paths within the VFS structure during early kernel boot and do not require volume letter mapping.
+* **Prohibition:** Do **NOT** use `AuVFSReserveMountPointLetter(char out[2])` for virtual or memory-based filesystems like `/proc`, `/tty`, or `/dev`. These are mounted directly to fixed virtual paths within the VFS structure during early kernel boot and do not require volume letter mapping.
 
 
 ## Implementing File System Driver for XenevaOS

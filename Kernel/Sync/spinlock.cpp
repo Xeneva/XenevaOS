@@ -34,6 +34,8 @@
 #include <_null.h>
 #include <Hal/x86_64_lowlevel.h>
 
+extern "C" uint64_t x64_save_and_mask_irqs();
+
 Spinlock  early_spin[8];
 static uint8_t early_spinlock_cnt = 0;
 
@@ -89,4 +91,16 @@ AU_EXTERN AU_EXPORT void AuAcquireSpinlock(Spinlock* lock) {
 AU_EXTERN AU_EXPORT void AuReleaseSpinlock(Spinlock* lock) {
 	if (!x64_lock_test(&lock->value, 1, 0))
 		lock->value = 0;
+}
+
+AU_EXTERN AU_EXPORT uint64_t AuAcquireSpinlockIrqSave(Spinlock* lock) {
+	const uint64_t flags = x64_save_and_mask_irqs();
+	AuAcquireSpinlock(lock);
+	return flags;
+}
+
+AU_EXTERN AU_EXPORT void AuReleaseSpinlockIrqRestore(Spinlock* lock, uint64_t flags) {
+	AuReleaseSpinlock(lock);
+	if (flags & (1ULL << 9))
+		x64_sti();
 }

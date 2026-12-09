@@ -84,37 +84,26 @@ uint64_t __search_fixup_table(uint64_t fault_pc) {
 						  : "memory"                                                               \
 						  : faillabel)
 #else
-#define USER_LD(dstreg, uptr, faillabel)                                                           \
-	__asm__ volatile goto("1: ldtrb %w0, [%1]\n"                                                   \
-						  " .pushsection .rdata$exM,\"a\"\n"                                       \
-						  ".align 3\n"                                                             \
-						  ".quad 1b, %l[" #faillabel "]\n"                                         \
-						  " .popsection\n"                                                         \
-						  : "=&r"(dstreg)                                                          \
-						  : "r"(uptr)                                                              \
-						  : "memory"                                                               \
-						  : faillabel)
+#define USER_LOAD(insn, reg, dst, addr, fail)                    \
+	__asm__ volatile goto("1: " insn " " reg ", [%1]\n"        \
+						  " .pushsection .rdata$exM,\"a\"\n"    \
+						  " .align 3\n"                        \
+						  " .quad 1b, %l[" #fail "]\n"         \
+						  " .popsection\n"                    \
+						  : "=&r"(dst) : "r"(addr) : "memory" : fail)
 
-#define USER_ST(srcreg, uptr, faillabel)                                                           \
-	__asm__ volatile goto("1: sttrb %w0, [%1]\n"                                                   \
-						  ".pushsection .rdata$exM,\"a\"\n"                                        \
-						  ".align 3\n"                                                             \
-						  ".quad 1b, %l[" #faillabel "]\n"                                         \
-						  ".popsection\n" ::"r"(srcreg),                                           \
-						  "r"(uptr)                                                                \
-						  : "memory"                                                               \
-						  : faillabel)
+#define USER_STORE(insn, reg, src, addr, fail)                   \
+	__asm__ volatile goto("1: " insn " " reg ", [%1]\n"        \
+						  " .pushsection .rdata$exM,\"a\"\n"    \
+						  " .align 3\n"                        \
+						  " .quad 1b, %l[" #fail "]\n"         \
+						  " .popsection\n"                    \
+						  : : "r"(src), "r"(addr) : "memory" : fail)
 
-/* 64 bit unprivileged store: same fixup contract as USER_ST */
-#define USER_ST64(srcreg, uptr, faillabel)                                                         \
-	__asm__ volatile goto("1: sttr %x0, [%1]\n"                                                    \
-						  ".pushsection .rdata$exM,\"a\"\n"                                        \
-						  ".align 3\n"                                                             \
-						  ".quad 1b, %l[" #faillabel "]\n"                                         \
-						  ".popsection\n" ::"r"(srcreg),                                           \
-						  "r"(uptr)                                                                \
-						  : "memory"                                                               \
-						  : faillabel)
+#define USER_LD(dst, addr, fail) USER_LOAD("ldtrb", "%w0", dst, addr, fail)
+#define USER_ST(src, addr, fail) USER_STORE("sttrb", "%w0", src, addr, fail)
+#define USER_LD64(dst, addr, fail) USER_LOAD("ldtr", "%x0", dst, addr, fail)
+#define USER_ST64(src, addr, fail) USER_STORE("sttr", "%x0", src, addr, fail)
 
 #endif
 
@@ -135,6 +124,25 @@ long __bordoisila_copy_from_user(void* dst, const void* usrc, size_t n) {
 	const uint8_t* s = usrc;
 	size_t remaining = n;
 
+#ifdef ARCH_ARM64
+	/* Align the user access so each word lies entirely in one page.
+	 * A fault therefore leaves exactly `remaining` bytes uncopied. */
+	while (remaining && ((uintptr_t)s & 7)) {
+		uint32_t b;
+		USER_LD(b, s, cfu_fail);
+		*d++ = (uint8_t)b;
+		s++;
+		remaining--;
+	}
+	while (remaining >= sizeof(uint64_t)) {
+		uint64_t word;
+		USER_LD64(word, s, cfu_fail);
+		__builtin_memcpy(d, &word, sizeof(word));
+		d += sizeof(word);
+		s += sizeof(word);
+		remaining -= sizeof(word);
+	}
+#endif
 	while (remaining) {
 		uint32_t b;
 		USER_LD(b, s, cfu_fail);
@@ -150,24 +158,7 @@ cfu_fail:
 }
 
 long __bordoisila_copy_to_user(void* udst, const void* src, size_t n) {
-	if (!_validate_upointer_range(udst, n))
-		return -1;
-
-	uint8_t* d = udst;
-	const uint8_t* s = src;
-	size_t remaining = n;
-
-	while (remaining) {
-		uint32_t b = *s;
-		USER_ST(b, d, ctu_fail);
-		d++;
-		s++;
-		remaining--;
-	}
-	return 0;
-
-ctu_fail:
-	return (long)remaining;
+	return __bordoisila_copy_to_user_wide(udst, src, n);
 }
 
 /*

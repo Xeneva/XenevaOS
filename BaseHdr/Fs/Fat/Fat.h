@@ -222,13 +222,21 @@ extern uint32_t FatFindFreeCluster(AuVFSNode* node);
 * @param position -- position of the cluster
 * @param n_value -- value to write
 */
+#if defined(ARCH_X64) && defined(__AU_KERNEL__)
+extern bool FatAllocCluster(AuVFSNode* fsys, int position, uint32_t n_value);
+#else
 extern void FatAllocCluster(AuVFSNode* fsys, int position, uint32_t n_value);
+#endif
 
 /**
 * FatClearCluster -- clears a cluster to 0
 * @param cluster -- cluster to clear
 */
+#if defined(ARCH_X64) && defined(__AU_KERNEL__)
+extern bool FatClearCluster(AuVFSNode* node, uint32_t cluster);
+#else
 extern void FatClearCluster(AuVFSNode* node, uint32_t cluster);
+#endif
 
 /*
 * FatReadFAT -- read the file allocation table

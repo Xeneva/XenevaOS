@@ -122,6 +122,8 @@ int OpenFile(char* filename, int mode) { SeTextOut("<<<<<<<<<< OPENFILE HIT >>>>
  */
 int FileSetOffset(int fd, size_t offset) {
 	x64_cli();
+	if (fd < 0 || fd >= FILE_DESC_PER_PROCESS)
+		return -1;
 	AuThread* current_thr = AuGetCurrentThread();
 	if (!current_thr)
 		return -1;
@@ -135,12 +137,15 @@ int FileSetOffset(int fd, size_t offset) {
 	AuVFSNode* file = current_proc->fds[fd];
 	if (!file)
 		return -1;
+
 	if (!((file->flags & FS_FLAG_FILE_SYSTEM) || (file->flags & FS_FLAG_DEVICE) || (file->flags & FS_FLAG_PIPE)
 		|| (file->flags & FS_FLAG_DIRECTORY) || (file->flags & FS_FLAG_TTY))){
 		AuVFSNode* fsys = AuVFSFind("/");
 		if (!fsys)
 			return -1;
 		size_t block = AuVFSGetBlockFor(fsys, file, offset);
+		if (block == (size_t)-1)
+			return -1;
 		file->current = block;
 	}
 	else
@@ -156,7 +161,7 @@ int FileSetOffset(int fd, size_t offset) {
  */
 size_t ReadFile(int fd, void* buffer, size_t length) {
 	x64_cli();
-	if (fd == -1)
+	if (fd < 0 || fd >= FILE_DESC_PER_PROCESS)
 		return 0;
 	if (!buffer)
 		return 0;
@@ -217,7 +222,7 @@ size_t ReadFile(int fd, void* buffer, size_t length) {
  */
 size_t WriteFile(int fd, void* buffer, size_t length) {
 	x64_cli();
-	if (fd == -1)
+	if (fd < 0 || fd >= FILE_DESC_PER_PROCESS)
 		return 0;
 	if (!buffer)
 		return 0;
@@ -244,11 +249,24 @@ size_t WriteFile(int fd, void* buffer, size_t length) {
  	* file system node as device */
 	AuVFSNode* fsys = (AuVFSNode*)file->device;
 
+	size_t written = 0;
 	if (file->flags & FS_FLAG_GENERAL && !(file->flags & FS_FLAG_TTY)) {
 		uint64_t* buff = (uint64_t*)P2V((size_t)AuPmmngrAlloc());
-		memset(buff, 0, PAGE_SIZE);
-		memcpy(buff,aligned_buffer, PAGE_SIZE);
-		AuVFSNodeWrite(fsys, file, buff, length);
+		uint8_t* src = aligned_buffer;
+		size_t remaining = length;
+		while (remaining) {
+			size_t chunk = remaining > PAGE_SIZE ? PAGE_SIZE : remaining;
+			memset(buff, 0, chunk);
+			memcpy(buff, src, chunk);
+			size_t wrote = AuVFSNodeWrite(fsys, file, buff, chunk);
+			if (!wrote)
+				break;
+			if (wrote > chunk)
+				wrote = chunk;
+			src += wrote;
+			remaining -= wrote;
+			written += wrote;
+		}
 		AuPmmngrFree((void*)V2P((size_t)buff));
 	}
 
@@ -267,6 +285,7 @@ size_t WriteFile(int fd, void* buffer, size_t length) {
 		if (file->write)
 			return file->write(file, file, (uint64_t*)buffer, length);
 	}
+	return written;
 }
 
 /*
@@ -400,7 +419,7 @@ int FileIoControl(int fd, int code, void* arg) {
  */
 int FileStat(int fd, void* buf) {
 	x64_cli();
-	if (fd == -1)
+	if (fd < 0 || fd >= FILE_DESC_PER_PROCESS)
 		return -1;
 	AuThread* current_thr = AuGetCurrentThread();
 	if (!current_thr){
@@ -415,6 +434,9 @@ int FileStat(int fd, void* buf) {
 	AuVFSNode* file = current_proc->fds[fd];
 	if (!file)
 		return -1;
+
+	if ((file->flags & FS_FLAG_REFRESHABLE) && file->refresh)
+		file->refresh((AuVFSNode*)file->device, file);
 
 	AuFileStatus *status = (AuFileStatus*)buf;
 	status->current_block = file->current;

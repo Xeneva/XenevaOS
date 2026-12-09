@@ -309,6 +309,15 @@
     <ClCompile Include="Fs\Dev\devgpu.c" />
     <ClCompile Include="Fs\Dev\devinput.c" />
     <ClCompile Include="Fs\Ext2\Ext2.c" />
+    <ClCompile Include="Fs\XFS\xfs_btree.c" />
+    <ClCompile Include="Fs\XFS\xfs_buf.c" />
+    <ClCompile Include="Fs\XFS\xfs_crc32c.c" />
+    <ClCompile Include="Fs\XFS\xfs_dir.c" />
+    <ClCompile Include="Fs\XFS\xfs_inode.c" />
+    <ClCompile Include="Fs\XFS\xfs_log.c" />
+    <ClCompile Include="Fs\XFS\xfs_mount.c" />
+    <ClCompile Include="Fs\XFS\xfs_vfs.c" />
+    <ClCompile Include="Fs\XFS\xfs_write.c" />
     <ClCompile Include="Fs\Fat\Fat.c" />
     <ClCompile Include="Fs\Fat\FatDir.c" />
     <ClCompile Include="Fs\Fat\FatFile.c" />
@@ -430,6 +439,8 @@
     <ClInclude Include="..\BaseHdr\dtb.h" />
     <ClInclude Include="..\BaseHdr\Fs\fsprobe.h" />
     <ClInclude Include="..\BaseHdr\Fs\initrd.h" />
+    <ClInclude Include="..\BaseHdr\Fs\XFS\xfs.h" />
+    <ClInclude Include="..\BaseHdr\Fs\XFS\xfs_format.h" />
     <ClInclude Include="..\BaseHdr\Hal\AA64\aa64cpu.h" />
     <ClInclude Include="..\BaseHdr\Hal\AA64\aa64lowlevel.h" />
     <ClInclude Include="..\BaseHdr\Hal\AA64\gic.h" />

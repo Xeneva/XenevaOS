@@ -168,9 +168,7 @@ extern void aa64_svc_test();
 extern void aa64_utest();
 /* was a plain extern with no AU_EXPORT, so driver DLLs importing it got an
  * unresolved symbol under -force:unresolved. This is a trivial single
- * cache-line invalidate (dc_ivac / ret, no sleep) -- safe to call from IRQ
- * context, unlike aa64_dc_ivac_range() below which delays via a WFI loop
- * and deadlocks if called from inside an interrupt handler. --axiss */
+ * cache-line invalidate (dc_ivac / ret, no sleep). --axiss */
 AU_EXTERN AU_EXPORT void dc_ivac(uint64_t address);
 extern void aa64_store_fp(uint8_t* address, uint64_t* fpcr, uint64_t* fpsr);
 extern void aa64_restore_fp(uint8_t* address, uint64_t* fpcr, uint64_t* fpsr);

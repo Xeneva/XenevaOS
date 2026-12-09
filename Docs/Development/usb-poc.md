@@ -77,7 +77,7 @@ The guest log prints the device path as it enumerates:
 [xhci]: HID pointer ready on port 8.8.1 slot ... ep=... mps=...
 [fat]: USB QEMU HARDDISK mounted at b oem XENEVA
 [vdisk]: USB QEMU HARDDISK unmounted from b
-[xhci-msc]: vdisk reuse slot ...
+[xhci-msc]: vdisk fresh slot ...
 ```
 
 The Wacom tablet on the nested hub uses report IDs, so `ids 1` is the
@@ -95,7 +95,8 @@ Scripts/Linux/demo_usb_hotplug.sh add
 
 The helper recreates the drive backend before adding the device because
 QEMU deletes the original `-drive` along with the device. The guest detaches
-`/b` on unplug and reattaches it on replug.
+`/b` on unplug and probes each LUN again on replug. Old handles remain offline
+even if the new volume mounts at the same letter.
 
 ## Automated proof
 
@@ -119,7 +120,7 @@ The USB assertions include:
   lookup again
 - keyboard and pointer HID reports, including report IDs
 - hotplug of the keyboard, tablet, mass storage, UAS, and multi-LUN BOT
-- BOT and UAS transport, multi-LUN, and vdisk reuse across replug
+- BOT and UAS transport, multi-LUN, and fresh vdisk publication after replug
 
 After a run, copy the evidence lines:
 
@@ -138,7 +139,7 @@ Mass storage:
 - Bulk-Only Transport and UAS
 - SCSI INQUIRY, READ CAPACITY, READ/WRITE, REQUEST SENSE, REPORT LUNS
 - GPT scan, FAT32 mount, directory enumeration, runtime mount/unmount
-- surprise unplug detaches the volume and replug reuses the vdisk
+- surprise unplug detaches the volume; replug probes fresh vdisks
 
 HID:
 - boot keyboard and pointer/tablet

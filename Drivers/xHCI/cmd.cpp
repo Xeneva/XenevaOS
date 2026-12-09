@@ -30,6 +30,7 @@
 #include "xhci.h"
 #include "usb.h"
 #include <Mm/vmmngr.h>
+#include <Mm/pmmngr.h>
 #include <aucon.h>
 #include <Hal/serial.h>
 
@@ -70,7 +71,9 @@ void XHCISendAddressDevice(XHCIDevice* dev, XHCISlot* slot, uint8_t bsr, uint64_
 * XHCICreateSetupTRB -- creates a setup stage trb
 */
 void XHCICreateSetupTRB(XHCISlot* slot, uint8_t rType, uint8_t bRequest, uint16_t value, uint16_t wIndex, uint16_t wLength, uint8_t trt) {
-	XHCISendCmdDefaultEP(slot, rType | bRequest << 8 | value << 16, wIndex | wLength << 16, (0 << 22) | 8, (trt << 16) | (2 << 10) | (1 << 5) | (1 << 6));
+	/* Only the status stage should publish a successful EP0 completion. */
+	XHCISendCmdDefaultEP(slot, rType | bRequest << 8 | value << 16,
+		wIndex | wLength << 16, 8, (trt << 16) | (2 << 10) | (1 << 6));
 }
 
 /*
@@ -119,10 +122,11 @@ void XHCIEnableSlot(XHCIDevice* dev, uint8_t slot_type) {
 * @param dev -- Pointer to usb device structure
 * @param slot_num -- slot id to disable
 */
-void XHCIDisableSlot(XHCIDevice* dev, uint8_t slot_num) {
-	/* Send Enable slot command */
-	XHCISendCmdToHost(dev, 0, 0, 0, (slot_num << 24) | (TRB_CMD_DISABLE_SLOT << 10));
+uint64_t XHCIDisableSlot(XHCIDevice* dev, uint8_t slot_num) {
+	uint64_t command = XHCISendCmdToHost(dev, 0, 0, 0,
+		((uint32_t)slot_num << 24) | (TRB_CMD_DISABLE_SLOT << 10));
 	XHCIRingDoorbellHost(dev);
+	return command;
 }
 
 
@@ -222,52 +226,36 @@ void XHCISendNormalTRB(XHCIDevice* dev, XHCISlot* slot, uint64_t data_buffer, ui
  */
 void XHCIBulkTransfer(XHCIDevice* dev, XHCISlot* slot, uint64_t buffer, uint16_t data_len, XHCIEndpoint* ep_) {
 	size_t pos = 0;
+	unsigned terminal_index = 0;
 	while (pos != data_len) {
 		size_t cnt = PAGE_SIZE - ((buffer + pos) & (PAGE_SIZE - 1));
 		bool last = cnt >= data_len - pos;
 		if (last) cnt = data_len - pos;
 		size_t remaining_pack = (data_len - pos + ep_->max_packet_sz - 1) / ep_->max_packet_sz;
-
 		uint32_t ctrl = (TRB_TRANSFER_NORMAL << 10);
-		
-		/*
-		 * Put the chain bit to make it a TD
-		 */
-		if (!last) {
+		if (!last)
 			ctrl |= (1 << 4);
-		}
-
 		if (last)
 			ctrl |= (1 << 5);
-
-
-		/*
-		 * put the immediate data bit if it's in
-		 */
-		if (ep_->dir) {
-			//SeTextOut("This ep -> %d , is IN \r\n", ep_->endpoint_num);
+		if (ep_->dir)
 			ctrl |= (1 << 6);
-		}
-
-
+		terminal_index = ep_->cmd_ring_index;
 		if (ep_ != 0) {
-			XHCISendCmdOtherEP(slot, ep_->endpoint_num, buffer & UINT32_MAX, (buffer >> 32) & UINT32_MAX,
+			XHCISendCmdOtherEP(slot, ep_->endpoint_num, buffer & UINT32_MAX,
+				(buffer >> 32) & UINT32_MAX,
+				((remaining_pack & 0xFFFF) << 17) | cnt & UINT16_MAX, ctrl);
+		} else {
+			XHCISendCmdToHost(dev, buffer & UINT32_MAX, (buffer >> 32) & UINT32_MAX,
 				((remaining_pack & 0xFFFF) << 17) | cnt & UINT16_MAX,
-				ctrl);
-		}
-		else {
-			XHCISendCmdToHost(dev, buffer & UINT32_MAX, (buffer >> 32) & UINT32_MAX, ((remaining_pack & 0xFFFF) << 17) | cnt & UINT16_MAX,
 				(TRB_TRANSFER_NORMAL << 10) | (1 << 6) | (1 << 5));
 		}
-
 		pos += cnt;
 		buffer += ep_->max_packet_sz;
 	}
-
-	uint32_t ep_num = 0;
-	if (ep_)
-		ep_num = ep_->dci;
-	else
-		ep_num = XHCI_DOORBELL_ENDPOINT_0;
+	slot->transfer_trb = V2P((uint64_t)ep_->cmd_ring) +
+		(uint64_t)terminal_index * sizeof(xhci_trb_t);
+	slot->transfer_dci = ep_ ? ep_->dci : 1;
+	slot->transfer_pending = true;
+	uint32_t ep_num = ep_ ? ep_->dci : XHCI_DOORBELL_ENDPOINT_0;
 	XHCIRingDoorbellSlot(dev, slot->slot_id, ep_num);
 }

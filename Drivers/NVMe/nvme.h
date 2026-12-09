@@ -119,10 +119,8 @@ typedef struct _nvme_sqe_ {
 typedef struct _nvme_cqe_ {
 	uint32_t result;
 	uint32_t rsvd;
-	uint16_t sq_head;
-	uint16_t sq_id;
-	uint16_t cid;
-	uint16_t status;    /* phase [0], status code [8:1], status code type [11:9] */
+	uint32_t sq_info;       /* SQ head [15:0], SQID [31:16] */
+	uint32_t status_cid;    /* CID [15:0], phase [16], status [31:17] */
 } NVMeCQE;
 
 static_assert(sizeof(NVMeSQE) == 64, "NVMe SQE layout");
@@ -134,7 +132,10 @@ static_assert(sizeof(NVMeCQE) == 16, "NVMe CQE layout");
 #define NVME_IDC_MDTS     77     /* max data transfer, 2^n min pages */
 #define NVME_IDC_NN       516    /* number of namespaces */
 #define NVME_IDNS_NSZE    0      /* namespace size in blocks, 64 bit */
+#define NVME_IDNS_NCAP    8      /* namespace capacity in blocks, 64 bit */
+#define NVME_IDNS_NLBAF   25     /* highest supported LBA format index */
 #define NVME_IDNS_FLBAS   26     /* formatted LBA size index */
+#define NVME_IDNS_DPS     29     /* enabled protection information type */
 #define NVME_IDNS_LBAF    128    /* LBA format table, 32 bit entries */
 
 /* ---- driver limits ---- */
@@ -201,6 +202,7 @@ typedef struct _nvme_ctrl_ {
 	uint32_t max_xfer;
 	uint32_t nn;
 	uint8_t dead;
+	uint64_t stop_started;   /* counter ticks when CC.EN was cleared */
 	char model[41];
 	char serial[21];
 	NVMeQueue admin;
@@ -216,16 +218,13 @@ typedef struct _nvme_ctrl_ {
 } NVMeCtrl;
 
 /* nvme.cpp */
-extern int NVMeAdminCommand(NVMeCtrl* c, NVMeSQE* cmd, uint32_t* result);
+/* Identify into c->scratch: 0 on success, positive NVMe status on a
+ * matched command error, negative if the controller cannot be used. */
+extern int NVMeIdentify(NVMeCtrl* c, uint32_t cns, uint32_t nsid);
 extern int NVMeSubmitIO(NVMeNamespace* ns, int write, uint64_t lba, uint32_t count,
 	uint8_t* buf, uint32_t* tag);
 extern int NVMePollIO(NVMeCtrl* c, uint32_t tag);
 extern int NVMeSyncIO(NVMeNamespace* ns, int write, uint64_t lba, uint32_t count, uint8_t* buf);
 extern int NVMeFlush(NVMeNamespace* ns);
-extern void NVMeCacheClean(const void* p, uint64_t len);
-extern void NVMeCacheCleanInvalidate(const void* p, uint64_t len);
-
-/* namespace.cpp */
-extern int NVMeScanNamespaces(NVMeCtrl* c);
 
 #endif

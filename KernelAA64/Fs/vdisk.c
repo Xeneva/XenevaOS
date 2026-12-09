@@ -41,11 +41,51 @@
 #include <Drivers/uart.h>
 #include <Fs/fsprobe.h>
 #include <Fs/Fat/Fat.h>
-#include <Hal/AA64/profile.h>
+#include <Hal/sched.h>
+#include <Hal/lowlevel.h>
+#include <Sync/spinlock.h>
 #include <Fs/Ext2/ext2.h>
+#ifdef ARCH_ARM64
+#include <Fs/XFS/xfs.h>
+#endif
 
 AuVDisk* VdiskArray[MAX_VDISK_DEVICES];
 int _vdisk_num_;
+static Spinlock vdisk_io_lock;
+static int AuVDiskRegisterPartition(AuVDisk* vdisk);
+
+int AuVDiskCanIO(AuVDisk* disk) {
+	uint64_t daif = AuAcquireSpinlockIrqSave(&vdisk_io_lock);
+	int ok = disk && disk->online;
+	AuReleaseSpinlockIrqRestore(&vdisk_io_lock, daif);
+	return ok;
+}
+
+int AuVDiskPin(AuVDisk* disk, uint64_t generation) {
+	uint64_t daif = AuAcquireSpinlockIrqSave(&vdisk_io_lock);
+	int ok = disk && disk->online &&
+			 (!generation || generation == disk->media_generation);
+	if (ok)
+		disk->io_users++;
+	AuReleaseSpinlockIrqRestore(&vdisk_io_lock, daif);
+	return ok;
+}
+
+void AuVDiskUnpin(AuVDisk* disk) {
+	uint64_t daif = AuAcquireSpinlockIrqSave(&vdisk_io_lock);
+	disk->io_users--;
+	AuReleaseSpinlockIrqRestore(&vdisk_io_lock, daif);
+}
+
+uint64_t AuVDiskVolumeBlocks(const AuVDisk* disk) {
+	if (!disk || disk->startingLBA >= disk->max_blocks)
+		return 0;
+	if (!disk->num_partition)
+		return disk->max_blocks - disk->startingLBA;
+	if (disk->last_lba < disk->startingLBA || disk->last_lba >= disk->max_blocks)
+		return 0;
+	return disk->last_lba - disk->startingLBA + 1;
+}
 
 /**
  * @brief AuVDiskInitialise -- initialise the vdisk
@@ -111,6 +151,8 @@ uint8_t AuVDiskGetIndex() {
  */
 AuVDisk* AuCreateVDisk() {
 	AuVDisk* vdisk = (AuVDisk*)kmalloc(sizeof(AuVDisk));
+	if (!vdisk)
+		return NULL;
 	memset(vdisk, 0, sizeof(AuVDisk));
 	return vdisk;
 }
@@ -123,10 +165,19 @@ AuVDisk* AuCreateVDisk() {
  * @param buffer -- Buffer, where to store the data
  * @return return the amount of data being read in bytes
  */
+static int vdisk_access_ok(AuVDisk* disk, uint64_t lba, uint32_t count) {
+	uint64_t blocks = AuVDiskVolumeBlocks(disk);
+	return count && lba < blocks && count <= blocks - lba;
+}
+
 size_t AuVDiskRead(AuVDisk* disk, uint64_t lba, uint32_t count, uint64_t* buffer) {
-	if (disk->Read)
-		return disk->Read(disk, disk->startingLBA + lba, count, buffer);
-	return 0;
+	if (!buffer || !AuVDiskPin(disk, 0))
+		return 0;
+	int result = 0;
+	if (disk->Read && vdisk_access_ok(disk, lba, count))
+		result = disk->Read(disk, disk->startingLBA + lba, count, buffer);
+	AuVDiskUnpin(disk);
+	return result > 0 ? (size_t)result : 0;
 }
 
 /**
@@ -138,9 +189,13 @@ size_t AuVDiskRead(AuVDisk* disk, uint64_t lba, uint32_t count, uint64_t* buffer
 * @return the amount of data being written in bytes
 */
 size_t AuVDiskWrite(AuVDisk* disk, uint64_t lba, uint32_t count, uint64_t* buffer) {
-	if (disk->Write)
-		return disk->Write(disk, disk->startingLBA + lba, count, buffer);
-	return 0;
+	if (!buffer || !AuVDiskPin(disk, 0))
+		return 0;
+	int result = 0;
+	if (disk->Write && vdisk_access_ok(disk, lba, count))
+		result = disk->Write(disk, disk->startingLBA + lba, count, buffer);
+	AuVDiskUnpin(disk);
+	return result > 0 ? (size_t)result : 0;
 }
 
 /**
@@ -149,11 +204,11 @@ size_t AuVDiskWrite(AuVDisk* disk, uint64_t lba, uint32_t count, uint64_t* buffe
  * @param disk -- Pointer to vdisk structure
  */
 int AuVDiskFlush(AuVDisk* disk) {
-	if (!disk)
+	if (!AuVDiskPin(disk, 0))
 		return 0;
-	if (disk->Flush)
-		return disk->Flush(disk);
-	return 0;
+	int rc = disk->Flush ? disk->Flush(disk) : 0;
+	AuVDiskUnpin(disk);
+	return rc;
 }
 
 /**
@@ -168,9 +223,7 @@ void AuVDiskFlushAll() {
 	}
 }
 
-/* Find a registered disk by its reserved mount point.  The mount name lives
- * on the file-system node, which survives both an unmount and an unplug, so
- * the same lookup serves mount, unmount and reattach. */
+/* Find a disk by the mount point it reserved at registration. */
 static AuVDisk* vdisk_by_mount_name(const char* name) {
 	if (!name)
 		return NULL;
@@ -188,13 +241,28 @@ static AuVDisk* vdisk_by_mount_name(const char* name) {
 }
 
 /* Attach a volume's file system unless it is already attached. */
-static void vdisk_attach(AuVDisk* vdisk) {
-	if (!vdisk->fsys || vdisk->mounted)
-		return;
-	/* a re-plug may carry a different or changed volume */
-	FatInvalidateCaches(vdisk->fsys);
-	AuVFSAddFileSystem(vdisk->fsys);
+static int vdisk_attach(AuVDisk* vdisk) {
+	if (!vdisk)
+		return -1;
+	/* A volume with no recognised filesystem is healthy; there is simply
+	 * nothing to attach.  Do not turn that into a transport failure. */
+	if (!vdisk->fsys)
+		return 0;
+	if (vdisk->mounted)
+		return 0;
+	/* Explicit remount: discard cached metadata before revalidation. */
+	if (vdisk->fsys->close)
+		vdisk->fsys->close(vdisk->fsys, vdisk->fsys);
+	if ((vdisk->fsys->flags & FS_FLAG_REVALIDATABLE) &&
+		(!vdisk->fsys->revalidate || vdisk->fsys->revalidate(vdisk->fsys) != 0)) {
+		UARTDebugOut("[vdisk]: %s media changed; refusing reattach\r\n",
+					 vdisk->diskname);
+		return -1;
+	}
+	if (AuVFSAddFileSystem(vdisk->fsys) != 0)
+		return -1;
 	vdisk->mounted = 1;
+	return 0;
 }
 
 /* Detach a volume's file system unless it is already detached. */
@@ -202,7 +270,8 @@ static void vdisk_detach(AuVDisk* vdisk) {
 	if (!vdisk->fsys || !vdisk->mounted)
 		return;
 	AuVFSRemoveFileSystem(vdisk->fsys);
-	FatInvalidateCaches(vdisk->fsys);
+	if (vdisk->fsys->close)
+		vdisk->fsys->close(vdisk->fsys, vdisk->fsys);
 	vdisk->mounted = 0;
 }
 
@@ -214,13 +283,15 @@ static void vdisk_detach(AuVDisk* vdisk) {
  */
 int AuVDiskMount(const char* name) {
 	AuVDisk* vdisk = vdisk_by_mount_name(name);
-	if (!vdisk || !vdisk->online)
+	if (!vdisk || !vdisk->fsys || !AuVDiskPin(vdisk, 0))
 		return -1;
-	if (!vdisk->mounted) {
-		vdisk_attach(vdisk);
+	int rc = vdisk_attach(vdisk);
+	AuVDiskUnpin(vdisk);
+	if (rc != 0)
+		return rc;
+	if (vdisk->mounted)
 		UARTDebugOut("[vdisk]: %s mounted at %s\r\n", vdisk->diskname,
 					 vdisk->fsys->filename);
-	}
 	return 0;
 }
 
@@ -236,30 +307,52 @@ int AuVDiskUnmount(const char* name) {
 		return -1;
 	/* The root file system is not a removable volume; the 26 mount
 	 * letters only describe the disks registered below it. */
-	if (strcmp(vdisk->fsys->filename, "/") == 0)
+	if (strcmp(vdisk->fsys->filename, "/") == 0 || !AuVDiskPin(vdisk, 0))
 		return -1;
 	AuVDiskFlush(vdisk);
 	vdisk_detach(vdisk);
+	AuVDiskUnpin(vdisk);
 	UARTDebugOut("[vdisk]: %s unmounted from %s\r\n", vdisk->diskname,
 				 vdisk->fsys->filename);
 	return 0;
 }
 
-/**
- * @brief AuVDiskSetOnline -- record whether the backing device is present.
- * Going offline detaches the file system without flushing because a surprise
- * unplug leaves no device to flush to; coming online reattaches it.
- * @param vdisk -- virtual disk to update
- * @param online -- non-zero when the device is present
- */
-void AuVDiskSetOnline(AuVDisk* vdisk, int online) {
+/* The removed device cannot serve new requests. Drain in-flight I/O before
+ * the host recycles its transport state. Keep the offline objects for old
+ * handles, but never reserve a mount letter or disk slot for them. */
+AU_EXTERN AU_EXPORT void AuVDiskRetire(AuVDisk* vdisk) {
 	if (!vdisk)
 		return;
-	vdisk->online = online ? 1 : 0;
-	if (vdisk->online)
-		vdisk_attach(vdisk);
-	else
-		vdisk_detach(vdisk);
+
+	uint64_t daif = AuAcquireSpinlockIrqSave(&vdisk_io_lock);
+	if (!vdisk->online || vdisk->draining) {
+		AuReleaseSpinlockIrqRestore(&vdisk_io_lock, daif);
+		return;
+	}
+	vdisk->draining = 1;
+	vdisk->online = 0;
+	while (vdisk->io_users) {
+		/* Keep IRQs masked between putting the worker to sleep and
+		 * scheduling it away; the spinlock itself must not be held. */
+		uint64_t masked = read_daif();
+		AuReleaseSpinlockIrqRestore(&vdisk_io_lock, masked);
+		AuSchedYieldMs(1);
+		/* The cooperative resume path returns with IRQs masked. */
+		restore_daif(daif);
+		daif = AuAcquireSpinlockIrqSave(&vdisk_io_lock);
+	}
+	vdisk->media_generation++;
+	AuReleaseSpinlockIrqRestore(&vdisk_io_lock, daif);
+	vdisk_detach(vdisk);
+
+	char letter = vdisk->fsys ? vdisk->fsys->filename[0] : '\0';
+	daif = AuAcquireSpinlockIrqSave(&vdisk_io_lock);
+	if (VdiskArray[vdisk->__VDiskID] == vdisk)
+		VdiskArray[vdisk->__VDiskID] = NULL;
+	vdisk->draining = 0;
+	AuReleaseSpinlockIrqRestore(&vdisk_io_lock, daif);
+	if (letter != '/' && letter != '\0')
+		AuVFSReleaseMountPointLetter(letter);
 }
 
 /**
@@ -267,7 +360,11 @@ void AuVDiskSetOnline(AuVDisk* vdisk, int online) {
  * for now, only GUID Partition is supported
  * @param vdisk -- VDisk structure pointer
  */
-void AuVDiskRegisterPartition(AuVDisk* vdisk) {
+static int AuVDiskRegisterPartition(AuVDisk* vdisk) {
+	if (!vdisk->Read || !vdisk->max_blocks)
+		return -1;
+	if (vdisk->max_blocks == 1 || (vdisk->blockSize && vdisk->blockSize != 512))
+		return 0;
 	/* The allocator returns a physical address.  The kernel runs from the
 	 * higher half, so only the direct map alias is dereferenceable here. */
 	uint64_t buffer_phys = AuPmmngrAllocPage(AURORA_PAGE_NORMAL);
@@ -277,18 +374,17 @@ void AuVDiskRegisterPartition(AuVDisk* vdisk) {
 	uint64_t table_lba;
 
 	if (buffer_phys == PMM_INVALID_PHYS)
-		return;
+		return -1;
 	buffer = (uint64_t*)P2V(buffer_phys);
-	if (!vdisk->Read) {
-		AuPmmngrReleasePage(buffer_phys);
-		return;
-	}
 
 	memset(buffer, 0, 4096);
-	if (vdisk->Read(vdisk, 1, 1, buffer) <= 0 ||
-		memcmp(buffer, "EFI PART", 8) != 0) {
+	if (vdisk->Read(vdisk, 1, 1, buffer) != 512) {
 		AuPmmngrReleasePage(buffer_phys);
-		return;
+		return -1;
+	}
+	if (memcmp(buffer, "EFI PART", 8) != 0) {
+		AuPmmngrReleasePage(buffer_phys);
+		return 0;
 	}
 
 	header = (GPTHeader*)buffer;
@@ -298,12 +394,12 @@ void AuVDiskRegisterPartition(AuVDisk* vdisk) {
 	/* The kernel stores one partition per vdisk, so stop at the first used
 	 * entry.  An entry is 128 bytes by default but the header is allowed to
 	 * grow it; reject anything that cannot fit in a sector buffer. */
-	if (entry_size < sizeof(GPTPartition) || entry_size > 512 || !entries ||
-		!table_lba) {
+	if (entry_size < sizeof(GPTPartition) || entry_size > 512 ||
+		512 % entry_size || !entries || !table_lba) {
 		UARTDebugOut("[vdisk]: %s bad gpt entry size %d\r\n", vdisk->diskname,
 					 (int)entry_size);
 		AuPmmngrReleasePage(buffer_phys);
-		return;
+		return -1;
 	}
 	if (entries > MAX_PARTITION_PER_DISK)
 		entries = MAX_PARTITION_PER_DISK;
@@ -316,7 +412,9 @@ void AuVDiskRegisterPartition(AuVDisk* vdisk) {
 		if (in_sector > per_sector)
 			in_sector = per_sector;
 		memset(buffer, 0, 4096);
-		if (vdisk->Read(vdisk, table_lba + sector, 1, buffer) <= 0)
+		if (table_lba >= vdisk->max_blocks ||
+			sector >= vdisk->max_blocks - table_lba ||
+			vdisk->Read(vdisk, table_lba + sector, 1, buffer) != 512)
 			break;
 		for (i = 0; i < in_sector; i++) {
 			GPTPartition* part =
@@ -324,7 +422,8 @@ void AuVDiskRegisterPartition(AuVDisk* vdisk) {
 			char name[37];
 			int n = 0;
 
-			if (!part->first_lba || part->last_lba < part->first_lba)
+			if (!part->first_lba || part->last_lba < part->first_lba ||
+				part->last_lba >= vdisk->max_blocks)
 				continue;
 			/* Partition names are UTF-16LE.  The log is ASCII, so copy
 			 * the low byte of each code unit and stop at the terminator
@@ -336,6 +435,7 @@ void AuVDiskRegisterPartition(AuVDisk* vdisk) {
 			name[n] = '\0';
 
 			vdisk->startingLBA = part->first_lba;
+			vdisk->last_lba = part->last_lba;
 			vdisk->currentLBA = vdisk->startingLBA;
 			vdisk->num_partition = 1;
 			vdisk->part_guid = part->part_guid;
@@ -344,36 +444,49 @@ void AuVDiskRegisterPartition(AuVDisk* vdisk) {
 						 vdisk->diskname, (int)(scanned + i),
 						 (int)part->first_lba, name);
 			AuPmmngrReleasePage(buffer_phys);
-			return;
+			return 0;
 		}
 		scanned += in_sector;
 	}
 
 	UARTDebugOut("[vdisk]: %s has no gpt partition\r\n", vdisk->diskname);
 	AuPmmngrReleasePage(buffer_phys);
+	return -1;
 }
 
 /**
 * @brief AuVDiskRegister -- adds a vdisk service to the list
 * @param disk -- disk to add
 */
-void AuVDiskRegister(AuVDisk* disk) {
-	uint8_t _index = AuVDiskGetIndex();
-	/* check for last time, for any errors */
-	if (VdiskArray[_index])
-		return;
+int AuVDiskRegister(AuVDisk* disk) {
+	if (!disk)
+		return -1;
+	/* The raw transport must admit the scan before the disk is published. */
+	uint64_t daif = AuAcquireSpinlockIrqSave(&vdisk_io_lock);
+	disk->online = 1;
+	AuReleaseSpinlockIrqRestore(&vdisk_io_lock, daif);
+	int scan = AuVDiskRegisterPartition(disk);
 
+	daif = AuAcquireSpinlockIrqSave(&vdisk_io_lock);
+	uint8_t _index = AuVDiskGetIndex();
+	if (scan != 0 || _index >= MAX_VDISK_DEVICES) {
+		disk->online = 0;
+		AuReleaseSpinlockIrqRestore(&vdisk_io_lock, daif);
+		UARTDebugOut("[vdisk]: %s registration failed: %s\r\n", disk->diskname,
+					 scan != 0 ? "partition scan failed" : "disk table full");
+		return -1;
+	}
 	VdiskArray[_index] = disk;
+	disk->__VDiskID = _index;
+	disk->media_generation = 1;
+	AuReleaseSpinlockIrqRestore(&vdisk_io_lock, daif);
 	AuTextOut("[aurora]: vdisk registered name : %s, serial : %s \r\n",
 			  disk->diskname,
 			  disk->serialNumber);
 
-	disk->__VDiskID = _index;
-	disk->online = 1;
-	/* Register a partition and initialise the file system*/
-
-	AuVDiskRegisterPartition(disk);
-
+	/* Existing filesystem probes address 512-byte sectors. */
+	if (disk->blockSize && disk->blockSize != 512)
+		return 0;
 	aurora_fs_type type = AuProbeFileSystem(disk);
 	AuTextOut("type : %d \r\n", type);
 
@@ -384,34 +497,60 @@ void AuVDiskRegister(AuVDisk* disk) {
 	case AURORA_FS_FAT32:
 		AuTextOut("[aurora]: vdisk : %s, has FAT32 file system \r\n", disk->diskname);
 		UARTDebugOut("[vdisk]: %s has FAT32 file system\r\n", disk->diskname);
-		char* mpt = AuVFSReserveMountPointLetter();
-		if (!mpt) {
+		char mpt[2];
+		if (!AuVFSReserveMountPointLetter(mpt)) {
 			UARTDebugOut("[vdisk]: no free mount letter for %s\r\n",
 						 disk->diskname);
 			break;
 		}
 
 		/** make letter /a reserved for root '/' **/
-		if (strcmp(mpt, "a") == 0)
-			FatInitialise(disk, "/");
+		AuVFSNode* fatnode = (strcmp(mpt, "a") == 0)
+								 ? FatInitialise(disk, "/")
+								 : FatInitialise(disk, mpt);
+		if (!fatnode)
+			AuVFSReleaseMountPointLetter(mpt[0]);
 		else
-			FatInitialise(disk, mpt);
+			AuVFSCommitMountPointLetter(mpt[0]);
 		break;
 	case AURORA_FS_FAT16:
 		AuTextOut("[aurora]: vdisk : %s has FAT16 file system \r\n", disk->diskname);
 		break;
 	case AURORA_FS_EXT2:
-		AuTextOut("[aurora]: vdisk : %s has Ext2 file system \r\n", disk->diskname);
-		mpt = AuVFSReserveMountPointLetter();
-		if (!mpt) {
+		AuTextOut("[aurora]: vdisk : %s, has Ext2 file system \r\n", disk->diskname);
+		if (!AuVFSReserveMountPointLetter(mpt)) {
 			UARTDebugOut("[vdisk]: no free mount letter for %s\r\n",
 						 disk->diskname);
 			break;
 		}
-		Ext2Initialise(disk, mpt);
+		if (!Ext2Initialise(disk, mpt))
+			AuVFSReleaseMountPointLetter(mpt[0]);
+		else
+			AuVFSCommitMountPointLetter(mpt[0]);
+		break;
+#ifdef ARCH_ARM64
+	case AURORA_FS_XFS: {
+		AuTextOut("[aurora]: vdisk : %s, has XFS file system \r\n", disk->diskname);
+		if (!AuVFSReserveMountPointLetter(mpt)) {
+			UARTDebugOut("[vdisk]: no free mount letter for %s\r\n",
+						 disk->diskname);
+			break;
+		}
+		/* XfsInitialise already logs the specific mount-failed reason.
+		 * Do not add a second line that looks like another failure. */
+		/* The first volume (letter "a") is the RAM-resident initrd and
+		 * becomes the root; later XFS volumes stay at their letters. */
+		const char* xfs_mount = (mpt[0] == 'a') ? "/" : mpt;
+		if (!XfsInitialise(disk, (char*)xfs_mount))
+			AuVFSReleaseMountPointLetter(mpt[0]);
+		else
+			AuVFSCommitMountPointLetter(mpt[0]);
 		break;
 	}
+#endif
+	}
 	disk->mounted = disk->fsys ? 1 : 0;
+	return 0;
 }
 
 /**

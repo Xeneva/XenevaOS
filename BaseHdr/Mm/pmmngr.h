@@ -39,6 +39,7 @@
 #define AURORA_PAGE_SHM     (1ULL<<1)
 #define AURORA_PAGE_DMA     (1ULL<<2)
 #define AURORA_PAGE_NORMAL (1ULL << 3)
+#define AURORA_PAGE_DMA_STAGE (1ULL << 4)
 
 /* ---- Stage 1: per-owner page accounting ----
  * Owner id space: 0 = kernel / untracked, >0 = proc_id, <0 = reserved
@@ -78,6 +79,11 @@ AU_EXTERN AU_EXPORT uint64_t AuPmmngrAllocPages(uint32_t pages,
 AU_EXTERN AU_EXPORT bool AuPmmngrReleasePage(uint64_t physaddr);
 AU_EXTERN AU_EXPORT bool AuPmmngrReleasePages(uint64_t physaddr);
 AU_EXTERN AU_EXPORT bool AuPmmngrRetainPage(uint64_t physaddr);
+/* Borrow an aligned slice of a private, multi-page DMA_STAGE allocation.
+ * The owner must not reuse it until I/O completes. If reset does not
+ * stop DMA, keep the borrow so ReleasePages cannot recycle the frames. */
+AU_EXTERN AU_EXPORT uint64_t AuPmmngrPinDmaStage(const void* buffer, size_t bytes);
+AU_EXTERN AU_EXPORT void AuPmmngrUnpinDmaStage(uint64_t physaddr);
 AU_EXTERN AU_EXPORT uint16_t AuPmmngrPageRefcount(uint64_t physaddr);
 AU_EXTERN AU_EXPORT bool AuPmmngrSetBackingBlock(uint64_t physaddr, int64_t block);
 AU_EXTERN AU_EXPORT int64_t AuPmmngrGetBackingBlock(uint64_t physaddr);

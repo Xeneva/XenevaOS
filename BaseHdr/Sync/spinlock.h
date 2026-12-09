@@ -63,4 +63,19 @@ AU_EXTERN AU_EXPORT void AuAcquireSpinlock(Spinlock* lock);
 */
 AU_EXTERN AU_EXPORT void AuReleaseSpinlock(Spinlock* lock);
 
+/*
+* AuAcquireSpinlockIrqSave -- masks IRQs on this core, then acquires the
+* lock. Use it for any lock an interrupt handler can also take.
+* @param lock -- pointer to spinlock
+* @return saved interrupt state, hand it to AuReleaseSpinlockIrqRestore
+*/
+AU_EXTERN AU_EXPORT uint64_t AuAcquireSpinlockIrqSave(Spinlock* lock);
+
+/*
+* AuReleaseSpinlockIrqRestore -- releases the lock and restores interrupt state
+* @param lock -- pointer to spinlock
+* @param daif -- state returned by AuAcquireSpinlockIrqSave
+*/
+AU_EXTERN AU_EXPORT void AuReleaseSpinlockIrqRestore(Spinlock* lock, uint64_t daif);
+
 #endif

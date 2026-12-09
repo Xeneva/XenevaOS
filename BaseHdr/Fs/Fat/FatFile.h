@@ -67,7 +67,11 @@ extern void FatFileWriteDone(AuVFSNode* file);
 * @param file -- Pointer to file
 * @param size -- size in bytes
 */
+#if defined(ARCH_X64) && defined(__AU_KERNEL__)
+extern bool FatFileUpdateSize(AuVFSNode* fsys, AuVFSNode* file, size_t size);
+#else
 extern void FatFileUpdateSize(AuVFSNode* fsys, AuVFSNode* file, size_t size);
+#endif
 
 /*
 * FatFileGetParent -- Returns the parent directory file

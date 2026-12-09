@@ -50,6 +50,8 @@
 #define FS_FLAG_SOCKET				(1 << 9)  //temporary/freeable
 #define FS_FLAG_FILE_SYSTEM_GENERAL (1 << 10) //general file system
 #define FS_FLAG_CACHED				(1 << 11) //file is being cached
+#define FS_FLAG_REFRESHABLE			(1 << 12) //file->refresh is valid
+#define FS_FLAG_REVALIDATABLE		(1 << 13) //filesystem->revalidate is valid
 
 /** file modes */
 #define S_ISUID	  04000
@@ -74,6 +76,9 @@
 #define FILE_OPEN_READ_ONLY (1 << 1)
 #define FILE_OPEN_WRITE		(1 << 2)
 #define FILE_OPEN_CREAT		(1 << 3)
+
+/* Persist completed writes through the backing device; no argument. */
+#define FILE_IOCTL_SYNC		0x5901
 
 struct __VFS_NODE__;
 
@@ -102,6 +107,12 @@ typedef struct __VFS_NODE__* (*create_dir_callback)(struct __VFS_NODE__* node, c
 typedef struct __VFS_NODE__* (*create_file_callback)(struct __VFS_NODE__* node, char* filename);
 typedef int (*remove_dir_callback)(struct __VFS_NODE__* node, struct __VFS_NODE__* file);
 typedef int (*remove_file_callback)(struct __VFS_NODE__* node, struct __VFS_NODE__* file);
+/* close callback contract:
+ * - node->close(node, file): per-file close when called on a file node;
+ *   direct file close passes (file, file), teardown may pass NULL.
+ * - fsys->close(fsys, fsys): volume cleanup/invalidate used by vdisk
+ *   attach/detach; it must not free the filesystem node or its disk.
+ * Do not assume this callback only runs on file close. */
 typedef int (*close_callback)(struct __VFS_NODE__* node, struct __VFS_NODE__* file);
 typedef int (*iocontrol_callback)(struct __VFS_NODE__* file, int code, void* arg);
 typedef struct __VFS_NODE__* (*opendir_callback)(struct __VFS_NODE__* fs, char* dirname);
@@ -118,6 +129,8 @@ typedef int (*poll_callback)(struct __VFS_NODE__* fs,
 							 struct __VFS_NODE__* file,
 							 AuPollTable* table);
 typedef int (*setattr_callback)(struct __VFS_NODE__* fs, struct __VFS_NODE__* file);
+typedef int (*refresh_callback)(struct __VFS_NODE__* fs, struct __VFS_NODE__* file);
+typedef int (*revalidate_callback)(struct __VFS_NODE__* fs);
 
 //#pragma pack(push,1)
 typedef struct __VFS_NODE__ {
@@ -155,6 +168,11 @@ typedef struct __VFS_NODE__ {
 	iocontrol_callback iocontrol;
 	poll_callback poll;
 	setattr_callback setattr;
+	refresh_callback refresh;
+	revalidate_callback revalidate;
+	uint32_t write_chunk;	/* preferred contiguous staging size; 0 = one page */
+	size_t (*read_user)(struct __VFS_NODE__* fs, struct __VFS_NODE__* file,
+						void* dst, size_t length); /* optional fault-aware syscall read */
 } AuVFSNode;
 //#pragma pack(pop)
 
@@ -202,8 +220,23 @@ extern void AuVFSInitialise();
 /**
  * @brief AuVFSReserveMountPointLetter -- reserve a letter to
  * mount a file system
+ * @param out -- caller-owned two-byte buffer for the letter and NUL
+ * @return 1 on success, 0 when all 26 letters are reserved
  */
-extern char* AuVFSReserveMountPointLetter();
+extern int AuVFSReserveMountPointLetter(char out[2]);
+
+/**
+ * @brief AuVFSReleaseMountPointLetter -- release a letter after a failed
+ * mount or permanent detachment of the filesystem that owns it
+ * @param letter -- the reserved one-letter mount point ('a'..'z')
+ */
+extern void AuVFSReleaseMountPointLetter(char letter);
+
+/**
+ * @brief AuVFSCommitMountPointLetter -- mark a reserved letter as mounted
+ * @param letter -- the reserved one-letter mount point ('a'..'z')
+ */
+extern void AuVFSCommitMountPointLetter(char letter);
 
 /**
 * @brief AuVFSOpen -- Opens a file
@@ -226,7 +259,7 @@ AU_EXTERN AU_EXPORT int AuVFSNodeIOControl(AuVFSNode* node, int code, void* arg)
  * vfs list
  * @param node -- file system node to add
  */
-AU_EXTERN AU_EXPORT void AuVFSAddFileSystem(AuVFSNode* node);
+AU_EXTERN AU_EXPORT int AuVFSAddFileSystem(AuVFSNode* node);
 
 /**
  * @brief AuVFSRemoveFileSystem -- detaches a file system from the
@@ -313,7 +346,7 @@ extern int AuVFSRemoveDir(AuVFSNode* fsys, AuVFSNode* file);
  * @param buffer -- buffer to write
  * @param length -- length of the data
  */
-AU_EXTERN AU_EXPORT void
+AU_EXTERN AU_EXPORT size_t
 AuVFSNodeWrite(AuVFSNode* node, AuVFSNode* file, uint64_t* buffer, uint32_t length);
 
 /**

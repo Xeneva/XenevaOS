@@ -218,6 +218,7 @@ typedef struct _usb_dev_ {
 	int (*poll_wait)(_usb_dev_* dev, int wait_type);
 	usb_drv_entry ClassEntry;
 	usb_drv_unload ClassUnload;
+	void (*quarantine_dma)(_usb_dev_* dev, uint64_t phys);
 }AuUSBDevice;
 #pragma pack(pop)
 

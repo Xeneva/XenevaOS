@@ -196,8 +196,11 @@ void XHCISendCmdOtherEP(XHCISlot* slot, uint8_t endp_num, uint32_t param1, uint3
 * @param status -- status of TRB
 * @param ctrl -- control for TRB
 */
-void XHCISendCmdToHost(XHCIDevice* dev, uint32_t param1, uint32_t param2, uint32_t status, uint32_t ctrl) {
+Spinlock xhciEventLock;
 
+uint64_t XHCISendCmdToHost(XHCIDevice* dev, uint32_t param1, uint32_t param2, uint32_t status, uint32_t ctrl) {
+	uint64_t irq = AuAcquireSpinlockIrqSave(&xhciEventLock);
+	unsigned command_index = dev->cmd_ring_index;
 	ctrl &= ~1;
 	ctrl |= dev->cmd_ring_cycle;
 	dev->cmd_ring[dev->cmd_ring_index].trb_param_1 = param1;
@@ -214,6 +217,11 @@ void XHCISendCmdToHost(XHCIDevice* dev, uint32_t param1, uint32_t param2, uint32
 		}
 		dev->cmd_ring_index = 0;
 	}
+	const uint64_t command = dev->cmd_ring_phys + (uint64_t)command_index * sizeof(xhci_trb_t);
+	dev->command_trb = command;
+	dev->command_pending = true;
+	AuReleaseSpinlockIrqRestore(&xhciEventLock, irq);
+	return command;
 }
 
 /*
@@ -244,25 +252,100 @@ void XHCIRingDoorbellSlot(XHCIDevice* dev, uint8_t slot, uint32_t endpoint) {
 * @param trb_type -- type of trb to look
 * @return trb_event_index -- index of the trb on event_ring_segment
 */
-int XHCIPollEvent(XHCIDevice* usb_device, int trb_type) {
+static void XHCIEventConsume(XHCIDevice* dev, unsigned at) {
+	unsigned head = dev->event_queue_head;
+	unsigned tail = dev->event_queue_tail;
+	dev->event_queue[at].used = 1;
+	while (head != tail && dev->event_queue[head].used) {
+		dev->event_queue[head].used = 0;
+		head = (head + 1) % XHCI_EVENT_QUEUE_MAX;
+	}
+	dev->event_queue_head = head;
+}
+
+static int XHCIPollEventForSlot(XHCIDevice* usb_device, int trb_type,
+								void** slot_ref,
+								uint64_t command = 0, xhci_trb_t* completion = NULL) {
 	int timeout = 1000;
 	for (;;) {
-		if (usb_device->event_available && usb_device->poll_return_trb_type == trb_type) {
-			usb_device->event_available = false;
-
-			///* here we need a delay, while using VirtualBox */
-			x86_64_udelay(100);
-
-			int idx = usb_device->trb_event_index;
-			usb_device->trb_event_index = -1;
-			usb_device->poll_return_trb_type = -1;
-			return idx;
+		/* Polling callers may run with IRQ delivery masked.  Drain the
+		 * controller ring here so an exact wait cannot time out solely
+		 * because the ISR could not run. */
+		uint64_t irq = AuAcquireSpinlockIrqSave(&xhciEventLock);
+		XHCISlot* expected_slot = slot_ref ? (XHCISlot*)*slot_ref : NULL;
+		if (slot_ref && (!expected_slot || expected_slot->disconnecting)) {
+			AuReleaseSpinlockIrqRestore(&xhciEventLock, irq);
+			return -1;
 		}
+		const bool bulk = trb_type == TRB_EVENT_TRANSFER &&
+			expected_slot && expected_slot->classC == 8;
+		XHCIHandleEventInterrupt();
+		unsigned head = usb_device->event_queue_head;
+		unsigned tail = usb_device->event_queue_tail;
+		unsigned i = head;
+		while (i != tail) {
+			XHCIEventRecord rec = usb_device->event_queue[i];
+			bool match;
+			if (rec.used) {
+				i = (i + 1) % XHCI_EVENT_QUEUE_MAX;
+				continue;
+			}
+			match = ((rec.trb.trb_control >> 10) & 0x3f) == (uint32_t)trb_type;
+			if (match && trb_type == TRB_EVENT_CMD_COMPLETION) {
+				uint64_t ptr = (uint64_t)rec.trb.trb_param_1 |
+					((uint64_t)rec.trb.trb_param_2 << 32);
+				match = command ? ptr == command :
+					usb_device->command_pending && ptr == usb_device->command_trb;
+			}
+			if (match && trb_type == TRB_EVENT_TRANSFER) {
+				uint64_t ptr = (uint64_t)rec.trb.trb_param_1 |
+					((uint64_t)rec.trb.trb_param_2 << 32);
+				uint8_t slot = (uint8_t)(rec.trb.trb_control >> 24);
+				uint8_t dci = (rec.trb.trb_control >> 16) & 0x1f;
+				match = bulk
+					? expected_slot && expected_slot->transfer_pending &&
+					  ptr == expected_slot->transfer_trb && slot == expected_slot->slot_id &&
+					  dci == expected_slot->transfer_dci
+					: dci == 1 && (!expected_slot || slot == expected_slot->slot_id);
+			}
+			if (match) {
+				XHCIEventConsume(usb_device, i);
+				if (trb_type == TRB_EVENT_CMD_COMPLETION &&
+					(!command || command == usb_device->command_trb))
+					usb_device->command_pending = false;
+				if (bulk)
+					expected_slot->transfer_pending = false;
+				if (completion)
+					*completion = rec.trb;
+				AuReleaseSpinlockIrqRestore(&xhciEventLock, irq);
+				/* BOT phases demand a complete TD, not a short packet or stall. */
+				if (bulk && ((rec.trb.trb_status >> 24) != 1 ||
+					(rec.trb.trb_status & 0xffffff)))
+					return -1;
+				return rec.ring_index;
+			}
+			i = (i + 1) % XHCI_EVENT_QUEUE_MAX;
+		}
+		AuReleaseSpinlockIrqRestore(&xhciEventLock, irq);
 		if (timeout <= 0)
 			break;
 		x86_64_udelay(100);
 		timeout--;
 	}
+	return -1;
+}
 
-	return -1; //trb_event_index;
+int XHCIPollEvent(XHCIDevice* usb_device, int trb_type) {
+	return XHCIPollEventForSlot(usb_device, trb_type, NULL);
+}
+
+int XHCIPollDeviceEvent(XHCIDevice* usb_device, int trb_type, void** slot_ref) {
+	return XHCIPollEventForSlot(usb_device, trb_type, slot_ref);
+}
+
+bool XHCIWaitDisableSlot(XHCIDevice* dev, uint64_t command, uint8_t slot) {
+	xhci_trb_t event;
+	return command && XHCIPollEventForSlot(dev, TRB_EVENT_CMD_COMPLETION,
+		NULL, command, &event) >= 0 &&
+		(event.trb_control >> 24) == slot && (event.trb_status >> 24) == 1;
 }
