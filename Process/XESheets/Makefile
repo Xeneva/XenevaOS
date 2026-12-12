@@ -10,7 +10,7 @@ CROSS_COMPILE ?= aarch64-linux-gnu-
 
 INCLUDES = -I../../Libs/XEClib/includes -I../../Libs/XEClib/includes/c++ -I../../BaseHdr -I../../Libs/Chitralekha -I../../Ports/freetype2/include
 
-CPP_SRCS = main.cpp sheet_model.cpp sheet_eval.cpp sheet_fs.cpp sheet_grid.cpp sheet_ui.cpp
+CPP_SRCS = main.cpp sheet_model.cpp sheet_eval.cpp sheet_fs.cpp sheet_grid.cpp sheet_ui.cpp sheet_chart.cpp
 S_SRCS = crt_arm64.s
 
 OBJDIR = obj$(XE_OBJSUFFIX)

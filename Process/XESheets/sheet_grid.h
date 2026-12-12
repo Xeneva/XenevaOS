@@ -36,7 +36,7 @@ typedef struct _SheetGridWidget {
     SheetWorkbook* workbook;
     ChFont* font;
 
-    /* Selection state */
+    /* Range selection */
     int activeCol;
     int activeRow;
     int anchorCol;
@@ -44,9 +44,45 @@ typedef struct _SheetGridWidget {
     SheetRange selRange;
     bool isRangeSelecting;
 
+    /* Column / Row drag resizing */
+    bool isResizingCol;
+    int resizingColIdx;
+    int resizeStartX;
+    int resizeStartW;
+    bool isResizingRow;
+    int resizingRowIdx;
+    int resizeStartY;
+    int resizeStartH;
+
+    /* Interactive Fill Handle drag */
+    bool isFillDragging;
+    int fillEndCol;
+    int fillEndRow;
+
+    /* Column divider double-click auto-fit */
+    size_t lastDivClickTick;
+    int lastDivCol;
+
+    /* Right-click callback (for context menu in Phase 5) */
+    void (*OnRightClick)(struct _SheetGridWidget* grid, ChWindow* win, int screenX, int screenY);
+    /* Formula pointing callback (inserts clicked cell/range into formula) */
+    bool (*OnFormulaPoint)(struct _SheetGridWidget* grid, ChWindow* win, int startCol, int startRow, int endCol, int endRow);
+    /* Pre-mouse filter (returns true if an overlay menu/popup owns this coordinate) */
+    bool (*OnPreMouse)(struct _SheetGridWidget* grid, ChWindow* win, int screenX, int screenY);
+    /* Header right-click callback (isCol=true for col header, false for row header) */
+    void (*OnHeaderRightClick)(struct _SheetGridWidget* grid, ChWindow* win, bool isCol, int index, int screenX, int screenY);
+    /* Data validation dropdown click callback */
+    bool (*OnValidationClick)(struct _SheetGridWidget* grid, ChWindow* win, int col, int row);
+    /* Active formula expression query (for color-coded range highlights while editing) */
+    const char* (*OnGetFormulaExpr)(struct _SheetGridWidget* grid);
+
     /* Viewport scroll */
     int scrollCol;
     int scrollRow;
+
+    /* View & Auditing toggles */
+    bool showFormulas;
+    bool tracePrecedents;
 
     /* In-cell editing */
     bool isEditing;
@@ -79,8 +115,23 @@ void SheetGridScrollToActive(SheetGridWidget* grid);
 /* Repaint grid widget onto canvas and update window surface */
 void SheetGridRepaint(SheetGridWidget* grid, ChWindow* win);
 
+/* Get window-relative bounding rect of the active cell */
+void SheetGridGetActiveCellRect(SheetGridWidget* grid, int* outX, int* outY, int* outW, int* outH);
+
 /* Ultra-fast 60 FPS in-cell editing repaint: repaints only active cell dirty rect */
 void SheetGridRepaintActiveCell(SheetGridWidget* grid, ChWindow* win);
+
+/* Repaint only a single cell (and optional active border), used for fast localized navigation */
+void SheetGridRepaintCell(SheetGridWidget* grid, ChWindow* win, int col, int row);
+
+/* Scroll grid viewport by delta cols/rows (returns true if scroll changed) */
+bool SheetGridScrollBy(SheetGridWidget* grid, ChWindow* win, int dCol, int dRow, bool repaint);
+
+/* Copy, Cut, Paste operations on active selection */
+void SheetGridCopySelection(SheetGridWidget* grid);
+void SheetGridCutSelection(SheetGridWidget* grid, ChWindow* win);
+void SheetGridPasteSelection(SheetGridWidget* grid, ChWindow* win, bool valuesOnly);
+void SheetGridAutoFitCol(SheetGridWidget* grid, int col);
 
 /* Safe window update helper ensuring compositor dirty flags are preserved */
 static inline void SheetWindowUpdate(ChWindow* win, int x, int y, int w, int h, bool updateEntire) {

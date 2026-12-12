@@ -28,31 +28,44 @@ ChFont* g_AppFont = NULL;
 
 static void SheetsClose(ChWindow* win, ChWinGlobalControl* ctl) {
 	(void)ctl;
-	if (g_SheetUI.workbook.isDirty) {
-		SheetFSExportCSV(&g_SheetUI.workbook, "/sheet/SHEET1.CSV");
+	if (!SheetUIConfirmClose(&g_SheetUI)) {
+		return;
 	}
+	SheetModelFreeHistory();
+	SheetModelDestroy(&g_SheetUI.workbook);
 	ChWindowCloseWindow(win);
 }
 
 static bool g_ShiftHeld = false;
+static bool g_CtrlHeld = false;
+static bool g_AltHeld = false;
+static int g_PendingScrollDelta = 0;
 
 static void WindowHandleMessage(PostEvent* e) {
 	switch (e->type) {
 	case DEODHAI_REPLY_MOUSE_EVENT: {
 		int handle = e->dword4;
-		if (e->dword3 != 0) {
-			_KePrint("[XESheets] Mouse click: x=%d y=%d btn=%d handle=%d\n",
-					 e->dword,
-					 e->dword2,
-					 e->dword3,
-					 handle);
-		}
+		int btn = e->dword3;
 		if (e->dword5 == WINDOW_HANDLE_TYPE_NORMAL) {
-			ChWindow* mouseWin = ChGetWindowByHandle(g_MainWin, handle);
-			ChWindowHandleMouse(mouseWin, e->dword, e->dword2, e->dword3);
+			if (btn == DEODHAI_MOUSE_MSG_SCROLL_UP) {
+				g_PendingScrollDelta -= 2;
+			} else if (btn == DEODHAI_MOUSE_MSG_SCROLL_DOWN) {
+				g_PendingScrollDelta += 2;
+			} else {
+				if (g_PendingScrollDelta != 0 && g_SheetUI.grid) {
+					if (g_ShiftHeld || ChitralekhaKeyGetShift()) {
+						SheetGridScrollBy(g_SheetUI.grid, g_MainWin, g_PendingScrollDelta, 0, true);
+					} else {
+						SheetGridScrollBy(g_SheetUI.grid, g_MainWin, 0, g_PendingScrollDelta, true);
+					}
+					g_PendingScrollDelta = 0;
+				}
+				ChWindow* mouseWin = ChGetWindowByHandle(g_MainWin, handle);
+				ChWindowHandleMouse(mouseWin, e->dword, e->dword2, btn);
+			}
 		} else if (e->dword5 == WINDOW_HANDLE_TYPE_POPUP) {
 			ChWindow* pw = ChGetPopupWindowByHandle(g_MainWin, handle);
-			ChPopupWindowHandleMouse(pw, e->dword, e->dword2, e->dword3);
+			ChPopupWindowHandleMouse(pw, e->dword, e->dword2, btn);
 		}
 		memset(e, 0, sizeof(PostEvent));
 		break;
@@ -72,8 +85,20 @@ static void WindowHandleMessage(PostEvent* e) {
 			ChitralekhaKeySetShift(false);
 			memset(e, 0, sizeof(PostEvent));
 			break;
-		} else if (code == 29 || code == 56 || code == 157 || code == 184) {
-			/* Ctrl / Alt press and release -> ignore modifier-only events */
+		} else if (code == 29 || code == 0xE01D) {
+			g_CtrlHeld = true;
+			memset(e, 0, sizeof(PostEvent));
+			break;
+		} else if (code == 157 || code == 0xE09D) {
+			g_CtrlHeld = false;
+			memset(e, 0, sizeof(PostEvent));
+			break;
+		} else if (code == 56 || code == 0xE038) {
+			g_AltHeld = true;
+			memset(e, 0, sizeof(PostEvent));
+			break;
+		} else if (code == 184 || code == 0xE0B8) {
+			g_AltHeld = false;
 			memset(e, 0, sizeof(PostEvent));
 			break;
 		}
@@ -271,7 +296,11 @@ static void WindowHandleMessage(PostEvent* e) {
 			}
 		}
 
-		SheetUIHandleKey(&g_SheetUI, code, c);
+		if (g_AltHeld && c == '=') {
+			SheetUITriggerAutoSum(&g_SheetUI);
+		} else {
+			SheetUIHandleKey(&g_SheetUI, code, c, g_CtrlHeld);
+		}
 		memset(e, 0, sizeof(PostEvent));
 		break;
 	}
@@ -324,6 +353,19 @@ int main(int argc, char* argv[]) {
 	/* Initialize full spreadsheet UI */
 	SheetUIInit(&g_SheetUI, g_MainWin, g_AppFont);
 
+	/* Open file passed via command line (e.g. from File Manager in argv[0] or Terminal in argv[1]) */
+	const char* launchFile = NULL;
+	if (argc > 1 && argv[1] && argv[1][0] != '\0') launchFile = argv[1];
+	else if (argc >= 1 && argv[0] && argv[0][0] == '/' && !strstr(argv[0], ".exe")) launchFile = argv[0];
+	if (launchFile) {
+		if (SheetFSLoadWorkbook(&g_SheetUI.workbook, launchFile)) {
+			char msg[80];
+			snprintf(msg, sizeof(msg), "Loaded %s", g_SheetUI.workbook.filepath);
+			SheetUISetStatus(&g_SheetUI, msg);
+			SheetUISyncSelection(&g_SheetUI);
+		}
+	}
+
 	/* Initial paint */
 	ChWindowPaint(g_MainWin);
 
@@ -333,11 +375,19 @@ int main(int argc, char* argv[]) {
 	/* Setup recovery jump buffer */
 	setjmp(g_MainWin->jump);
 
-	/* Event Loop */
+	/* Event Loop with scroll coalescing */
 	while (1) {
 		int err = _KeFileIoControl(g_App->postboxfd, POSTBOX_GET_EVENT, &e);
 		WindowHandleMessage(&e);
 		if (err == POSTBOX_NO_EVENT) {
+			if (g_PendingScrollDelta != 0 && g_SheetUI.grid) {
+				if (g_ShiftHeld || ChitralekhaKeyGetShift()) {
+					SheetGridScrollBy(g_SheetUI.grid, g_MainWin, g_PendingScrollDelta, 0, true);
+				} else {
+					SheetGridScrollBy(g_SheetUI.grid, g_MainWin, 0, g_PendingScrollDelta, true);
+				}
+				g_PendingScrollDelta = 0;
+			}
 			_KePauseThread();
 		}
 	}
