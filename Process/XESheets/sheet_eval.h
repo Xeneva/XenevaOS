@@ -29,11 +29,37 @@ void SheetEvaluateCell(SheetTab* tab, int row, int col);
 /* Evaluate all cells in the sheet tab with dependency resolution & cycle detection */
 void SheetEvaluateAll(SheetTab* tab);
 
+/* Evaluate all tabs in workbook (enables cross-sheet refs like Sheet2!A1) */
+void SheetEvaluateWorkbook(SheetWorkbook* wb);
+
 /* Format numeric value into human-readable spreadsheet string */
 void SheetFormatNumber(double val, char* buf, int maxLen);
+void SheetFormatCellValue(double val, uint8_t numFmt, char* buf, int maxLen);
+void SheetFormatCellValueEx(double val, uint8_t numFmt, uint8_t decPlaces, char* buf, int maxLen);
 
 /* Compute range statistics (SUM, AVG, MIN, MAX, COUNT) for selected cells */
 void SheetComputeStats(SheetTab* tab, const SheetRange* range, SheetStats* outStats);
+
+/* Shared DRY formula reference rewriter:
+ * structural=false: relative shift by (dCol, dRow), respecting '$' locks.
+ * structural=true: insert/delete at (atCol/atRow) with delta (+1/-1), updating all refs. */
+void SheetRewriteFormulaRefs(const char* src, char* dst, int dstMax,
+                             int dCol, int dRow, bool structural, int atCol, int atRow);
+
+/* Query registered formula function names & syntax hints */
+int SheetGetFuncCount(void);
+const char* SheetGetFuncName(int index);
+const char* SheetGetFuncSignature(const char* name);
+
+/* Toggle $A$1 / A$1 / $A1 / A1 on reference token at cursor (F4 shortcut) */
+bool SheetToggleAbsRefAtCursor(char* buf, int cap, int* cursor);
+
+/* Extract cell/range references from formula expression for visual highlighting */
+int SheetExtractFormulaRefs(const char* expr, SheetRange* outRanges, int maxRanges);
+
+/* Phase C: Goal Seek solver (secant + bisection) */
+bool SheetEvalGoalSeek(SheetWorkbook* wb, int targetCol, int targetRow,
+                       double targetVal, int inputCol, int inputRow);
 
 #ifdef __cplusplus
 }

@@ -18,6 +18,19 @@ bool SheetFSExportCSV(SheetWorkbook* wb, const char* filepath);
 /* Import CSV file into active tab following RFC 4180 */
 bool SheetFSImportCSV(SheetWorkbook* wb, const char* filepath);
 
+/* Native multi-tab .xes workbook persistence */
+bool SheetFSExportXES(SheetWorkbook* wb, const char* filepath);
+bool SheetFSImportXES(SheetWorkbook* wb, const char* filepath);
+
+/* Format-auto-dispatching Save / Load (.xes or .csv) */
+bool SheetFSSaveWorkbook(SheetWorkbook* wb, const char* filepath);
+bool SheetFSLoadWorkbook(SheetWorkbook* wb, const char* filepath);
+
+/* Phase D: Export active tab to formatted HTML, Markdown, or PDF 1.4 */
+bool SheetFSExportHTML(SheetWorkbook* wb, const char* filepath);
+bool SheetFSExportMarkdown(SheetWorkbook* wb, const char* filepath);
+bool SheetFSExportPDF(SheetWorkbook* wb, const char* filepath);
+
 #ifdef __cplusplus
 }
 #endif

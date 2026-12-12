@@ -97,6 +97,16 @@ void ExtensionManagerSpawn(ChListItem* li) {
 	} else if (VerifyDocExtension(li->itemText, ".MP3") ||
 			   VerifyDocExtension(li->itemText, ".mp3")) {
 		_KePrint("Launching Accent for %s \r\n", li->itemText);
+	} else if (VerifyDocExtension(li->itemText, ".PDF") ||
+			   VerifyDocExtension(li->itemText, ".pdf")) {
+		_KePrint("Launching PDFViewer for %s \r\n", li->itemText);
+		ExtensionManagerLaunch("pdfview", "/pdfview.exe", li->itemText);
+	} else if (VerifyDocExtension(li->itemText, ".XES") ||
+			   VerifyDocExtension(li->itemText, ".xes") ||
+			   VerifyDocExtension(li->itemText, ".CSV") ||
+			   VerifyDocExtension(li->itemText, ".csv")) {
+		_KePrint("Launching XESheets for %s \r\n", li->itemText);
+		ExtensionManagerLaunch("xesheets", "/xesheets.exe", li->itemText);
 	} else if (VerifyDocExtension(li->itemText, ".EXE") ||
 			   VerifyDocExtension(li->itemText, ".exe")) {
 		char* path = FileManagerGetCurrentPath();
