@@ -86,10 +86,10 @@ uint64_t __search_fixup_table(uint64_t fault_pc) {
 #else
 #define USER_LD(dstreg, uptr, faillabel)                                                           \
 	__asm__ volatile goto("1: ldtrb %w0, [%1]\n"                                                   \
-						  " .pushsection .rdata$exM,\"a\"\n"                                       \
+						  " .section .rdata$exM,\"dr\"\n"                                          \
 						  ".align 3\n"                                                             \
 						  ".quad 1b, %l[" #faillabel "]\n"                                         \
-						  " .popsection\n"                                                         \
+						  " .text\n"                                                               \
 						  : "=&r"(dstreg)                                                          \
 						  : "r"(uptr)                                                              \
 						  : "memory"                                                               \
@@ -97,10 +97,10 @@ uint64_t __search_fixup_table(uint64_t fault_pc) {
 
 #define USER_ST(srcreg, uptr, faillabel)                                                           \
 	__asm__ volatile goto("1: sttrb %w0, [%1]\n"                                                   \
-						  ".pushsection .rdata$exM,\"a\"\n"                                        \
+						  ".section .rdata$exM,\"dr\"\n"                                           \
 						  ".align 3\n"                                                             \
 						  ".quad 1b, %l[" #faillabel "]\n"                                         \
-						  ".popsection\n" ::"r"(srcreg),                                           \
+						  ".text\n" ::"r"(srcreg),                                                 \
 						  "r"(uptr)                                                                \
 						  : "memory"                                                               \
 						  : faillabel)
@@ -108,10 +108,10 @@ uint64_t __search_fixup_table(uint64_t fault_pc) {
 /* 64 bit unprivileged store: same fixup contract as USER_ST */
 #define USER_ST64(srcreg, uptr, faillabel)                                                         \
 	__asm__ volatile goto("1: sttr %x0, [%1]\n"                                                    \
-						  ".pushsection .rdata$exM,\"a\"\n"                                        \
+						  ".section .rdata$exM,\"dr\"\n"                                           \
 						  ".align 3\n"                                                             \
 						  ".quad 1b, %l[" #faillabel "]\n"                                         \
-						  ".popsection\n" ::"r"(srcreg),                                           \
+						  ".text\n" ::"r"(srcreg),                                                 \
 						  "r"(uptr)                                                                \
 						  : "memory"                                                               \
 						  : faillabel)

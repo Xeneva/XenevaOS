@@ -587,6 +587,22 @@ static int FilesOpenImage(const char* filename) {
 	return pid > 0;
 }
 
+static int FilesOpenPdf(const char* filename) {
+	char* argv[1] = {(char*)filename};
+	int pid = _KeCreateProcess(0, (char*)"pdfview");
+	if (pid > 0)
+		_KeProcessLoadExec(pid, (char*)"/pdfview.exe", 1, argv);
+	return pid > 0;
+}
+
+static int FilesOpenSheet(const char* filename) {
+	char* argv[1] = {(char*)filename};
+	int pid = _KeCreateProcess(0, (char*)"xesheets");
+	if (pid > 0)
+		_KeProcessLoadExec(pid, (char*)"/xesheets.exe", 1, argv);
+	return pid > 0;
+}
+
 /* one table drives the kind label, the icon and the opener */
 static const FilesExtInfo g_extTable[] = {
 	{"exe", KIND_APP, FilesOpenExe},
@@ -599,6 +615,9 @@ static const FilesExtInfo g_extTable[] = {
 	{"wav", KIND_AUDIO, FilesOpenAudio},
 	{"mp3", KIND_AUDIO, FilesOpenAudio},
 	{"mp4", KIND_VIDEO, NULL},
+	{"pdf", KIND_DOCUMENT, FilesOpenPdf},
+	{"xes", KIND_DOCUMENT, FilesOpenSheet},
+	{"csv", KIND_DOCUMENT, FilesOpenSheet},
 	{"txt", KIND_TEXT, NULL},
 	{"cnf", KIND_TEXT, NULL},
 	{"conf", KIND_TEXT, NULL},
