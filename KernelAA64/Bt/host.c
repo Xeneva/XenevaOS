@@ -136,7 +136,7 @@ static int h4_on;
  * UART1 answers HCI_RESET we use the real controller, else mock.
  */
 #ifdef __TARGET_BOARD_QEMU_VIRT__
-#define BT_UART1_PHYS 0x09040000u
+#define BT_UART1_PHYS 0u
 #else
 #define BT_UART1_PHYS 0u
 #endif
