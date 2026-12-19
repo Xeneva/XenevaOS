@@ -151,8 +151,8 @@ void NVMeCacheCleanInvalidate(const void* p, uint64_t len) {
 }
 #endif
 
-static inline uint64_t ctrl_lock(NVMeCtrl* c) { return AuAcquireSpinlockIrqSave(c->lock); }
-static inline void ctrl_unlock(NVMeCtrl* c, uint64_t d) { AuReleaseSpinlockIrqRestore(c->lock, d); }
+static inline uint64_t ctrl_lock(NVMeCtrl* c) { AuAcquireSpinlock(c->lock); return 0; }
+static inline void ctrl_unlock(NVMeCtrl* c, uint64_t d) { (void)d; AuReleaseSpinlock(c->lock); }
 
 /* one uncached page for a queue, zeroed */
 static bool alloc_queue_page(uint64_t* phys, void** virt) {
