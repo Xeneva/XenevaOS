@@ -121,7 +121,6 @@ void XEPmmngrFree(paddr_t addr) {
  * XEPmmngrList -- list all available physical block
  */
 void XEPmmngrList() {
-	int i = 10;
 	while (allocatedCount) {
 		uint64_t addr = *allocatedPtr--;
 		XEGuiPrint("Address -> %x \n", addr);
