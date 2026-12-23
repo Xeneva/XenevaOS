@@ -297,7 +297,5 @@ static inline uint32_t div_round_closest_u32(uint32_t x, uint32_t divisor) {
 
 #define CLAMP(val, lo, hi)  ((val) < (lo) ? (lo) : ((val) > (hi) ? (hi) : (val)))
 
-#define ABS(x) ((x) < 0 ? -(x) : (x))
-
 #define div64_ul(dividend, divisor)   ((uint64_t)(dividend) / (unsigned long)(divisor))
 #endif
