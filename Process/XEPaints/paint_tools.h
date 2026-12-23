@@ -9,6 +9,8 @@ void PaintSetPixel(uint32_t* buffer, int bufW, int bufH, int x, int y, uint32_t 
 uint32_t PaintGetPixel(const uint32_t* buffer, int bufW, int bufH, int x, int y);
 
 void PaintStampDisc(uint32_t* buffer, int bufW, int bufH, int cx, int cy, int radius, uint32_t color);
+void PaintStampSoftDisc(uint32_t* buffer, int bufW, int bufH, int cx, int cy, int radius, uint32_t color);
+void PaintDrawSoftBrushLine(uint32_t* buffer, int bufW, int bufH, int x0, int y0, int x1, int y1, int strokeWidth, uint32_t color);
 void PaintStampSquare(uint32_t* buffer, int bufW, int bufH, int cx, int cy, int size, uint32_t color);
 
 void PaintEraseLine(uint32_t* buffer, int bufW, int bufH,

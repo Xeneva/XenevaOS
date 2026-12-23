@@ -147,11 +147,9 @@ static void _ToolBtnMouse(ChWidget* wid, ChWindow* win, int x, int y, int button
         wid->clicked = true;
     } else if (button == 0) {
         if (wid->clicked && s_canvas) {
-            if (btn->tool != TOOL_EYEDROPPER) {
-                s_canvas->previousTool = btn->tool;
-            }
-            s_canvas->currentTool = btn->tool;
+            PaintCanvasSelectTool(s_canvas, btn->tool);
             PaintUIRefreshTools(win);
+            PaintUIRefreshSizes(win);
             PaintUIRefreshStatus(win);
         }
         wid->clicked = false;
@@ -187,6 +185,7 @@ static void _SizeBtnMouse(ChWidget* wid, ChWindow* win, int x, int y, int button
     } else if (button == 0) {
         if (wid->clicked && s_canvas) {
             s_canvas->strokeWidth = btn->size;
+            PaintCanvasSaveToolState(s_canvas);
             PaintUIRefreshSizes(win);
             PaintUIRefreshStatus(win);
         }
@@ -335,6 +334,7 @@ static void _BottomBarMouse(ChWidget* wid, ChWindow* win, int x, int y, int butt
                         } else {
                             s_canvas->secondaryColor = PRESET_PALETTE[idx];
                         }
+                        PaintCanvasSaveToolState(s_canvas);
                         PaintUIRefreshStatus(win);
                     }
                 }

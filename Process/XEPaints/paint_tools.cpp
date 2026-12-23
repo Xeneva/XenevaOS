@@ -41,6 +41,67 @@ void PaintStampDisc(uint32_t* buffer, int bufW, int bufH, int cx, int cy, int ra
     }
 }
 
+void PaintStampSoftDisc(uint32_t* buffer, int bufW, int bufH, int cx, int cy, int radius, uint32_t color) {
+    if (radius <= 0) {
+        PaintSetPixel(buffer, bufW, bufH, cx, cy, color);
+        return;
+    }
+    int r2 = radius * radius;
+    int yMin = (cy - radius < 0) ? 0 : cy - radius;
+    int yMax = (cy + radius >= bufH) ? bufH - 1 : cy + radius;
+    uint32_t fgR = (color >> 16) & 0xFF;
+    uint32_t fgG = (color >> 8) & 0xFF;
+    uint32_t fgB = color & 0xFF;
+    for (int y = yMin; y <= yMax; ++y) {
+        int dy = y - cy;
+        int dy2 = dy * dy;
+        int xMin = (cx - radius < 0) ? 0 : cx - radius;
+        int xMax = (cx + radius >= bufW) ? bufW - 1 : cx + radius;
+        uint32_t* row = buffer + (y * bufW);
+        for (int x = xMin; x <= xMax; ++x) {
+            int dx = x - cx;
+            int d2 = dx * dx + dy2;
+            if (d2 > r2) continue;
+            // Quadratic radial falloff: 100% at center, 0% at rim
+            int alpha = (255 * (r2 - d2)) / r2;
+            if (alpha > 200) alpha = 200; // cap per-stamp so strokes layer softly
+            if (alpha <= 0) continue;
+            int inv = 255 - alpha;
+            uint32_t bg = row[x];
+            uint32_t bgR = (bg >> 16) & 0xFF;
+            uint32_t bgG = (bg >> 8) & 0xFF;
+            uint32_t bgB = bg & 0xFF;
+            uint32_t outR = (fgR * alpha + bgR * inv) / 255;
+            uint32_t outG = (fgG * alpha + bgG * inv) / 255;
+            uint32_t outB = (fgB * alpha + bgB * inv) / 255;
+            row[x] = 0xFF000000 | (outR << 16) | (outG << 8) | outB;
+        }
+    }
+}
+
+void PaintDrawSoftBrushLine(uint32_t* buffer, int bufW, int bufH,
+                            int x0, int y0, int x1, int y1,
+                            int strokeWidth, uint32_t color) {
+    int r = (strokeWidth / 2) + 1;
+    int dx = (x1 >= x0) ? (x1 - x0) : (x0 - x1);
+    int dy = (y1 >= y0) ? (y1 - y0) : (y0 - y1);
+    int sx = (x0 < x1) ? 1 : -1;
+    int sy = (y0 < y1) ? 1 : -1;
+    int err = dx - dy;
+    int step = 0;
+    int spacing = (r > 3) ? (r / 2) : 1;
+    while (1) {
+        if (step % spacing == 0 || (x0 == x1 && y0 == y1)) {
+            PaintStampSoftDisc(buffer, bufW, bufH, x0, y0, r, color);
+        }
+        if (x0 == x1 && y0 == y1) break;
+        step++;
+        int e2 = err * 2;
+        if (e2 > -dy) { err -= dy; x0 += sx; }
+        if (e2 < dx)  { err += dx; y0 += sy; }
+    }
+}
+
 void PaintStampSquare(uint32_t* buffer, int bufW, int bufH, int cx, int cy, int size, uint32_t color) {
     if (size <= 0) {
         PaintSetPixel(buffer, bufW, bufH, cx, cy, color);

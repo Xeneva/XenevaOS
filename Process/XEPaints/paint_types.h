@@ -41,6 +41,12 @@ struct PaintRect {
     int h;
 };
 
+struct ToolState {
+    int strokeWidth;
+    uint32_t primaryColor;
+    uint32_t secondaryColor;
+};
+
 #define COLOR_PALETTE_SIZE 24
 
 static const uint32_t PRESET_PALETTE[COLOR_PALETTE_SIZE] = {

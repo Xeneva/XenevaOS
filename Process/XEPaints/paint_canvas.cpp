@@ -181,15 +181,19 @@ static void _CanvasMouse(ChWidget* wid, ChWindow* win, int x, int y, int button)
 
             if (c->currentTool == TOOL_EYEDROPPER) {
                 uint32_t sampled = PaintGetPixel(c->buffer, wid->w, wid->h, cx, cy);
+                PaintTool target = (c->previousTool != TOOL_EYEDROPPER && c->previousTool >= 0 && c->previousTool < TOOL_COUNT)
+                    ? c->previousTool : TOOL_BRUSH;
+                PaintCanvasSelectTool(c, target);
                 if (button == 1) {
                     c->primaryColor = sampled;
                 } else {
                     c->secondaryColor = sampled;
                 }
-                c->currentTool = (c->previousTool != TOOL_EYEDROPPER) ? c->previousTool : TOOL_BRUSH;
+                PaintCanvasSaveToolState(c);
                 c->isDrawing = false;
                 win->focusedWidget = NULL;
                 PaintUIRefreshTools(win);
+                PaintUIRefreshSizes(win);
                 PaintUIRefreshStatus(win);
                 return;
             }
@@ -205,11 +209,16 @@ static void _CanvasMouse(ChWidget* wid, ChWindow* win, int x, int y, int button)
             }
 
             if (c->currentTool == TOOL_PENCIL) {
-                PaintSetPixel(c->buffer, wid->w, wid->h, cx, cy, activeCol);
-                _BlitDirtyRect(c, win, cx - 1, cy - 1, cx + 1, cy + 1, false);
+                int r = (c->strokeWidth > 1) ? (c->strokeWidth / 2) : 0;
+                if (r > 0) {
+                    PaintStampDisc(c->buffer, wid->w, wid->h, cx, cy, r, activeCol);
+                } else {
+                    PaintSetPixel(c->buffer, wid->w, wid->h, cx, cy, activeCol);
+                }
+                _BlitDirtyRect(c, win, cx - r - 1, cy - r - 1, cx + r + 1, cy + r + 1, false);
             } else if (c->currentTool == TOOL_BRUSH) {
                 int r = (c->strokeWidth / 2) + 1;
-                PaintStampDisc(c->buffer, wid->w, wid->h, cx, cy, r, activeCol);
+                PaintStampSoftDisc(c->buffer, wid->w, wid->h, cx, cy, r, activeCol);
                 _BlitDirtyRect(c, win, cx - r - 1, cy - r - 1, cx + r + 1, cy + r + 1, false);
             } else if (c->currentTool == TOOL_ERASER) {
                 int eSize = _GetEraserSize(c->strokeWidth);
@@ -223,11 +232,12 @@ static void _CanvasMouse(ChWidget* wid, ChWindow* win, int x, int y, int button)
         } else {
             // Dragging continuation: incremental bounding-box blits
             if (c->currentTool == TOOL_PENCIL) {
-                int minX = _Min(c->lastX, cx) - 1;
-                int maxX = _Max(c->lastX, cx) + 1;
-                int minY = _Min(c->lastY, cy) - 1;
-                int maxY = _Max(c->lastY, cy) + 1;
-                PaintDrawBresenhamLine(c->buffer, wid->w, wid->h, c->lastX, c->lastY, cx, cy, 1, activeCol);
+                int r = (c->strokeWidth > 1) ? (c->strokeWidth / 2) : 0;
+                int minX = _Min(c->lastX, cx) - r - 1;
+                int maxX = _Max(c->lastX, cx) + r + 1;
+                int minY = _Min(c->lastY, cy) - r - 1;
+                int maxY = _Max(c->lastY, cy) + r + 1;
+                PaintDrawBresenhamLine(c->buffer, wid->w, wid->h, c->lastX, c->lastY, cx, cy, c->strokeWidth, activeCol);
                 c->lastX = cx;
                 c->lastY = cy;
                 _BlitDirtyRect(c, win, minX, minY, maxX, maxY, false);
@@ -237,7 +247,7 @@ static void _CanvasMouse(ChWidget* wid, ChWindow* win, int x, int y, int button)
                 int maxX = _Max(c->lastX, cx) + r;
                 int minY = _Min(c->lastY, cy) - r;
                 int maxY = _Max(c->lastY, cy) + r;
-                PaintDrawBresenhamLine(c->buffer, wid->w, wid->h, c->lastX, c->lastY, cx, cy, c->strokeWidth, activeCol);
+                PaintDrawSoftBrushLine(c->buffer, wid->w, wid->h, c->lastX, c->lastY, cx, cy, c->strokeWidth, activeCol);
                 c->lastX = cx;
                 c->lastY = cy;
                 _BlitDirtyRect(c, win, minX, minY, maxX, maxY, false);
@@ -340,6 +350,11 @@ PaintCanvas* CreatePaintCanvas(int x, int y, int w, int h) {
     c->strokeWidth = 2;
     c->primaryColor = 0xFF000000;   // Black default foreground
     c->secondaryColor = 0xFFFFFFFF; // White default background
+    for (int i = 0; i < TOOL_COUNT; ++i) {
+        c->toolStates[i].strokeWidth = c->strokeWidth;
+        c->toolStates[i].primaryColor = c->primaryColor;
+        c->toolStates[i].secondaryColor = c->secondaryColor;
+    }
     c->undoCount = 0;
     c->redoCount = 0;
 
@@ -417,6 +432,28 @@ void PaintCanvasRedo(PaintCanvas* c) {
     // Pop from redo stack into active buffer
     c->redoCount--;
     memcpy(c->buffer, c->redoBuffers[c->redoCount], bufBytes);
+}
+
+void PaintCanvasSaveToolState(PaintCanvas* c) {
+    if (!c) return;
+    if (c->currentTool < 0 || c->currentTool >= TOOL_COUNT) return;
+    c->toolStates[c->currentTool].strokeWidth = c->strokeWidth;
+    c->toolStates[c->currentTool].primaryColor = c->primaryColor;
+    c->toolStates[c->currentTool].secondaryColor = c->secondaryColor;
+}
+
+void PaintCanvasSelectTool(PaintCanvas* c, PaintTool tool) {
+    if (!c || tool < 0 || tool >= TOOL_COUNT) return;
+    PaintCanvasSaveToolState(c);
+    if (tool == TOOL_EYEDROPPER) {
+        c->currentTool = tool;
+        return;
+    }
+    c->previousTool = tool;
+    c->currentTool = tool;
+    c->strokeWidth = c->toolStates[tool].strokeWidth;
+    c->primaryColor = c->toolStates[tool].primaryColor;
+    c->secondaryColor = c->toolStates[tool].secondaryColor;
 }
 
 void PaintCanvasClear(PaintCanvas* c, uint32_t color) {
