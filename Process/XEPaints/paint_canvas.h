@@ -17,6 +17,7 @@ struct PaintCanvas {
 
     PaintTool currentTool;
     PaintTool previousTool;
+    ToolState toolStates[TOOL_COUNT];
     int strokeWidth;
     uint32_t primaryColor;      // Color 1
     uint32_t secondaryColor;    // Color 2
@@ -40,6 +41,9 @@ void DestroyPaintCanvas(PaintCanvas* canvas);
 void PaintCanvasPushUndo(PaintCanvas* c);
 void PaintCanvasUndo(PaintCanvas* c);
 void PaintCanvasRedo(PaintCanvas* c);
+
+void PaintCanvasSaveToolState(PaintCanvas* c);
+void PaintCanvasSelectTool(PaintCanvas* c, PaintTool tool);
 
 void PaintCanvasClear(PaintCanvas* c, uint32_t color);
 void PaintCanvasInvert(PaintCanvas* c);

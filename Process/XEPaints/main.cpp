@@ -66,76 +66,81 @@ void PaintHandleKey(int code, char ascii_code) {
 		break;
 	case 'p':
 	case 'P':
-		paintCanvas->previousTool = TOOL_PENCIL;
-		paintCanvas->currentTool = TOOL_PENCIL;
+		PaintCanvasSelectTool(paintCanvas, TOOL_PENCIL);
 		PaintUIRefreshTools(mainWin);
+		PaintUIRefreshSizes(mainWin);
 		PaintUIRefreshStatus(mainWin);
 		break;
 	case 'b':
 	case 'B':
-		paintCanvas->previousTool = TOOL_BRUSH;
-		paintCanvas->currentTool = TOOL_BRUSH;
+		PaintCanvasSelectTool(paintCanvas, TOOL_BRUSH);
 		PaintUIRefreshTools(mainWin);
+		PaintUIRefreshSizes(mainWin);
 		PaintUIRefreshStatus(mainWin);
 		break;
 	case 'e':
 	case 'E':
-		paintCanvas->previousTool = TOOL_ERASER;
-		paintCanvas->currentTool = TOOL_ERASER;
+		PaintCanvasSelectTool(paintCanvas, TOOL_ERASER);
 		PaintUIRefreshTools(mainWin);
+		PaintUIRefreshSizes(mainWin);
 		PaintUIRefreshStatus(mainWin);
 		break;
 	case 'f':
 	case 'F':
-		paintCanvas->previousTool = TOOL_FLOOD_FILL;
-		paintCanvas->currentTool = TOOL_FLOOD_FILL;
+		PaintCanvasSelectTool(paintCanvas, TOOL_FLOOD_FILL);
 		PaintUIRefreshTools(mainWin);
+		PaintUIRefreshSizes(mainWin);
 		PaintUIRefreshStatus(mainWin);
 		break;
 	case 'l':
 	case 'L':
-		paintCanvas->previousTool = TOOL_LINE;
-		paintCanvas->currentTool = TOOL_LINE;
+		PaintCanvasSelectTool(paintCanvas, TOOL_LINE);
 		PaintUIRefreshTools(mainWin);
+		PaintUIRefreshSizes(mainWin);
 		PaintUIRefreshStatus(mainWin);
 		break;
 	case 'r':
 	case 'R':
-		paintCanvas->previousTool = TOOL_RECTANGLE;
-		paintCanvas->currentTool = TOOL_RECTANGLE;
+		PaintCanvasSelectTool(paintCanvas, TOOL_RECTANGLE);
 		PaintUIRefreshTools(mainWin);
+		PaintUIRefreshSizes(mainWin);
 		PaintUIRefreshStatus(mainWin);
 		break;
 	case 'c':
 	case 'C':
-		paintCanvas->previousTool = TOOL_CIRCLE;
-		paintCanvas->currentTool = TOOL_CIRCLE;
+		PaintCanvasSelectTool(paintCanvas, TOOL_CIRCLE);
 		PaintUIRefreshTools(mainWin);
+		PaintUIRefreshSizes(mainWin);
 		PaintUIRefreshStatus(mainWin);
 		break;
 	case 'k':
 	case 'K':
-		paintCanvas->currentTool = TOOL_EYEDROPPER;
+		PaintCanvasSelectTool(paintCanvas, TOOL_EYEDROPPER);
 		PaintUIRefreshTools(mainWin);
+		PaintUIRefreshSizes(mainWin);
 		PaintUIRefreshStatus(mainWin);
 		break;
 	case '1':
 		paintCanvas->strokeWidth = 1;
+		PaintCanvasSaveToolState(paintCanvas);
 		PaintUIRefreshSizes(mainWin);
 		PaintUIRefreshStatus(mainWin);
 		break;
 	case '2':
 		paintCanvas->strokeWidth = 2;
+		PaintCanvasSaveToolState(paintCanvas);
 		PaintUIRefreshSizes(mainWin);
 		PaintUIRefreshStatus(mainWin);
 		break;
 	case '4':
 		paintCanvas->strokeWidth = 4;
+		PaintCanvasSaveToolState(paintCanvas);
 		PaintUIRefreshSizes(mainWin);
 		PaintUIRefreshStatus(mainWin);
 		break;
 	case '8':
 		paintCanvas->strokeWidth = 8;
+		PaintCanvasSaveToolState(paintCanvas);
 		PaintUIRefreshSizes(mainWin);
 		PaintUIRefreshStatus(mainWin);
 		break;
